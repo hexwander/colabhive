@@ -6,20 +6,31 @@ import {
   Check,
   CheckCircle2,
   ChevronRight,
+  Clock,
+  Cloud,
   Cpu,
   Download,
+  Eraser,
   ExternalLink,
+  Eye,
+  EyeOff,
   FileJson,
   Flame,
   FolderSearch,
-  Gift,
+  GripVertical,
+  HardDrive,
   Info,
+  KeyRound,
   Loader2,
   Lock,
+  MemoryStick,
+  PauseCircle,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   SearchX,
+  Server,
   Settings2,
   ShieldCheck,
   Sparkles,
@@ -39,15 +50,44 @@ import type {
   GPUEntitlementStatus,
   ImportConflictStrategy,
   OAuthPendingSession,
+  ProviderType,
+  ProviderWipeResult,
   ProxyConfig,
   ProxyProbeResult,
-  RouterPolicy,
   SubscriptionTier,
   SystemSelfTestResult,
   VerifyStepResult,
 } from '../types';
 import { ALL_ACCELERATORS } from '../types';
-import { api, formatCU, formatHours } from '../lib/api';
+import { api, formatBytes, formatCU, formatHours } from '../lib/api';
+import { isDemoSiteMode } from '../lib/demoSiteAdapter';
+import {
+  classifyGPUEntitlement,
+  filterLegacyUnsupportedAccounts,
+  filterSupportedPoolAccounts,
+  formatFriendlyGpuReason,
+  formatGBCompact,
+  formatHourlyRate,
+  formatSSHAuthBadge,
+  formatSSHGpuSummaryPill,
+  formatSSHHostSpecsCompact,
+  getAccountPrimaryTitle,
+  getAccountProvider,
+  getSSHRentalExpiryStatus,
+  getSSHSlotCounts,
+  isAccountHealthCritical,
+  shortenGPUModelName,
+} from '../lib/providers';
+import { getSSHNodeDisplayState } from '../lib/sshNodeState';
+import {
+  loadAccountOrder,
+  loadHideNonScheduling,
+  partitionAndSortAccounts,
+  reorderAccountIds,
+  saveAccountOrder,
+  saveHideNonScheduling,
+} from '../lib/accountOrder';
+import { isoToLocalDatetimeInput } from '../lib/format';
 import { useI18n } from '../i18n';
 import {
   AccountHealthBadge,
@@ -58,7 +98,10 @@ import {
   PlatformProviderBadge,
   SubscriptionTierBadge,
 } from '../components/layout/telemetryUi';
-import { DEMO_ROUTER_POLICY } from '../components/terminal/workbenchMockData';
+import {
+  DeleteAccountConfirmModal,
+  SSHConnectModal,
+} from '../components/providers/ProviderModals';
 import {
   ActionButton,
   AnimatedNumber,
@@ -130,11 +173,25 @@ function extractAuthCodePreview(raw: string): {
 
 const LIST_GPU_ORDER: AcceleratorType[] = ['G4', 'H100', 'A100', 'L4', 'T4'];
 const CYCLE_QUOTA_PRESETS = [2500, 1000, 500, 100] as const;
+const MAX_VMS_PRESETS = [1, 2, 3, 4, 5] as const;
 
 const fmtCU = (v: number) => formatCU(v);
 const fmtSmartCU = (v: number) =>
   Math.abs(v - Math.round(v)) < 0.005 ? formatCU(v, 0) : formatCU(v, 2);
 const fmtHours = (v: number) => formatHours(v);
+
+function defaultMaxVmsForTier(tier: SubscriptionTier): number {
+  switch (tier) {
+    case 'AI_ULTRA':
+    case 'PRO_PLUS':
+      return 5;
+    case 'PRO':
+    case 'PAYG':
+      return 2;
+    default:
+      return 1;
+  }
+}
 
 function defaultCycleCuForTier(tier: SubscriptionTier): number {
   switch (tier) {
@@ -153,10 +210,7 @@ function defaultCycleCuForTier(tier: SubscriptionTier): number {
 
 /** Dual-segment quota geometry shared by the list rows and the drawer. */
 function computeQuota(account: Account) {
-  const hasIssue =
-    account.health === 'AUTH_EXPIRED' ||
-    account.health === 'PROXY_ERROR' ||
-    account.health === 'QUARANTINED_DENYLIST';
+  const hasIssue = isAccountHealthCritical(account.health);
 
   if (account.subscription_tier === 'FREE' && account.paid_cu_balance <= 0) {
     const freeCu = Math.max(0, account.free_quota?.remaining_free_cu ?? 0);
@@ -227,6 +281,8 @@ function computeQuota(account: Account) {
 }
 
 function resolveGpuStatus(account: Account, acc: AcceleratorType): GPUEntitlementStatus {
+  const cls = classifyGPUEntitlement(account, acc);
+  if (cls.state === 'cooldown') return 'COOLDOWN';
   const allowedByContrib =
     !account.is_contributor ||
     account.guardrails.allowed_gpus.length === 0 ||
@@ -280,22 +336,6 @@ function backendShortLabel(account: Account, zh: boolean): string {
   return zh ? '等待探测' : 'Pending';
 }
 
-/** Turns the service's English lock reasons into plain Chinese when `zh` is on. */
-function localizeLockReason(reason: string | undefined, zh: boolean): string | undefined {
-  if (!reason || !zh) return reason;
-  const r = reason.toLowerCase();
-  if (r.includes('pro+') || r.includes('ultra')) return '需 Colab Pro+ / Ultra 套餐';
-  if (r.includes('guardrail') || r.includes('contributor')) return '号主未开放此型号显卡';
-  if (r.includes('stockout') || r.includes('cooldown') || r.includes('http 400')) {
-    return '当前区域暂时缺卡，冷却恢复中';
-  }
-  if (r.includes('rate limit') || r.includes('429')) return '请求过于频繁，稍后自动恢复';
-  if (r.includes('ineligible') || r.includes('not eligible') || r.includes('restricted')) {
-    return '当前套餐暂不支持此型号显卡';
-  }
-  return reason;
-}
-
 /** Plain tooltip for one GPU availability dot. */
 function gpuDotTitle(
   acc: AcceleratorType,
@@ -303,13 +343,24 @@ function gpuDotTitle(
   reason: string | undefined,
   zh: boolean,
 ): string {
-  const localized = localizeLockReason(reason, zh);
+  const clsState =
+    status === 'COOLDOWN'
+      ? 'cooldown'
+      : status === 'INELIGIBLE' || status === 'TIER_RESTRICTED'
+        ? 'locked'
+        : 'available';
+  const localized = formatFriendlyGpuReason(reason, clsState, zh);
   if (localized) return `${acc}${zh ? '：' : ': '}${localized}`;
   if (status === 'AVAILABLE') return zh ? `${acc}：可用` : `${acc}: available`;
-  if (status === 'COOLDOWN' || status === 'TIER_RESTRICTED') {
+  if (status === 'COOLDOWN') {
     return zh
-      ? `${acc}：暂时缺卡或套餐受限，稍后自动恢复`
-      : `${acc}: temporarily unavailable, recovers automatically`;
+      ? `${acc}：区域暂时缺卡（冷却中），稍后自动恢复`
+      : `${acc}: capacity cooldown, recovers automatically`;
+  }
+  if (status === 'TIER_RESTRICTED') {
+    return zh
+      ? `${acc}：当前套餐受限`
+      : `${acc}: restricted on current plan`;
   }
   if (status === 'INELIGIBLE') {
     return zh ? `${acc}：号主未开放或套餐不支持` : `${acc}: not enabled by the owner or the plan`;
@@ -505,9 +556,27 @@ export function AccountPoolPage({
   }, [deploymentMode]);
   const isCloudMode = (deploymentMode ?? detectedMode) === 'cloud';
 
-  const [proxies, setProxies] = useState<ProxyConfig[]>(propProxies || DEMO_PROXIES);
+  const [proxies, setProxies] = useState<ProxyConfig[]>(() =>
+    propProxies || (isDemoSiteMode() ? DEMO_PROXIES : []),
+  );
   const [search, setSearch] = useState('');
+  const [providerFilter, setProviderFilter] = useState<'all' | ProviderType>('all');
   const [groupFilter, setGroupFilter] = useState<string>('all');
+  const [customOrder, setCustomOrder] = useState<string[]>(() => loadAccountOrder());
+  const [hideNonScheduling, setHideNonScheduling] = useState<boolean>(() =>
+    loadHideNonScheduling(),
+  );
+  const [draggingId, setDraggingId] = useState<string | null>(null);
+  const [draggingGroup, setDraggingGroup] = useState<'scheduling' | 'nonScheduling' | null>(null);
+  const [dropIndicator, setDropIndicator] = useState<{
+    group: 'scheduling' | 'nonScheduling';
+    targetId: string;
+    position: 'before' | 'after';
+  } | null>(null);
+  const justDraggedRef = useRef(false);
+  const dragClickResetRef = useRef<number | null>(null);
+  const pointerDownBlockedDragRef = useRef(false);
+  const customOrderMountedRef = useRef(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [banner, setBanner] = useState<{
     kind: 'ok' | 'err';
@@ -517,9 +586,10 @@ export function AccountPoolPage({
 
   // Active overlays
   const [oauthWizardOpen, setOauthWizardOpen] = useState(false);
-  const [routerPolicy, setRouterPolicy] = useState<RouterPolicy>(DEMO_ROUTER_POLICY);
-  const [policyLoaded, setPolicyLoaded] = useState<boolean>(false);
-  const [togglingFreeFirst, setTogglingFreeFirst] = useState(false);
+  const [sshModalOpen, setSshModalOpen] = useState(false);
+  const [editingSshAccount, setEditingSshAccount] = useState<Account | null>(null);
+  const [deleteConfirmAccount, setDeleteConfirmAccount] = useState<Account | null>(null);
+  const [deletingAccount, setDeletingAccount] = useState(false);
   const [transferHubOpen, setTransferHubOpen] = useState(false);
   const [transferInitialTab, setTransferInitialTab] = useState<TransferTab>('scan');
   const [transferInitialVaultMode, setTransferInitialVaultMode] = useState<'export' | 'import'>(
@@ -528,6 +598,7 @@ export function AccountPoolPage({
   const [selfTestOpen, setSelfTestOpen] = useState(false);
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
   const [focusQuotaSection, setFocusQuotaSection] = useState(false);
+  const [focusWipeSection, setFocusWipeSection] = useState(false);
   const [diagAccountId, setDiagAccountId] = useState<string | null>(null);
   const [diagFallbackAccount, setDiagFallbackAccount] = useState<Account | null>(null);
 
@@ -563,118 +634,153 @@ export function AccountPoolPage({
       });
   }, [propProxies]);
 
-  useEffect(() => {
-    let cancelled = false;
-    const syncPolicy = () => {
-      api
-        .getRouterPolicy()
-        .then((pol) => {
-          if (!cancelled && pol) {
-            setRouterPolicy(pol);
-            setPolicyLoaded(true);
-          }
-        })
-        .catch(() => {
-          // Keep Free-First switch disabled until real router policy loads
-        });
-    };
-    syncPolicy();
-    window.addEventListener('colabhive:router-policy-changed', syncPolicy);
-    return () => {
-      cancelled = true;
-      window.removeEventListener('colabhive:router-policy-changed', syncPolicy);
-    };
-  }, []);
-
-  const isFreeFirstActive = routerPolicy.default_strategy === 'free-first';
-
-  const freePoolStats = useMemo(() => {
-    let colabFreeCount = 0;
-    for (const a of accounts) {
-      if (!a.enabled) continue;
-      const prov = (a.provider || 'colab').toLowerCase();
-      if (
-        prov === 'colab' &&
-        ((a.free_quota?.remaining_free_cu ?? 0) > 0 || a.subscription_tier === 'FREE')
-      ) {
-        colabFreeCount += 1;
-      }
-    }
-    return { colabFreeCount };
-  }, [accounts]);
-
-  const handleToggleFreeFirst = useCallback(
-    async (nextOn: boolean) => {
-      if (!policyLoaded) return;
-      const prevPolicy = routerPolicy;
-      const nextStrategy = nextOn ? 'free-first' : 'waste-zero';
-      const nextPolicy: RouterPolicy = {
-        ...routerPolicy,
-        default_strategy: nextStrategy,
-      };
-      setRouterPolicy(nextPolicy);
-      setTogglingFreeFirst(true);
-      try {
-        const saved = await api.updateRouterPolicy(nextPolicy);
-        setRouterPolicy(saved ?? nextPolicy);
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(
-            new CustomEvent('colabhive:router-policy-changed', {
-              detail: { strategy: (saved ?? nextPolicy).default_strategy },
-            }),
-          );
-        }
-        setBanner({
-          kind: 'ok',
-          text: nextOn
-            ? zh
-              ? '已开启「🎁 优先烧免费额度」：Colab 交互任务优先使用池内免费 Colab T4 窗口，零元优先！'
-              : 'Enabled Free-First: interactive Colab sessions prioritize $0 free Colab T4 windows first!'
-            : zh
-              ? '已切换为「防过期优先 (Waste-Zero)」调度策略'
-              : 'Switched to Waste-Zero expiring-quota routing strategy',
-        });
-      } catch (err) {
-        // Revert optimistic toggle back to last confirmed policy on failure
-        setRouterPolicy(prevPolicy);
-        setBanner({
-          kind: 'err',
-          text: zh
-            ? `切换路由策略失败，已恢复原设置：${err instanceof Error ? err.message : String(err)}`
-            : `Failed to update routing policy (reverted): ${err instanceof Error ? err.message : String(err)}`,
-        });
-      } finally {
-        setTogglingFreeFirst(false);
-      }
-    },
-    [policyLoaded, routerPolicy, zh],
-  );
-
-  const colabAccounts = useMemo(
-    () => accounts.filter((a) => !a.provider || String(a.provider) === 'colab'),
+  // All v1.2 first-class executable GPU providers: Google Colab + SSH GPU machines
+  const activeTabAccounts = useMemo(
+    () => filterSupportedPoolAccounts(accounts),
     [accounts],
   );
-  const activeTabAccounts = colabAccounts;
+  // Archived legacy unsupported provider rows (e.g., RunPod/Vast.ai from older builds) shown in delete-only section (P1-7)
+  const legacyAccounts = useMemo(
+    () => filterLegacyUnsupportedAccounts(accounts),
+    [accounts],
+  );
+
+  const providerCounts = useMemo(() => {
+    const counts: Record<'all' | 'colab' | 'ssh', number> = {
+      all: activeTabAccounts.length,
+      colab: 0,
+      ssh: 0,
+    };
+    for (const a of activeTabAccounts) {
+      const p = getAccountProvider(a);
+      if (p === 'colab' || p === 'ssh') counts[p] += 1;
+    }
+    return counts;
+  }, [activeTabAccounts]);
 
   const allGroups = useMemo(() => {
     const s = new Set<string>();
     for (const a of activeTabAccounts) {
+      if (providerFilter !== 'all' && getAccountProvider(a) !== providerFilter) continue;
       for (const g of a.groups || []) s.add(g);
     }
     return Array.from(s);
+  }, [activeTabAccounts, providerFilter]);
+
+  useEffect(() => {
+    return () => {
+      if (dragClickResetRef.current !== null) {
+        window.clearTimeout(dragClickResetRef.current);
+      }
+    };
+  }, []);
+
+  // AGY-08: Persist customOrder in an effect (outside React state updater to avoid StrictMode double side effects)
+  useEffect(() => {
+    if (!customOrderMountedRef.current) {
+      customOrderMountedRef.current = true;
+      return;
+    }
+    saveAccountOrder(customOrder);
+  }, [customOrder]);
+
+  // AGY-18: Reset groupFilter to 'all' if the currently selected group disappears from allGroups
+  useEffect(() => {
+    if (groupFilter !== 'all' && !allGroups.includes(groupFilter)) {
+      setGroupFilter('all');
+    }
+  }, [groupFilter, allGroups]);
+
+  // AGY-18: Prune stale IDs from customOrder ONLY against authoritative unfiltered activeTabAccounts
+  useEffect(() => {
+    if (activeTabAccounts.length === 0) return;
+    const validIds = new Set(activeTabAccounts.map((a) => a.id));
+    setCustomOrder((prev) => {
+      if (prev.length === 0) return prev;
+      const pruned = prev.filter((id) => validIds.has(id));
+      return pruned.length === prev.length ? prev : pruned;
+    });
   }, [activeTabAccounts]);
 
-  const filtered = useMemo(() => {
+  const hasEffectiveCustomOrder = useMemo(() => {
+    if (customOrder.length === 0 || activeTabAccounts.length < 2) return false;
+    const validIds = new Set(activeTabAccounts.map((a) => a.id));
+    let matched = 0;
+    for (const id of customOrder) {
+      if (validIds.has(id)) matched += 1;
+    }
+    return matched >= 2;
+  }, [customOrder, activeTabAccounts]);
+
+  const handleToggleHideNonScheduling = useCallback((next: boolean) => {
+    setHideNonScheduling(next);
+    saveHideNonScheduling(next);
+  }, []);
+
+  const handleResetCustomOrder = useCallback(() => {
+    setCustomOrder([]);
+  }, []);
+
+  const filteredBase = useMemo(() => {
     return activeTabAccounts.filter((a) => {
+      if (providerFilter !== 'all' && getAccountProvider(a) !== providerFilter) return false;
       if (groupFilter !== 'all' && !(a.groups || []).includes(groupFilter)) return false;
       if (search.trim()) {
         const q = search.toLowerCase();
-        const hay = `${a.email} ${a.alias || ''} ${a.provider || 'colab'} ${(a.groups || []).join(' ')} ${a.notes || ''}`.toLowerCase();
+        const hay = `${a.email} ${a.alias || ''} ${a.display_name || ''} ${a.provider || 'colab'} ${a.provider_meta?.ssh_host || ''} ${a.provider_meta?.remote_vendor || ''} ${a.provider_meta?.default_gpu_name || ''} ${(a.groups || []).join(' ')} ${a.notes || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [activeTabAccounts, groupFilter, search]);
+  }, [activeTabAccounts, providerFilter, groupFilter, search]);
+
+  const { scheduling: schedulingAccounts, nonScheduling: nonSchedulingAccounts } = useMemo(
+    () => partitionAndSortAccounts(filteredBase, customOrder),
+    [filteredBase, customOrder],
+  );
+
+  const visibleNonSchedulingAccounts = useMemo(
+    () => (hideNonScheduling ? [] : nonSchedulingAccounts),
+    [hideNonScheduling, nonSchedulingAccounts],
+  );
+  const hiddenNonSchedulingCount = hideNonScheduling ? nonSchedulingAccounts.length : 0;
+  const visibleAccountCount = schedulingAccounts.length + visibleNonSchedulingAccounts.length;
+
+  const commitReorderInGroup = useCallback(
+    (
+      group: 'scheduling' | 'nonScheduling',
+      draggedId: string,
+      targetId: string,
+      position: 'before' | 'after',
+    ) => {
+      const groupList = group === 'scheduling' ? schedulingAccounts : nonSchedulingAccounts;
+      const groupIds = groupList.map((a) => a.id);
+      // AGY-08: Strictly validate that BOTH source and target belong to the SAME partition!
+      if (!groupIds.includes(draggedId) || !groupIds.includes(targetId) || draggedId === targetId) {
+        return;
+      }
+      const allIds = activeTabAccounts.map((a) => a.id);
+      setCustomOrder((prev) =>
+        reorderAccountIds(allIds, prev, groupIds, draggedId, targetId, position),
+      );
+    },
+    [activeTabAccounts, nonSchedulingAccounts, schedulingAccounts],
+  );
+
+  const markDragEnded = useCallback(() => {
+    pointerDownBlockedDragRef.current = false;
+    setDraggingId(null);
+    setDraggingGroup(null);
+    setDropIndicator(null);
+    justDraggedRef.current = true;
+    if (dragClickResetRef.current !== null) {
+      window.clearTimeout(dragClickResetRef.current);
+    }
+    dragClickResetRef.current = window.setTimeout(() => {
+      justDraggedRef.current = false;
+      dragClickResetRef.current = null;
+    }, 120);
+  }, []);
 
   const handleRefreshOne = useCallback(
     async (id: string) => {
@@ -701,9 +807,23 @@ export function AccountPoolPage({
   const handleToggleEnabled = useCallback(
     async (acct: Account) => {
       setBusyId(acct.id);
+      const nextEnabled = !acct.enabled;
       try {
-        await api.updateAccount(acct.id, { enabled: !acct.enabled });
+        await api.updateAccount(acct.id, { enabled: nextEnabled });
         onAccountsChanged();
+        const label = getAccountPrimaryTitle(acct, displayEmail);
+        if (!nextEnabled) {
+          setBanner({
+            kind: 'ok',
+            text: hideNonScheduling
+              ? zh
+                ? `已取消调度 ${label} 并自动隐藏（点击「已隐藏非调度」可随时查看或恢复）`
+                : `Paused scheduling for ${label} and hid it (toggle "Hidden non-scheduling" anytime to view)`
+              : zh
+                ? `已取消调度 ${label}，卡片已自动排至列表末尾`
+                : `Paused scheduling for ${label} — moved to the bottom of the list`,
+          });
+        }
       } catch (err) {
         setBanner({
           kind: 'err',
@@ -713,25 +833,38 @@ export function AccountPoolPage({
         setBusyId(null);
       }
     },
-    [onAccountsChanged],
+    [displayEmail, hideNonScheduling, onAccountsChanged, zh],
   );
 
-  /** Resolves `true` only when the account was confirmed and deleted on the server. */
-  const handleDeleteAccount = useCallback(
-    async (acct: Account): Promise<boolean> => {
-      const ok = window.confirm(
-        zh
-          ? `确认把账号 ${acct.email} 移出算力池？本机保存的登录凭证会被彻底删除。`
-          : `Remove ${acct.email} from the pool and delete its locally stored sign-in?`,
-      );
-      if (!ok) return false;
+  /** Opens crisp in-app confirmation modal (replaces browser `window.confirm`). */
+  const requestDeleteAccount = useCallback((acct: Account) => {
+    setDeleteConfirmAccount(acct);
+  }, []);
+
+  /** Confirms and deletes the account on the server. */
+  const handleConfirmDeleteAccount = useCallback(
+    async (acct: Account) => {
+      setDeletingAccount(true);
       setBusyId(acct.id);
       setBanner(null);
       try {
         await api.deleteAccount(acct.id);
+        setDeleteConfirmAccount(null);
+        setCustomOrder((prev) => prev.filter((id) => id !== acct.id));
+        if (selectedAccountId === acct.id) {
+          setFocusQuotaSection(false);
+          setFocusWipeSection(false);
+          setSelectedAccountId(null);
+        }
         onAccountsChanged();
-        return true;
+        setBanner({
+          kind: 'ok',
+          text: zh
+            ? `已移出算力池：${getAccountPrimaryTitle(acct, displayEmail)}`
+            : `Removed from pool: ${getAccountPrimaryTitle(acct, displayEmail)}`,
+        });
       } catch (err) {
+        setDeleteConfirmAccount(null);
         setBanner({
           kind: 'err',
           text:
@@ -741,78 +874,55 @@ export function AccountPoolPage({
                 ? '移出账号失败，请检查网络连接或服务状态后重试'
                 : 'Delete failed. Please check your connection and try again.',
         });
-        return false;
       } finally {
+        setDeletingAccount(false);
         setBusyId(null);
       }
     },
-    [onAccountsChanged, zh],
+    [displayEmail, onAccountsChanged, selectedAccountId, zh],
   );
 
-  // The three Colab onboarding ways (external read-only monitors live cleanly in Tab 2).
+  // First-class v1.2 multi-provider onboarding cards (Google Colab + SSH GPU machines)
   const onboardingWays: {
     key: string;
     primary?: boolean;
-    tint: 'accent' | 'sky' | 'emerald';
+    tint: 'accent' | 'emerald' | 'sky' | 'amber';
+    badge?: string;
     icon: React.ReactNode;
     title: string;
     body: string;
     onClick: () => void;
-  }[] = isCloudMode
-    ? [
-        {
-          key: 'oauth',
-          primary: true,
-          tint: 'accent',
-          icon: <Plus />,
-          title: zh ? '远程 PKCE 浏览器授权' : 'Remote PKCE Browser Auth',
-          body: zh
-            ? '在本地浏览器打开 Google 官方登录链接，粘贴回调授权码即可安全入池（无需暴露服务器密码）'
-            : 'Open Google’s official sign-in URL in your local browser and paste the PKCE callback code.',
-          onClick: () => setOauthWizardOpen(true),
-        },
-        {
-          key: 'vault-import',
-          tint: 'sky',
-          icon: <Lock />,
-          title: zh ? '加密 .chvault 迁移包导入' : 'Encrypted .chvault Migration',
-          body: zh
-            ? '上传本地导出的 AES-256-GCM 加密 .chvault 迁移包或 gcloud ADC JSON，一键恢复账号池与代理'
-            : 'Upload an AES-256-GCM encrypted .chvault bundle or gcloud ADC JSON to restore accounts & proxies.',
-          onClick: () => {
-            setTransferInitialTab('vault');
-            setTransferInitialVaultMode('import');
-            setTransferHubOpen(true);
-          },
-        },
-      ]
-    : [
-        {
-          key: 'oauth',
-          primary: true,
-          tint: 'accent',
-          icon: <Plus />,
-          title: zh ? '添加我的 Colab 账号' : 'Add My Colab Account',
-          body: zh
-            ? '走 Google 官方登录粘贴授权码即可（不碰密码，随时可收回）'
-            : 'Sign in with Google OAuth and paste the auth code — no password needed.',
-          onClick: () => setOauthWizardOpen(true),
-        },
-        {
-          key: 'import',
-          tint: 'sky',
-          icon: <FolderSearch />,
-          title: zh ? '导入本机已有登录' : 'Import Local Login',
-          body: zh
-            ? '一键扫描本机 / WSL2 已登录的 Colab CLI 或 Google Cloud 账号'
-            : '1-click scan for Colab CLI or Google Cloud accounts already signed in on this PC.',
-          onClick: () => {
-            setTransferInitialTab('scan');
-            setTransferInitialVaultMode('export');
-            setTransferHubOpen(true);
-          },
-        },
-      ];
+  }[] = [
+    {
+      key: 'oauth',
+      primary: true,
+      tint: 'accent',
+      badge: zh ? '免费 T4 / Pro / Ultra' : 'Free T4 / Pro / Ultra',
+      icon: <Plus />,
+      title: isCloudMode
+        ? zh
+          ? 'Google Colab（远程 PKCE）'
+          : 'Google Colab (Remote PKCE)'
+        : zh
+          ? 'Google Colab 账号'
+          : 'Google Colab Account',
+      body: zh
+        ? '走 Google 官方登录粘贴授权码即可，零密码暴露，支持多账号池化与自动接力。'
+        : 'Official Google OAuth sign-in with zero password exposure, pooling, and auto-failover.',
+      onClick: () => setOauthWizardOpen(true),
+    },
+    {
+      key: 'ssh',
+      tint: 'emerald',
+      badge: zh ? 'AutoDL / 云租机 / 实验室' : 'AutoDL / Cloud SSH / Lab',
+      icon: <Server />,
+      title: zh ? 'SSH 显卡机器' : 'SSH GPU Machine',
+      body: zh
+        ? '粘贴一行 ssh -p 命令即连 AutoDL、Vast.ai/RunPod 租机、闲鱼多卡、实验室或家用机；自动探测每张卡槽位与退租清理。'
+        : 'Paste a 1-line ssh command for AutoDL, Vast.ai/RunPod SSH instances, shared multi-GPU rigs, lab or home PCs with live GPU slot probing.',
+      onClick: () => setSshModalOpen(true),
+    },
+  ];
 
   return (
     <div className="space-y-5">
@@ -820,8 +930,8 @@ export function AccountPoolPage({
         title={zh ? '账号与算力池' : 'Accounts & Compute Pool'}
         subtitle={
           zh
-            ? '集中管理多个 Google Colab 免费与 Pro / Ultra 账号，自动统计余额、分配空闲显卡并支持无缝跨账号接力。'
-            : 'Manage your pooled Google Colab Free, Pro, and Ultra accounts with unified quota telemetry and automatic failover.'
+            ? '统一汇聚 Google Colab 与 SSH 显卡机器（AutoDL / 云租机 / 闲鱼多卡 / 实验室），一池调度、自动避坑与无缝跨节点接力。'
+            : 'Unify Google Colab and SSH GPU machines (AutoDL / Cloud SSH / Shared Multi-GPU / Lab) into one smart compute pool.'
         }
         actions={
           <div className="flex flex-wrap items-center gap-2">
@@ -831,22 +941,34 @@ export function AccountPoolPage({
               icon={<Plus />}
               onClick={() => setOauthWizardOpen(true)}
             >
-              {zh ? '添加 Colab 账号' : 'Add Colab Account'}
+              {zh ? '添加 Colab' : 'Add Colab'}
             </ActionButton>
-            {isCloudMode && (
-              <ActionButton
-                variant="secondary"
-                size="md"
-                icon={<Upload />}
-                onClick={() => {
-                  setTransferInitialTab('vault');
-                  setTransferInitialVaultMode('export');
-                  setTransferHubOpen(true);
-                }}
-              >
-                {zh ? '.chvault 导入/导出' : '.chvault Vault'}
-              </ActionButton>
-            )}
+            <ActionButton
+              variant="secondary"
+              size="md"
+              icon={<Server />}
+              onClick={() => setSshModalOpen(true)}
+            >
+              {zh ? '接入 SSH 显卡' : 'Add SSH GPU'}
+            </ActionButton>
+            <ActionButton
+              variant="secondary"
+              size="md"
+              icon={isCloudMode ? <Upload /> : <FolderSearch />}
+              onClick={() => {
+                setTransferInitialTab(isCloudMode ? 'vault' : 'scan');
+                setTransferInitialVaultMode('export');
+                setTransferHubOpen(true);
+              }}
+            >
+              {isCloudMode
+                ? zh
+                  ? '.chvault 迁移包'
+                  : '.chvault Vault'
+                : zh
+                  ? '本地导入/备份'
+                  : 'Import / Vault'}
+            </ActionButton>
             <ActionButton
               variant="secondary"
               size="md"
@@ -854,8 +976,8 @@ export function AccountPoolPage({
               onClick={() => setSelfTestOpen(true)}
               title={
                 zh
-                  ? '系统功能自检：检测加密保险箱、Google 官方网络连通性与 MCP 路由'
-                  : 'System Self-Test: check encrypted vault, Google connectivity & MCP router'
+                  ? '系统功能自检：检测加密保险箱、网络连通性与 MCP 路由'
+                  : 'System Self-Test: check encrypted vault, connectivity & MCP router'
               }
             >
               {zh ? '系统自检' : 'Self-Test'}
@@ -864,109 +986,27 @@ export function AccountPoolPage({
         }
       />
 
-      {/* Google Colab Free-First Toggle + 3-Way Onboarding */}
+      {/* 3-Way Compute Node Onboarding */}
       <>
-          <LayeredCard
-            padding="sm"
-            staggerIndex={0}
-            className="rounded-[20px]"
-            style={
-              isFreeFirstActive
-                ? {
-                    borderColor: 'var(--emerald-border)',
-                    backgroundImage:
-                      'linear-gradient(135deg, var(--emerald-soft) 0%, var(--surface-2) 62%)',
-                  }
-                : undefined
-            }
-          >
-            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 px-1 py-0.5">
-              <div className="flex items-start gap-3.5 min-w-0">
-                <span
-                  className="flex items-center justify-center w-10 h-10 shrink-0 rounded-2xl border"
-                  style={{
-                    backgroundColor: isFreeFirstActive ? 'var(--emerald)' : 'var(--surface-1)',
-                    borderColor: isFreeFirstActive ? 'var(--emerald)' : 'var(--border-subtle)',
-                    color: isFreeFirstActive ? '#FFFFFF' : 'var(--text-secondary)',
-                    boxShadow: isFreeFirstActive ? '0 6px 16px -4px rgba(22, 163, 74, 0.35)' : undefined,
-                  }}
-                >
-                  <Gift className="w-5 h-5" />
-                </span>
-
-                <div className="min-w-0 space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h2 className="text-[15px] font-bold tracking-tight text-fg">
-                      {t('pool.free_first_title')}
-                    </h2>
-                    <StatusPill
-                      tone={isFreeFirstActive ? 'emerald' : 'neutral'}
-                      size="xs"
-                      dot
-                      pulse={isFreeFirstActive}
-                    >
-                      {isFreeFirstActive ? t('pool.free_first_on') : t('pool.free_first_off')}
-                    </StatusPill>
-                    {freePoolStats.colabFreeCount > 0 && (
-                      <StatusPill tone="sky" size="xs" mono>
-                        {zh
-                          ? `Colab 免费窗口：${freePoolStats.colabFreeCount} 个`
-                          : `Colab free windows: ${freePoolStats.colabFreeCount}`}
-                      </StatusPill>
-                    )}
-                  </div>
-
-                  <p className="text-[12.5px] leading-relaxed text-fg-secondary">
-                    {t('pool.free_first_desc')}
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2.5 shrink-0 lg:pl-3">
-                <label className="inline-flex items-center gap-2.5 px-3 py-1.5 rounded-full border bg-surface-2 border-line cursor-pointer select-none shadow-[var(--shadow-control)] hover:border-line-strong transition-colors">
-                  <span className="text-[12px] font-semibold text-fg">
-                    {!policyLoaded
-                      ? zh
-                        ? '策略加载中…'
-                        : 'Loading policy…'
-                      : isFreeFirstActive
-                        ? zh
-                          ? '零元优先调度中'
-                          : '$0 Priority ON'
-                        : zh
-                          ? '点击开启零元优先'
-                          : 'Turn ON $0 Priority'}
-                  </span>
-                  <Switch
-                    checked={isFreeFirstActive}
-                    disabled={!policyLoaded || togglingFreeFirst}
-                    onChange={(next) => void handleToggleFreeFirst(next)}
-                    label={t('pool.free_first_title')}
-                  />
-                </label>
-              </div>
-            </div>
-          </LayeredCard>
-
           <LayeredCard padding="sm" staggerIndex={0}>
             <div className="mb-3 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 px-0.5">
-              <h2 className="text-[13.5px] font-semibold text-fg">
-                {zh ? '添加 Google Colab 算力账号' : 'Add Google Colab Accounts'}
-              </h2>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-[13.5px] font-semibold text-fg">
+                  {zh ? '接入新的算力节点' : 'Add Compute Nodes'}
+                </h2>
+                <StatusPill tone="emerald" size="xs">
+                  {zh ? 'Google Colab · SSH 显卡机器' : 'Google Colab · SSH GPU'}
+                </StatusPill>
+              </div>
               <span className="inline-flex items-center gap-1.5 text-[11.5px] text-fg-muted">
                 <ShieldCheck className="w-3.5 h-3.5 shrink-0 text-[var(--emerald-text)]" />
                 {zh
-                  ? '凭证经 AES-256-GCM 加密保存在本机，绝不经手密码'
-                  : 'Encrypted locally with AES-256-GCM — zero password exposure'}
+                  ? '所有凭证经 AES-256-GCM 加密保存在本机，永不上传第三方'
+                  : 'All credentials AES-256-GCM encrypted locally — never leaves your host'}
               </span>
             </div>
 
-            <div
-              className={cn(
-                'ui-stagger grid grid-cols-1 gap-3.5',
-                onboardingWays.length === 2 ? 'sm:grid-cols-2' : 'sm:grid-cols-3',
-              )}
-            >
+            <div className="ui-stagger grid grid-cols-1 gap-3.5 sm:grid-cols-2">
               {onboardingWays.map((way) => (
                 <button
                   key={way.key}
@@ -974,19 +1014,26 @@ export function AccountPoolPage({
                   onClick={way.onClick}
                   className="ui-bento-tile group items-stretch gap-3 text-left cursor-pointer"
                 >
-                  <span className="flex items-start justify-between gap-3">
-                    <span
-                      className={cn(
-                        'flex items-center justify-center w-9 h-9 shrink-0 rounded-xl [&>svg]:w-[18px] [&>svg]:h-[18px]',
-                        way.primary && 'ui-glow-badge',
+                  <span className="flex items-start justify-between gap-2">
+                    <span className="flex items-center gap-2 min-w-0">
+                      <span
+                        className={cn(
+                          'flex items-center justify-center w-9 h-9 shrink-0 rounded-xl [&>svg]:w-[18px] [&>svg]:h-[18px]',
+                          way.primary && 'ui-glow-badge',
+                        )}
+                        style={
+                          way.primary
+                            ? undefined
+                            : { color: `var(--${way.tint}-text)`, backgroundColor: `var(--${way.tint}-soft)` }
+                        }
+                      >
+                        {way.icon}
+                      </span>
+                      {way.badge && (
+                        <StatusPill tone={way.primary ? 'neutral' : way.tint} size="xs">
+                          {way.badge}
+                        </StatusPill>
                       )}
-                      style={
-                        way.primary
-                          ? undefined
-                          : { color: `var(--${way.tint}-text)`, backgroundColor: `var(--${way.tint}-soft)` }
-                      }
-                    >
-                      {way.icon}
                     </span>
                     <ArrowRight className="w-4 h-4 mt-1 shrink-0 text-fg-muted transition-transform duration-200 group-hover:translate-x-0.5 group-hover:text-accent-text" />
                   </span>
@@ -1025,53 +1072,170 @@ export function AccountPoolPage({
         </Notice>
       )}
 
-      {/* Filters */}
+      {/* Filters: Provider Tabs + Optional Group Pills + Search */}
       {activeTabAccounts.length > 0 && (
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-          <SegmentedTabs
-            size="sm"
-            aria-label={zh ? '分组筛选' : 'Group filter'}
-            className="min-w-0"
-            value={groupFilter}
-            onChange={setGroupFilter}
-            options={[
-              {
-                value: 'all',
-                label: zh ? '全部 Colab 账号' : 'All Colab Accounts',
-                count: activeTabAccounts.length,
-              },
-              ...allGroups.map((g) => ({
-                value: g,
-                label: `#${g}`,
-                count: activeTabAccounts.filter((a) => (a.groups || []).includes(g)).length,
-              })),
-            ]}
-          />
-
-          <div className="relative w-full sm:w-64 shrink-0">
-            <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-fg-muted pointer-events-none" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder={zh ? '搜索邮箱 / 备注 / 分组…' : 'Search email / alias / group…'}
-              className="ui-input pl-8 w-full sm:w-64"
+        <div className="space-y-2.5">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <SegmentedTabs<'all' | ProviderType>
+              size="sm"
+              aria-label={zh ? '平台筛选' : 'Provider filter'}
+              className="min-w-0"
+              value={providerFilter}
+              onChange={(next) => {
+                setProviderFilter(next);
+                setGroupFilter('all');
+              }}
+              options={[
+                {
+                  value: 'all',
+                  label: zh ? '全部节点' : 'All Nodes',
+                  count: providerCounts.all,
+                },
+                {
+                  value: 'colab',
+                  label: 'Colab',
+                  count: providerCounts.colab,
+                },
+                {
+                  value: 'ssh',
+                  label: zh ? 'SSH 显卡' : 'SSH GPU',
+                  count: providerCounts.ssh,
+                },
+              ]}
             />
+
+            <div className="relative w-full sm:w-64 shrink-0">
+              <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-fg-muted pointer-events-none" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder={
+                  zh ? '搜索邮箱 / SSH 主机 / 显卡 / 分组…' : 'Search email / SSH host / GPU / group…'
+                }
+                className="ui-input pl-8 w-full sm:w-64"
+              />
+            </div>
+          </div>
+
+          {/* Secondary Filter Bar: Group Pills + Hide Non-Scheduling Toggle + Reset Custom Order */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+              {allGroups.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setGroupFilter('all')}
+                    className={cn(
+                      'rounded-full px-2.5 py-0.5 text-[11px] font-medium border transition-colors cursor-pointer',
+                      groupFilter === 'all'
+                        ? 'bg-surface-2 text-fg border-[var(--accent)] font-semibold'
+                        : 'bg-surface-1 text-fg-muted border-line-faint hover:text-fg',
+                    )}
+                  >
+                    {zh ? '全部分组' : 'All groups'}
+                  </button>
+                  {allGroups.map((g) => {
+                    const active = groupFilter === g;
+                    return (
+                      <button
+                        key={g}
+                        type="button"
+                        onClick={() => setGroupFilter(active ? 'all' : g)}
+                        className={cn(
+                          'rounded-full px-2.5 py-0.5 text-[11px] ch-num font-medium border transition-colors cursor-pointer',
+                          active
+                            ? 'bg-surface-2 text-fg border-[var(--accent)] font-semibold'
+                            : 'bg-surface-1 text-fg-muted border-line-faint hover:text-fg',
+                        )}
+                      >
+                        #{g}
+                      </button>
+                    );
+                  })}
+                </>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0 ml-auto">
+              {hasEffectiveCustomOrder && (
+                <button
+                  type="button"
+                  onClick={handleResetCustomOrder}
+                  className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium border border-line-faint bg-surface-1 text-fg-muted hover:text-fg hover:bg-surface-2 hover:border-line-strong transition-colors cursor-pointer"
+                  title={zh ? '清除手动拖动排序，恢复默认顺序' : 'Clear custom drag order'}
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>{zh ? '恢复默认顺序' : 'Reset order'}</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                aria-pressed={hideNonScheduling}
+                onClick={() => handleToggleHideNonScheduling(!hideNonScheduling)}
+                className={cn(
+                  'inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11.5px] font-medium border transition-all cursor-pointer whitespace-nowrap',
+                  hideNonScheduling
+                    ? 'bg-[var(--accent)] text-[var(--accent-fg)] border-transparent font-semibold shadow-[var(--shadow-control)]'
+                    : 'bg-surface-2 text-fg-secondary border-line-faint hover:text-fg hover:border-line-strong shadow-[var(--shadow-control)]',
+                )}
+                title={
+                  zh
+                    ? '隐藏已取消调度、暂停或状态异常不可调度的账号卡片'
+                    : 'Hide disabled, paused, or non-schedulable account cards'
+                }
+              >
+                {hideNonScheduling ? (
+                  <Eye className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <EyeOff className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>
+                  {hideNonScheduling
+                    ? zh
+                      ? '已隐藏非调度账号'
+                      : 'Hiding non-scheduling'
+                    : zh
+                      ? '隐藏非调度账号'
+                      : 'Hide non-scheduling'}
+                </span>
+                {nonSchedulingAccounts.length > 0 && (
+                  <span
+                    className={cn(
+                      'ch-num inline-flex items-center justify-center min-w-[18px] h-[17px] px-1.5 rounded-full text-[10.5px] font-semibold',
+                      !hideNonScheduling && 'bg-surface-1 text-fg-muted',
+                    )}
+                    style={
+                      hideNonScheduling
+                        ? {
+                            backgroundColor:
+                              'color-mix(in srgb, var(--accent-fg) 15%, transparent)',
+                            color: 'var(--accent-fg)',
+                          }
+                        : undefined
+                    }
+                  >
+                    {nonSchedulingAccounts.length}
+                  </span>
+                )}
+              </button>
+            </div>
           </div>
         </div>
       )}
 
-      {/* Airy account cards — a card opens the inspector drawer */}
-      {filtered.length === 0 ? (
+      {/* Airy account cards — draggable to reorder, non-scheduling always pinned at bottom */}
+      {visibleAccountCount === 0 ? (
         <LayeredCard padding="none" staggerIndex={1}>
           {activeTabAccounts.length === 0 ? (
             <EmptyState
               icon={<ShieldCheck />}
-              title={zh ? '还没有 Google Colab 账号，先添加第一个吧' : 'No Colab accounts yet — add your first one'}
+              title={zh ? '还没有接入算力节点，先添加第一个吧' : 'No compute nodes yet — add your first one'}
                 description={
                   zh
-                    ? '最快的方式是用 Google 登录添加自己的账号，大约 1 分钟，全程不用填密码。添加后即可在 AI 聊天与应用商店中直接调用云端显卡。'
-                    : 'Sign in with Google OAuth (no password needed) to unlock cloud GPUs for AI Chat, ComfyUI, and JupyterLab.'
+                    ? '支持 Google Colab OAuth 与 AutoDL / 云租机 / 闲鱼 SSH 多卡机器一键接入。'
+                    : 'Connect Google Colab via OAuth or any SSH GPU machine (AutoDL, rented cloud SSH, shared rigs, or lab servers).'
                 }
                 action={
                   <div className="flex flex-wrap items-center justify-center gap-2">
@@ -1080,60 +1244,51 @@ export function AccountPoolPage({
                       icon={<Plus />}
                       onClick={() => setOauthWizardOpen(true)}
                     >
-                      {isCloudMode
-                        ? zh
-                          ? '远程 PKCE 浏览器授权'
-                          : 'Remote PKCE Sign-In'
-                        : zh
-                          ? '添加我的 Colab 账号'
-                          : 'Add My Colab Account'}
+                      {zh ? '添加 Colab 账号' : 'Add Colab Account'}
                     </ActionButton>
-                    {isCloudMode ? (
-                      <ActionButton
-                        variant="secondary"
-                        icon={<Lock />}
-                        onClick={() => {
-                          setTransferInitialTab('vault');
-                          setTransferInitialVaultMode('import');
-                          setTransferHubOpen(true);
-                        }}
-                      >
-                        {zh ? '导入 .chvault 迁移包' : 'Import .chvault'}
-                      </ActionButton>
-                    ) : (
-                      <ActionButton
-                        variant="secondary"
-                        icon={<FolderSearch />}
-                        onClick={() => {
-                          setTransferInitialTab('scan');
-                          setTransferInitialVaultMode('export');
-                          setTransferHubOpen(true);
-                        }}
-                      >
-                        {zh ? '导入本机已有登录' : 'Import Local Login'}
-                      </ActionButton>
-                    )}
                     <ActionButton
                       variant="secondary"
-                      icon={<Activity />}
-                      onClick={() => setSelfTestOpen(true)}
+                      icon={<Server />}
+                      onClick={() => setSshModalOpen(true)}
                     >
-                      {zh ? '系统自检' : 'Self-Test'}
+                      {zh ? '接入 SSH 显卡机器' : 'Add SSH GPU Machine'}
                     </ActionButton>
                   </div>
                 }
               />
+          ) : hiddenNonSchedulingCount > 0 ? (
+            <EmptyState
+              icon={<EyeOff />}
+              title={zh ? '当前筛选下没有正在调度的账号' : 'No actively scheduling nodes here'}
+              description={
+                zh
+                  ? `已隐藏 ${hiddenNonSchedulingCount} 个已取消调度或暂停中的账号，可点击下方按钮展开查看。`
+                  : `${hiddenNonSchedulingCount} paused or non-scheduling account(s) are currently hidden.`
+              }
+              action={
+                <ActionButton
+                  variant="primary"
+                  icon={<Eye />}
+                  onClick={() => handleToggleHideNonScheduling(false)}
+                >
+                  {zh
+                    ? `显示这 ${hiddenNonSchedulingCount} 个非调度账号`
+                    : `Show ${hiddenNonSchedulingCount} hidden account(s)`}
+                </ActionButton>
+              }
+            />
           ) : (
             <EmptyState
               icon={<SearchX />}
-              title={zh ? '没有找到匹配的账号' : 'No matching accounts'}
+              title={zh ? '没有找到匹配的算力节点' : 'No matching compute nodes'}
               description={
-                zh ? '换一个分组，或清空搜索关键字试试。' : 'Try another group or clear the search.'
+                zh ? '换一个平台或分组筛选，或清空搜索关键字试试。' : 'Try another provider, group, or clear the search.'
               }
               action={
                 <ActionButton
                   variant="secondary"
                   onClick={() => {
+                    setProviderFilter('all');
                     setGroupFilter('all');
                     setSearch('');
                   }}
@@ -1145,270 +1300,810 @@ export function AccountPoolPage({
           )}
         </LayeredCard>
       ) : (
-        <div className="space-y-3">
-          {filtered.map((acct, index) => {
+        (() => {
+          const renderAccountCard = (
+            acct: Account,
+            index: number,
+            group: 'scheduling' | 'nonScheduling',
+            groupList: Account[],
+          ) => {
+            const prov = getAccountProvider(acct);
+            const isSSH = prov === 'ssh';
             const quota = computeQuota(acct);
+            const sshSlots = isSSH ? getSSHSlotCounts(acct) : null;
+            const sshState = isSSH ? getSSHNodeDisplayState(acct, zh) : null;
+            const sshExpiry = isSSH
+              ? getSSHRentalExpiryStatus(acct.provider_meta?.rental_expires_at, zh)
+              : null;
+
+            const ringValue = isSSH && sshState ? sshState.ringPct : quota.ringValue;
+            const ringLabel = isSSH && sshState ? sshState.ringLabel : undefined;
+            const ringTone: QuotaRingTone =
+              isSSH && sshState ? sshState.ringTone : quota.ringTone;
+
             const rowBusy = busyId === acct.id;
             const live = acct.live_burn_rate_cu_hr > 0 || acct.active_assignments > 0;
             const proxyLabel = acct.proxy ? acct.proxy.region || acct.proxy.name : '';
+            const primaryTitle = getAccountPrimaryTitle(acct, displayEmail);
+            const sshHourlyRate = isSSH
+              ? formatHourlyRate(acct.provider_meta?.cost_usd_per_hr, acct.provider_meta?.currency, zh)
+              : '';
+
+            const canDrag = !rowBusy && groupList.length > 1;
+            const isBeingDragged = draggingId === acct.id;
+            const showDropBefore =
+              draggingGroup === group &&
+              draggingId !== null &&
+              draggingId !== acct.id &&
+              dropIndicator?.group === group &&
+              dropIndicator?.targetId === acct.id &&
+              dropIndicator.position === 'before';
+            const showDropAfter =
+              draggingGroup === group &&
+              draggingId !== null &&
+              draggingId !== acct.id &&
+              dropIndicator?.group === group &&
+              dropIndicator?.targetId === acct.id &&
+              dropIndicator.position === 'after';
+
+            const handleKeyboardStep = (dir: -1 | 1) => {
+              const targetIdx = index + dir;
+              if (targetIdx < 0 || targetIdx >= groupList.length) return;
+              const targetAcct = groupList[targetIdx];
+              if (!targetAcct) return;
+              commitReorderInGroup(group, acct.id, targetAcct.id, dir < 0 ? 'before' : 'after');
+            };
 
             return (
-              <LayeredCard
-                key={acct.id}
-                interactive
-                padding="sm"
-                staggerIndex={index + 1}
-                className="rounded-[20px]"
-                aria-label={
-                  zh ? `查看账号 ${displayEmail(acct.email)}` : `Inspect ${displayEmail(acct.email)}`
-                }
-                onClick={() => {
-                  setFocusQuotaSection(false);
-                  setSelectedAccountId(acct.id);
-                }}
-              >
-                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-x-6 gap-y-4">
-                  {/* Leading CircularQuotaRing(38) + Identity & status */}
+              <div key={acct.id} className="relative">
+                {showDropBefore && (
                   <div
-                    className={cn(
-                      'min-w-0 flex-1 flex items-center gap-3.5',
-                      !acct.enabled && 'opacity-60',
-                    )}
+                    aria-hidden="true"
+                    className="pointer-events-none absolute -top-[7px] inset-x-3 z-20 flex items-center"
                   >
-                    <CircularQuotaRing
-                      value={quota.ringValue}
-                      size={38}
-                      strokeWidth={3.3}
-                      tone={quota.ringTone}
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: 'var(--sky)' }}
                     />
+                    <span
+                      className="h-[2.5px] flex-1 rounded-full"
+                      style={{ backgroundColor: 'var(--sky)' }}
+                    />
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: 'var(--sky)' }}
+                    />
+                  </div>
+                )}
 
-                    <div className="min-w-0 flex-1 space-y-1.5">
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
-                        <span className="ch-num text-[14px] font-bold text-fg truncate max-w-full">
-                          {acct.provider && acct.provider !== 'colab'
-                            ? acct.display_name || acct.alias || displayEmail(acct.email)
-                            : displayEmail(acct.email)}
-                        </span>
-                        <PlatformProviderBadge account={acct} />
-                        {(!acct.provider || acct.provider === 'colab') && (
-                          <SubscriptionTierBadge tier={acct.subscription_tier} />
-                        )}
-                        <AccountHealthBadge health={acct.health} />
-                        {acct.expiring_soon_cu > 0 && (
-                          <StatusPill tone="coral" size="xs" mono>
-                            {zh
-                              ? `临期 ${formatCU(acct.expiring_soon_cu, 0)} CU`
-                              : `${formatCU(acct.expiring_soon_cu, 0)} CU exp`}
-                          </StatusPill>
-                        )}
-                        {!acct.enabled && (
-                          <StatusPill tone="neutral" size="xs">
-                            {zh ? '已停用' : 'Disabled'}
-                          </StatusPill>
-                        )}
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-fg-muted">
-                        {acct.alias && <span className="font-medium text-fg-secondary">{acct.alias}</span>}
-                        {(acct.groups || []).map((g) => (
-                          <span key={g} className="ch-num">
-                            #{g}
-                          </span>
-                        ))}
-                        <StatusPill
-                          tone="neutral"
-                          size="xs"
-                          icon={<Wifi />}
-                          title={
-                            acct.proxy
-                              ? zh
-                                ? '已绑定独立代理，点开卡片可查看完整地址'
-                                : 'Pinned to a dedicated proxy — open the card for the full address'
-                              : zh
-                                ? '本机直接联网，未绑定代理'
-                                : 'Direct connection, no proxy bound'
+                <LayeredCard
+                  interactive
+                  padding="sm"
+                  staggerIndex={Math.min(index + 1, 8)}
+                  draggable={canDrag}
+                  onPointerDownCapture={(e) => {
+                    const targetEl = e.target instanceof Element ? e.target : null;
+                    pointerDownBlockedDragRef.current = Boolean(
+                      targetEl &&
+                        !targetEl.closest('[data-drag-handle="true"]') &&
+                        targetEl.closest('button, a, input, select, textarea, [role="switch"]'),
+                    );
+                  }}
+                  onDragStart={(e) => {
+                    if (!canDrag || pointerDownBlockedDragRef.current) {
+                      e.preventDefault();
+                      pointerDownBlockedDragRef.current = false;
+                      return;
+                    }
+                    const targetEl = e.target instanceof Element ? e.target : null;
+                    if (
+                      targetEl &&
+                      !targetEl.closest('[data-drag-handle="true"]') &&
+                      targetEl.closest('button, a, input, select, textarea, [role="switch"]')
+                    ) {
+                      e.preventDefault();
+                      return;
+                    }
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData('text/plain', acct.id);
+                    setDraggingId(acct.id);
+                    setDraggingGroup(group);
+                  }}
+                  onDragOver={(e) => {
+                    if (!draggingId) return;
+                    if (draggingGroup !== group) {
+                      if (dropIndicator !== null) setDropIndicator(null);
+                      return;
+                    }
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    if (draggingId === acct.id) {
+                      if (dropIndicator !== null) setDropIndicator(null);
+                      return;
+                    }
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const pos: 'before' | 'after' =
+                      e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                    if (
+                      dropIndicator?.group !== group ||
+                      dropIndicator?.targetId !== acct.id ||
+                      dropIndicator.position !== pos
+                    ) {
+                      setDropIndicator({ group, targetId: acct.id, position: pos });
+                    }
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (draggingGroup !== group) {
+                      markDragEnded();
+                      return;
+                    }
+                    const sourceId = draggingId || e.dataTransfer.getData('text/plain');
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const pos: 'before' | 'after' =
+                      dropIndicator?.group === group && dropIndicator?.targetId === acct.id
+                        ? dropIndicator.position
+                        : e.clientY < rect.top + rect.height / 2
+                          ? 'before'
+                          : 'after';
+                    if (sourceId && sourceId !== acct.id) {
+                      commitReorderInGroup(group, sourceId, acct.id, pos);
+                    }
+                    markDragEnded();
+                  }}
+                  onDragEnd={markDragEnded}
+                  className={cn(
+                    'rounded-[20px] transition-all',
+                    isBeingDragged && 'opacity-45 scale-[0.992] border-dashed border-[var(--sky)]',
+                    group === 'nonScheduling' && !isBeingDragged && 'bg-surface-1/75',
+                  )}
+                  aria-label={
+                    zh ? `查看节点 ${primaryTitle}` : `Inspect ${primaryTitle}`
+                  }
+                  onClick={() => {
+                    if (justDraggedRef.current) return;
+                    setFocusQuotaSection(false);
+                    setFocusWipeSection(false);
+                    setSelectedAccountId(acct.id);
+                  }}
+                >
+                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-x-6 gap-y-4">
+                    {/* Leading Drag Grip + CircularQuotaRing(38) + Identity & status */}
+                    <div
+                      className={cn(
+                        'min-w-0 flex-1 flex items-center gap-3',
+                        !acct.enabled && 'opacity-65',
+                      )}
+                    >
+                      {canDrag && (
+                        <span
+                          data-drag-handle="true"
+                          role="button"
+                          tabIndex={0}
+                          aria-label={
+                            zh
+                              ? `拖动调整 ${primaryTitle} 的显示顺序（也可用方向键 ↑↓ 移动）`
+                              : `Drag to reorder ${primaryTitle} (or use Arrow Up/Down)`
                           }
+                          title={
+                            zh
+                              ? '按住拖动调整顺序（聚焦后也可用 ↑ ↓ 微调）'
+                              : 'Drag to reorder (or press ↑ / ↓ when focused)'
+                          }
+                          onClick={(e) => e.stopPropagation()}
+                          onKeyDown={(e) => {
+                            if (e.key === 'ArrowUp') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              handleKeyboardStep(-1);
+                            } else if (e.key === 'ArrowDown') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              handleKeyboardStep(1);
+                            }
+                          }}
+                          className="-ml-1 flex items-center justify-center w-6 h-8 rounded-lg text-fg-muted/55 hover:text-fg hover:bg-surface-1 cursor-grab active:cursor-grabbing shrink-0 transition-colors"
                         >
-                          {acct.proxy ? proxyLabel : zh ? '直连' : 'Direct'}
-                        </StatusPill>
+                          <GripVertical className="w-4 h-4" />
+                        </span>
+                      )}
+
+                      <CircularQuotaRing
+                        value={ringValue}
+                        size={38}
+                        strokeWidth={3.3}
+                        tone={ringTone}
+                        label={ringLabel}
+                      />
+
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+                          <span className="ch-num text-[14px] font-bold text-fg truncate max-w-full">
+                            {prov === 'colab' ? displayEmail(acct.email) : primaryTitle}
+                          </span>
+                          <PlatformProviderBadge account={acct} />
+                          {prov === 'colab' && (
+                            <SubscriptionTierBadge tier={acct.subscription_tier} />
+                          )}
+                          <AccountHealthBadge health={acct.health} />
+
+                          {/* SSH Multi-GPU / CPU-Only Pill + Auth Mode + CUDA + Low Disk + Rental Expiry */}
+                          {isSSH && sshState && (
+                            <StatusPill
+                              tone={sshState.tone}
+                              size="xs"
+                              mono
+                              icon={<Cpu />}
+                              title={sshState.healthReason || undefined}
+                            >
+                              {formatSSHGpuSummaryPill(acct, zh)}
+                            </StatusPill>
+                          )}
+                          {isSSH && (
+                            <StatusPill
+                              tone="neutral"
+                              size="xs"
+                              mono
+                              icon={acct.provider_meta?.ssh_auth_mode === 'password' ? <Lock /> : <KeyRound />}
+                            >
+                              {formatSSHAuthBadge(acct.provider_meta, zh)}
+                            </StatusPill>
+                          )}
+                          {isSSH && acct.provider_meta?.cuda_version && (
+                            <StatusPill tone="sky" size="xs" mono>
+                              CUDA {acct.provider_meta.cuda_version}
+                            </StatusPill>
+                          )}
+                          {isSSH &&
+                            acct.provider_meta?.disk_free_gb != null &&
+                            acct.provider_meta.disk_free_gb > 0 &&
+                            acct.provider_meta.disk_free_gb < 15 && (
+                              <StatusPill tone="coral" size="xs" mono icon={<HardDrive />}>
+                                {zh
+                                  ? `磁盘紧张 ${formatGBCompact(acct.provider_meta.disk_free_gb)}`
+                                  : `Low disk ${formatGBCompact(acct.provider_meta.disk_free_gb)}`}
+                              </StatusPill>
+                            )}
+                          {isSSH && sshExpiry?.hasExpiry && (
+                            <StatusPill
+                              tone={
+                                sshExpiry.urgent
+                                  ? 'coral'
+                                  : sshExpiry.warning
+                                    ? 'amber'
+                                    : 'neutral'
+                              }
+                              size="xs"
+                              mono
+                              icon={<Clock />}
+                            >
+                              {sshExpiry.badgeText}
+                            </StatusPill>
+                          )}
+
+                          {/* Colab Expiring CU */}
+                          {prov === 'colab' && acct.expiring_soon_cu > 0 && (
+                            <StatusPill tone="coral" size="xs" mono>
+                              {zh
+                                ? `临期 ${formatCU(acct.expiring_soon_cu, 0)} CU`
+                                : `${formatCU(acct.expiring_soon_cu, 0)} CU exp`}
+                            </StatusPill>
+                          )}
+                          {!acct.enabled && (
+                            <StatusPill tone="neutral" size="xs">
+                              {zh ? '已停用' : 'Disabled'}
+                            </StatusPill>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-fg-muted">
+                          {prov === 'colab' && acct.alias && (
+                            <span className="font-medium text-fg-secondary">{acct.alias}</span>
+                          )}
+                          {isSSH && acct.provider_meta?.ssh_host && (
+                            <span className="ch-num font-medium text-fg-secondary">
+                              {`${acct.provider_meta.ssh_user || 'root'}@${acct.provider_meta.ssh_host}:${acct.provider_meta.ssh_port || 22}`}
+                            </span>
+                          )}
+                          {(acct.groups || []).map((g) => (
+                            <span key={g} className="ch-num">
+                              #{g}
+                            </span>
+                          ))}
+                          <StatusPill
+                            tone="neutral"
+                            size="xs"
+                            icon={<Wifi />}
+                            title={
+                              acct.proxy
+                                ? zh
+                                  ? '已绑定独立代理，点开卡片可查看完整地址'
+                                  : 'Pinned to a dedicated proxy — open the card for the full address'
+                                : zh
+                                  ? '本机直接联网，未绑定代理'
+                                  : 'Direct connection, no proxy bound'
+                            }
+                          >
+                            {acct.proxy ? proxyLabel : zh ? '直连' : 'Direct'}
+                          </StatusPill>
+                        </div>
+                        {acct.health_reason && (isAccountHealthCritical(acct.health) || (isSSH && sshState && !sshState.schedulable)) && (
+                          <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--coral-text)]">
+                            <span className="truncate max-w-[440px]" title={acct.health_reason}>
+                              {acct.health_reason}
+                            </span>
+                            {isSSH && sshState?.isHostKeyMismatch && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setEditingSshAccount(acct);
+                                  setSshModalOpen(true);
+                                }}
+                                className="inline-flex items-center gap-1 font-semibold underline underline-offset-2 cursor-pointer bg-transparent border-0 p-0 text-[var(--amber-text)] hover:opacity-85 shrink-0"
+                              >
+                                {zh ? '编辑并信任新指纹' : 'Edit & Trust New FP'}
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
                     </div>
-                  </div>
 
-                  {/* Balance, runtime (`633.24 / 2,500 CU · 25%`) and SegmentedQuotaBar(18) */}
-                  <div
-                    className={cn(
-                      'w-full sm:w-[320px] lg:shrink-0 space-y-2',
-                      !acct.enabled && 'opacity-60',
-                    )}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      {quota.isColabFreeOnly ? (
+                    {/* Middle Telemetry Column (Provider-Aware!) */}
+                    <div
+                      className={cn(
+                        'w-full sm:w-[320px] lg:shrink-0 space-y-2',
+                        !acct.enabled && 'opacity-65',
+                      )}
+                    >
+                      {isSSH && sshSlots && sshState ? (
                         <>
-                          <span className="ch-num text-[14px] leading-5 font-bold text-fg">
-                            {zh ? 'Colab 免费动态窗口' : 'Colab Free Window'}
-                            <span className="ml-1.5 text-[11px] font-semibold text-fg-muted">
-                              · {Math.round(quota.ringValue)}%
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="ch-num text-[14px] leading-5 font-bold text-fg">
+                              {sshState.kind === 'cpu_only'
+                                ? zh
+                                  ? '纯 CPU 节点 (0 GPU)'
+                                  : 'CPU-Only Node (0 GPUs)'
+                                : zh
+                                  ? `${sshState.freeSlots} / ${sshSlots.total} 张显卡空闲`
+                                  : `${sshState.freeSlots} / ${sshSlots.total} GPUs Free`}
+                              <span className="ml-1.5 text-[11px] font-semibold text-fg-muted">
+                                · {sshState.barPct}%
+                              </span>
                             </span>
-                          </span>
-                          <StatusPill tone="sky" size="xs" mono>
-                            T4 16GB · $0
-                          </StatusPill>
+                            {sshHourlyRate ? (
+                              <StatusPill tone="neutral" size="xs" mono>
+                                {sshHourlyRate}
+                              </StatusPill>
+                            ) : (
+                              <StatusPill tone="emerald" size="xs" mono>
+                                {zh ? '自有 / 包月' : 'Dedicated'}
+                              </StatusPill>
+                            )}
+                          </div>
+
+                          <SegmentedQuotaBar
+                            value={sshState.barPct}
+                            segments={Math.max(8, Math.min(18, sshSlots.total > 0 ? sshSlots.total * 2 : 16))}
+                            tone={sshState.barTone}
+                          />
+
+                          <div className="ch-num text-[11px] text-fg-muted flex flex-wrap items-center justify-between gap-x-2.5 gap-y-0.5">
+                            <span className="truncate">
+                              {formatSSHHostSpecsCompact(acct.provider_meta, zh) ||
+                                (zh
+                                  ? `${sshSlots.busy} 张占用 · 工作区 ${acct.provider_meta?.ssh_work_dir || '~/.colabhive_work'}`
+                                  : `${sshSlots.busy} busy · workdir ${acct.provider_meta?.ssh_work_dir || '~/.colabhive_work'}`)}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setFocusQuotaSection(false);
+                                setFocusWipeSection(true);
+                                setSelectedAccountId(acct.id);
+                              }}
+                              className="inline-flex items-center gap-1 text-[11px] font-semibold text-fg-secondary hover:text-fg underline decoration-dotted underline-offset-2 cursor-pointer bg-transparent border-0 p-0 shrink-0"
+                            >
+                              <Eraser className="w-3 h-3" />
+                              <span>{zh ? '退租清理' : 'Pre-Checkout Wipe'}</span>
+                            </button>
+                          </div>
                         </>
                       ) : (
                         <>
-                          <span className="ch-num text-[14.5px] leading-5 font-bold text-fg">
-                            <AnimatedNumber
-                              value={acct.is_contributor ? quota.schedulableCu : acct.paid_cu_balance}
-                              format={fmtCU}
-                            />
-                            <span className="mx-1 text-[12px] font-medium text-fg-muted">/</span>
-                            <span className="text-[13px] font-semibold text-fg-secondary">
-                              {fmtSmartCU(quota.cycleTotalCu)} CU
+                          <div className="flex items-center justify-between gap-2">
+                            {quota.isColabFreeOnly ? (
+                              <>
+                                <span className="ch-num text-[14px] leading-5 font-bold text-fg">
+                                  {zh ? 'Colab 免费动态窗口' : 'Colab Free Window'}
+                                  <span className="ml-1.5 text-[11px] font-semibold text-fg-muted">
+                                    · {Math.round(quota.ringValue)}%
+                                  </span>
+                                </span>
+                                <StatusPill tone="sky" size="xs" mono>
+                                  T4 16GB · $0
+                                </StatusPill>
+                              </>
+                            ) : (
+                              <>
+                                <span className="ch-num text-[14.5px] leading-5 font-bold text-fg">
+                                  <AnimatedNumber
+                                    value={acct.is_contributor ? quota.schedulableCu : acct.paid_cu_balance}
+                                    format={fmtCU}
+                                  />
+                                  <span className="mx-1 text-[12px] font-medium text-fg-muted">/</span>
+                                  <span className="text-[13px] font-semibold text-fg-secondary">
+                                    {fmtSmartCU(quota.cycleTotalCu)} CU
+                                  </span>
+                                  <span className="ml-1.5 text-[11px] font-semibold text-fg-muted">
+                                    · {Math.round(quota.ringValue)}%
+                                  </span>
+                                </span>
+                                <StatusPill
+                                  tone={acct.expiring_soon_cu > 0 ? 'coral' : live ? 'accent' : 'emerald'}
+                                  size="xs"
+                                  mono
+                                  title={
+                                    zh
+                                      ? '这个账号可自由支配的额度，大约能跑这么久的 G4 显卡'
+                                      : 'Roughly how long this account’s ready-to-use quota runs a G4'
+                                  }
+                                >
+                                  ≈ <AnimatedNumber value={quota.g4Hours} format={fmtHours} /> G4
+                                </StatusPill>
+                              </>
+                            )}
+                          </div>
+
+                          <SegmentedQuotaBar
+                            value={quota.barValue}
+                            segments={18}
+                            tone={quota.barTone}
+                          />
+
+                          <div className="ch-num text-[11px] text-fg-muted flex flex-wrap items-center justify-between gap-x-2.5 gap-y-0.5">
+                            <span className="inline-flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                              <span className={cn(acct.active_assignments > 0 && 'font-medium text-fg-secondary')}>
+                                {`${acct.active_assignments}/${acct.max_concurrent_vms} ${zh ? '台运行' : 'running'}`}
+                                {acct.custom_max_concurrent_vms ? (
+                                  <span className="ml-1 text-[10px] text-fg-muted">
+                                    ({zh ? '手动' : 'custom'})
+                                  </span>
+                                ) : null}
+                              </span>
+                              {acct.is_contributor ? (
+                                <span className="text-fg-secondary">
+                                  {zh
+                                    ? `保底 ${formatCU(quota.reserveCu, 0)} CU`
+                                    : `${formatCU(quota.reserveCu, 0)} CU reserve`}
+                                </span>
+                              ) : quota.reserveCu > 0 ? (
+                                <span className="text-[var(--sky-text)]">
+                                  {zh ? '保底自留' : 'Reserved'} {formatCU(quota.reserveCu, 0)} CU
+                                </span>
+                              ) : (
+                                <span>{zh ? '全部可自由支配' : 'All ready'}</span>
+                              )}
+                              {acct.live_burn_rate_cu_hr > 0 && (
+                                <span className="inline-flex items-center gap-1 font-semibold text-[var(--coral-text)]">
+                                  <Flame className="w-3 h-3" />
+                                  {formatCU(acct.live_burn_rate_cu_hr)} CU/h
+                                </span>
+                              )}
                             </span>
-                            <span className="ml-1.5 text-[11px] font-semibold text-fg-muted">
-                              · {Math.round(quota.ringValue)}%
-                            </span>
-                          </span>
-                          <StatusPill
-                            tone={acct.expiring_soon_cu > 0 ? 'coral' : live ? 'accent' : 'emerald'}
-                            size="xs"
-                            mono
-                            title={
-                              zh
-                                ? '这个账号可自由支配的额度，大约能跑这么久的 G4 显卡'
-                                : 'Roughly how long this account’s ready-to-use quota runs a G4'
-                            }
-                          >
-                            ≈ <AnimatedNumber value={quota.g4Hours} format={fmtHours} /> G4
-                          </StatusPill>
+
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setFocusWipeSection(false);
+                                setFocusQuotaSection(true);
+                                setSelectedAccountId(acct.id);
+                              }}
+                              className="inline-flex items-center gap-1 text-[11px] font-semibold text-fg-secondary hover:text-fg underline decoration-dotted underline-offset-2 cursor-pointer bg-transparent border-0 p-0 shrink-0"
+                            >
+                              <Settings2 className="w-3 h-3" />
+                              <span>{zh ? '额度与并发' : 'Quota & Slots'}</span>
+                            </button>
+                          </div>
                         </>
                       )}
                     </div>
 
-                    <SegmentedQuotaBar
-                      value={quota.barValue}
-                      segments={18}
-                      tone={quota.barTone}
-                    />
+                    {/* GPU availability dots (SSH shows live #0..#7 slot pills; Colab/Cloud shows tier dots) */}
+                    <div
+                      className={cn(
+                        'flex flex-wrap items-center gap-x-2 gap-y-1 lg:w-[144px] lg:shrink-0',
+                        !acct.enabled && 'opacity-65',
+                      )}
+                    >
+                      {isSSH && sshSlots && sshSlots.slots.length > 0 ? (
+                        sshSlots.slots.slice(0, 8).map((slot) => (
+                          <span
+                            key={slot.index}
+                            title={`GPU #${slot.index}: ${slot.name} · ${(slot.vram_used_mb / 1024).toFixed(1)}/${Math.round(slot.vram_total_mb / 1024)}GB · ${slot.idle ? (zh ? '空闲' : 'Idle') : zh ? '占用中' : 'Busy'}`}
+                            className="inline-flex items-center gap-1 text-[10.5px] ch-num text-fg-secondary"
+                          >
+                            <span
+                              className="w-1.5 h-1.5 rounded-full shrink-0"
+                              style={{
+                                backgroundColor: slot.idle ? 'var(--emerald)' : 'var(--amber)',
+                              }}
+                            />
+                            #{slot.index}
+                          </span>
+                        ))
+                      ) : (
+                        LIST_GPU_ORDER.map((g) => {
+                          const status = resolveGpuStatus(acct, g);
+                          const ent = acct.gpu_entitlements?.[g];
+                          return (
+                            <span
+                              key={g}
+                              title={gpuDotTitle(g, status, ent?.reason, zh)}
+                              className={cn(
+                                'inline-flex items-center gap-1.5 text-[11px] ch-num text-fg-secondary',
+                                status === 'INELIGIBLE' && 'opacity-55',
+                              )}
+                            >
+                              <span
+                                className="w-1.5 h-1.5 rounded-full shrink-0"
+                                style={{ backgroundColor: gpuDotColor(status) }}
+                              />
+                              {g}
+                            </span>
+                          );
+                        })
+                      )}
+                    </div>
 
-                    <div className="ch-num text-[11px] text-fg-muted flex flex-wrap items-center justify-between gap-x-2.5 gap-y-0.5">
-                      <span className="inline-flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
-                        <span className={cn(acct.active_assignments > 0 && 'font-medium text-fg-secondary')}>
-                          {`${acct.active_assignments}/${acct.max_concurrent_vms} ${zh ? '台运行' : 'running'}`}
-                        </span>
-                        {acct.is_contributor ? (
-                          <span className="text-fg-secondary">
-                            {zh
-                              ? `保底 ${formatCU(quota.reserveCu, 0)} CU`
-                              : `${formatCU(quota.reserveCu, 0)} CU reserve`}
-                          </span>
-                        ) : quota.reserveCu > 0 ? (
-                          <span className="text-[var(--sky-text)]">
-                            {zh ? '保底自留' : 'Reserved'} {formatCU(quota.reserveCu, 0)} CU
-                          </span>
-                        ) : (
-                          <span>{zh ? '全部可自由支配' : 'All ready'}</span>
-                        )}
-                        {acct.live_burn_rate_cu_hr > 0 && (
-                          <span className="inline-flex items-center gap-1 font-semibold text-[var(--coral-text)]">
-                            <Flame className="w-3 h-3" />
-                            {formatCU(acct.live_burn_rate_cu_hr)} CU/h
-                          </span>
-                        )}
-                      </span>
-
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setFocusQuotaSection(true);
-                          setSelectedAccountId(acct.id);
-                        }}
-                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-fg-secondary hover:text-fg underline decoration-dotted underline-offset-2 cursor-pointer bg-transparent border-0 p-0 shrink-0"
+                    {/* Trailing quick controls (including direct 2-click Quick-Delete Trash icon!) */}
+                    <div
+                      className="flex items-center gap-1.5 shrink-0"
+                      onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => e.stopPropagation()}
+                    >
+                      <ActionButton
+                        variant="secondary"
+                        size="xs"
+                        icon={<Activity />}
+                        onClick={() => openAccountDiagnostic(acct)}
+                        title={
+                          zh
+                            ? '连通自检：验证网络连通、凭证有效性与实时显卡/余额状态'
+                            : 'Run 1-click connectivity, auth & live hardware/balance diagnostic'
+                        }
                       >
-                        <Settings2 className="w-3 h-3" />
-                        <span>{zh ? '设置总额度' : 'Set Total CU'}</span>
-                      </button>
+                        {zh ? '自检' : 'Test'}
+                      </ActionButton>
+                      <IconButton
+                        label={zh ? '刷新状态' : 'Refresh status'}
+                        disabled={rowBusy}
+                        onClick={() => handleRefreshOne(acct.id)}
+                      >
+                        <RefreshCw className={cn('w-3.5 h-3.5', rowBusy && 'animate-spin')} />
+                      </IconButton>
+                      <IconButton
+                        label={zh ? '快速移除此节点' : 'Remove this node'}
+                        disabled={rowBusy}
+                        onClick={() => requestDeleteAccount(acct)}
+                        className="text-fg-muted hover:text-[var(--coral-text)] hover:bg-[var(--coral-soft)]"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </IconButton>
+                      <Switch
+                        checked={acct.enabled}
+                        onChange={() => handleToggleEnabled(acct)}
+                        disabled={rowBusy}
+                        label={
+                          acct.enabled
+                            ? zh
+                              ? '暂停使用这个节点'
+                              : 'Pause this node'
+                            : zh
+                              ? '恢复使用这个节点'
+                              : 'Resume this node'
+                        }
+                      />
+                      <ChevronRight className="w-4 h-4 text-fg-muted" aria-hidden="true" />
                     </div>
                   </div>
+                </LayeredCard>
 
-                  {/* GPU availability dots */}
+                {showDropAfter && (
                   <div
-                    className={cn(
-                      'flex flex-wrap items-center gap-x-2.5 gap-y-1 lg:w-[136px] lg:shrink-0',
-                      !acct.enabled && 'opacity-60',
-                    )}
+                    aria-hidden="true"
+                    className="pointer-events-none absolute -bottom-[7px] inset-x-3 z-20 flex items-center"
                   >
-                    {LIST_GPU_ORDER.map((g) => {
-                      const status = resolveGpuStatus(acct, g);
-                      const ent = acct.gpu_entitlements?.[g];
-                      return (
-                        <span
-                          key={g}
-                          title={gpuDotTitle(g, status, ent?.reason, zh)}
-                          className={cn(
-                            'inline-flex items-center gap-1.5 text-[11px] ch-num text-fg-secondary',
-                            status === 'INELIGIBLE' && 'opacity-55',
-                          )}
-                        >
-                          <span
-                            className="w-1.5 h-1.5 rounded-full shrink-0"
-                            style={{ backgroundColor: gpuDotColor(status) }}
-                          />
-                          {g}
-                        </span>
-                      );
-                    })}
-                  </div>
-
-                  {/* Trailing quick controls */}
-                  <div
-                    className="flex items-center gap-2 shrink-0"
-                    onClick={(e) => e.stopPropagation()}
-                    onKeyDown={(e) => e.stopPropagation()}
-                  >
-                    <ActionButton
-                      variant="secondary"
-                      size="xs"
-                      icon={<Activity />}
-                      onClick={() => openAccountDiagnostic(acct)}
-                      title={
-                        zh
-                          ? '连通自检：零算力验证网络出口、OAuth2 令牌与 Colab 官方实时额度'
-                          : 'Run 1-click connectivity, OAuth2 & live quota diagnostic (0.00 CU)'
-                      }
-                    >
-                      {zh ? '自检' : 'Test'}
-                    </ActionButton>
-                    <IconButton
-                      label={zh ? '刷新余额' : 'Refresh balance'}
-                      disabled={rowBusy}
-                      onClick={() => handleRefreshOne(acct.id)}
-                    >
-                      <RefreshCw className={cn('w-3.5 h-3.5', rowBusy && 'animate-spin')} />
-                    </IconButton>
-                    <Switch
-                      checked={acct.enabled}
-                      onChange={() => handleToggleEnabled(acct)}
-                      disabled={rowBusy}
-                      label={
-                        acct.enabled
-                          ? zh
-                            ? '暂停使用这个账号'
-                            : 'Pause this account'
-                          : zh
-                            ? '恢复使用这个账号'
-                            : 'Resume this account'
-                      }
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: 'var(--sky)' }}
                     />
-                    <ChevronRight className="w-4 h-4 text-fg-muted" aria-hidden="true" />
+                    <span
+                      className="h-[2.5px] flex-1 rounded-full"
+                      style={{ backgroundColor: 'var(--sky)' }}
+                    />
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: 'var(--sky)' }}
+                    />
                   </div>
-                </div>
-              </LayeredCard>
+                )}
+              </div>
             );
-          })}
-        </div>
+          };
+
+          const makePartitionDnDHandlers = (partition: 'scheduling' | 'nonScheduling') => ({
+            onDragOver: (e: React.DragEvent<HTMLDivElement>) => {
+              if (!draggingId) return;
+              if (draggingGroup !== partition) {
+                if (dropIndicator !== null) setDropIndicator(null);
+                return;
+              }
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'move';
+            },
+            onDragLeave: (e: React.DragEvent<HTMLDivElement>) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                setDropIndicator((prev) => (prev?.group === partition ? null : prev));
+              }
+            },
+            onDrop: (e: React.DragEvent<HTMLDivElement>) => {
+              e.preventDefault();
+              if (
+                draggingId &&
+                draggingGroup === partition &&
+                dropIndicator &&
+                dropIndicator.group === partition &&
+                dropIndicator.targetId !== draggingId
+              ) {
+                commitReorderInGroup(
+                  partition,
+                  draggingId,
+                  dropIndicator.targetId,
+                  dropIndicator.position,
+                );
+              }
+              markDragEnded();
+            },
+          });
+
+          return (
+            <div className="space-y-3">
+              {/* Scheduling-active accounts (always displayed first, draggable in custom order) */}
+              {schedulingAccounts.length > 0 && (
+                <div className="space-y-3" {...makePartitionDnDHandlers('scheduling')}>
+                  {schedulingAccounts.map((acct, index) =>
+                    renderAccountCard(acct, index, 'scheduling', schedulingAccounts),
+                  )}
+                </div>
+              )}
+
+              {/* Bottom partition for paused / cancelled / non-scheduling accounts */}
+              {!hideNonScheduling && visibleNonSchedulingAccounts.length > 0 && (
+                <>
+                  <div
+                    className="pt-2 pb-0.5 flex items-center gap-3"
+                    onDragOver={() => {
+                      if (dropIndicator !== null) setDropIndicator(null);
+                    }}
+                  >
+                    <div className="h-px flex-1 bg-line-faint" />
+                    <div className="inline-flex items-center gap-2 text-[11.5px] font-medium text-fg-muted">
+                      <PauseCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        {zh
+                          ? `非调度中 / 已取消调度（${visibleNonSchedulingAccounts.length}）`
+                          : `Not Scheduling / Paused (${visibleNonSchedulingAccounts.length})`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleHideNonScheduling(true)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border border-line-faint bg-surface-1 hover:bg-surface-2 hover:border-line-strong text-fg-secondary hover:text-fg transition-colors cursor-pointer"
+                      >
+                        <EyeOff className="w-3 h-3" />
+                        <span>{zh ? '隐藏' : 'Hide'}</span>
+                      </button>
+                    </div>
+                    <div className="h-px flex-1 bg-line-faint" />
+                  </div>
+
+                  <div className="space-y-3" {...makePartitionDnDHandlers('nonScheduling')}>
+                    {visibleNonSchedulingAccounts.map((acct, index) =>
+                      renderAccountCard(
+                        acct,
+                        index,
+                        'nonScheduling',
+                        visibleNonSchedulingAccounts,
+                      ),
+                    )}
+                  </div>
+                </>
+              )}
+
+              {/* Quiet strip at bottom when non-scheduling accounts are hidden */}
+              {hiddenNonSchedulingCount > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-dashed border-line bg-surface-1/65 px-4 py-2.5 text-[12px] text-fg-muted">
+                  <span className="inline-flex items-center gap-2 min-w-0">
+                    <EyeOff className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">
+                      {zh
+                        ? `已隐藏 ${hiddenNonSchedulingCount} 个非调度中 / 已取消调度的账号`
+                        : `${hiddenNonSchedulingCount} non-scheduling / paused account(s) hidden`}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleToggleHideNonScheduling(false)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11.5px] font-semibold bg-surface-2 border border-line hover:border-line-strong text-fg transition-colors cursor-pointer shrink-0 shadow-[var(--shadow-control)]"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>{zh ? '展开显示' : 'Show all'}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          );
+        })()
+      )}
+
+      {/* Read-only Delete-Only Section for Legacy Unsupported Providers (P1-7) */}
+      {legacyAccounts.length > 0 && (
+        <LayeredCard padding="md" className="rounded-[20px] border-[var(--amber-border)]">
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="space-y-0.5">
+                <h3 className="text-[13.5px] font-bold text-fg flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-[var(--amber-text)] shrink-0" />
+                  <span>
+                    {zh
+                      ? `历史遗留节点（已下线，仅支持清理删除 · ${legacyAccounts.length}）`
+                      : `Unsupported Legacy Nodes (Delete Only · ${legacyAccounts.length})`}
+                  </span>
+                </h3>
+                <p className="text-[12px] text-fg-muted">
+                  {zh
+                    ? '这些节点来自旧版本的已移除平台（如 RunPod / Vast.ai 1-Key），已自动排除出算力统计与调度；如需继续使用这些云主机，请改用「接入 SSH 显卡」。'
+                    : 'Imported from retired 1-Key cloud integrations (e.g. RunPod / Vast.ai). Excluded from scheduling and quota totals — remove them here or reconnect via SSH GPU Machine.'}
+                </p>
+              </div>
+            </div>
+            <div className="space-y-2">
+              {legacyAccounts.map((legacy) => (
+                <div
+                  key={legacy.id}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line-faint bg-surface-2/60 px-3.5 py-2.5"
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="text-[13px] font-semibold text-fg truncate">
+                        {legacy.alias || legacy.display_name || displayEmail(legacy.email)}
+                      </span>
+                      <StatusPill tone="amber" size="xs" mono>
+                        {String(legacy.provider || 'legacy')}
+                      </StatusPill>
+                    </div>
+                    <div className="ch-num text-[11.5px] text-fg-muted truncate">
+                      {displayEmail(legacy.email)} · ID {legacy.id}
+                    </div>
+                  </div>
+                  <ActionButton
+                    variant="danger"
+                    size="xs"
+                    icon={<Trash2 />}
+                    disabled={busyId === legacy.id}
+                    onClick={() => requestDeleteAccount(legacy)}
+                  >
+                    {zh ? '永久移除' : 'Delete'}
+                  </ActionButton>
+                </div>
+              ))}
+            </div>
+          </div>
+        </LayeredCard>
       )}
 
       {/* Account inspector drawer */}
@@ -1419,23 +2114,25 @@ export function AccountPoolPage({
           proxies={proxies}
           busy={busyId === editingAccount.id}
           focusQuota={focusQuotaSection}
+          focusWipe={focusWipeSection}
           onClose={() => {
             setFocusQuotaSection(false);
+            setFocusWipeSection(false);
             setSelectedAccountId(null);
           }}
           onRefresh={() => handleRefreshOne(editingAccount.id)}
           onOpenDiagnostic={() => openAccountDiagnostic(editingAccount)}
-          onToggleEnabled={() => handleToggleEnabled(editingAccount)}
-          onDelete={async () => {
-            const confirmed = await handleDeleteAccount(editingAccount);
-            if (confirmed) {
-              setFocusQuotaSection(false);
-              setSelectedAccountId(null);
-            }
+          onEditSSH={() => {
+            setSelectedAccountId(null);
+            setEditingSshAccount(editingAccount);
+            setSshModalOpen(true);
           }}
+          onToggleEnabled={() => handleToggleEnabled(editingAccount)}
+          onDelete={() => requestDeleteAccount(editingAccount)}
           onQuickUpdated={() => onAccountsChanged()}
           onSaved={() => {
             setFocusQuotaSection(false);
+            setFocusWipeSection(false);
             setSelectedAccountId(null);
             onAccountsChanged();
           }}
@@ -1463,6 +2160,52 @@ export function AccountPoolPage({
           }}
         />
       )}
+
+      {/* Modal A2: SSH GPU Machine Connect / Edit & Live Hardware Probe Modal */}
+      {(sshModalOpen || editingSshAccount) && (
+        <SSHConnectModal
+          open
+          proxies={proxies}
+          editingAccount={editingSshAccount}
+          onClose={() => {
+            setSshModalOpen(false);
+            setEditingSshAccount(null);
+          }}
+          onConnected={(acct) => {
+            const wasEdit = Boolean(editingSshAccount);
+            setEditingSshAccount(null);
+            setSshModalOpen(false);
+            onAccountsChanged();
+            setBanner({
+              kind: 'ok',
+              text: wasEdit
+                ? zh
+                  ? `SSH 机器配置与凭证已更新：${getAccountPrimaryTitle(acct, displayEmail)}`
+                  : `SSH machine updated: ${getAccountPrimaryTitle(acct, displayEmail)}`
+                : zh
+                  ? `SSH 显卡机器已入池：${getAccountPrimaryTitle(acct, displayEmail)}`
+                  : `SSH GPU machine added to pool: ${getAccountPrimaryTitle(acct, displayEmail)}`,
+              diagAccount: acct,
+            });
+          }}
+        />
+      )}
+
+      {/* Modal A3: Crisp 2-Click In-App Account Delete Confirmation */}
+      <DeleteAccountConfirmModal
+        account={deleteConfirmAccount}
+        deleting={deletingAccount}
+        onClose={() => {
+          if (!deletingAccount) setDeleteConfirmAccount(null);
+        }}
+        onConfirm={handleConfirmDeleteAccount}
+        onWipeFirst={(acct) => {
+          setDeleteConfirmAccount(null);
+          setFocusQuotaSection(false);
+          setFocusWipeSection(true);
+          setSelectedAccountId(acct.id);
+        }}
+      />
 
       {/* Modal B: credential transfer hub (`keyringrc`, ADC, `.chvault`) */}
       {transferHubOpen && (
@@ -1520,9 +2263,11 @@ function AccountInspectorDrawer({
   proxies,
   busy,
   focusQuota = false,
+  focusWipe = false,
   onClose,
   onRefresh,
   onOpenDiagnostic,
+  onEditSSH,
   onToggleEnabled,
   onDelete,
   onQuickUpdated,
@@ -1532,9 +2277,11 @@ function AccountInspectorDrawer({
   proxies: ProxyConfig[];
   busy: boolean;
   focusQuota?: boolean;
+  focusWipe?: boolean;
   onClose: () => void;
   onRefresh: () => void;
   onOpenDiagnostic: () => void;
+  onEditSSH?: () => void;
   onToggleEnabled: () => void;
   onDelete: () => void;
   onQuickUpdated?: () => void;
@@ -1542,6 +2289,9 @@ function AccountInspectorDrawer({
 }) {
   const { locale, t, displayEmail, displayIP, displayProxy } = useI18n();
   const zh = locale === 'zh-CN';
+  const prov = getAccountProvider(account);
+  const isSSH = prov === 'ssh';
+  const isColab = prov === 'colab';
   const reservedLabel = zh ? '为号主保留' : 'Reserved for owner';
   const live = account.live_burn_rate_cu_hr > 0 || account.active_assignments > 0;
 
@@ -1559,13 +2309,20 @@ function AccountInspectorDrawer({
   const [quotaQuickSaved, setQuotaQuickSaved] = useState(false);
   const [quotaSaving, setQuotaSaving] = useState(false);
   const quotaSectionRef = useRef<HTMLDivElement | null>(null);
+  const wipeSectionRef = useRef<HTMLDivElement | null>(null);
   const cycleInputRef = useRef<HTMLInputElement | null>(null);
 
   const [alias, setAlias] = useState(account.alias || '');
   const [groupsCsv, setGroupsCsv] = useState((account.groups || []).join(', '));
   const [proxyId, setProxyId] = useState(account.proxy_id || '');
   const [priority, setPriority] = useState(account.priority || 80);
-  const [maxVms, setMaxVms] = useState(account.max_concurrent_vms || 2);
+  const [maxVms, setMaxVms] = useState(
+    account.max_concurrent_vms || defaultMaxVmsForTier(account.subscription_tier),
+  );
+  const [customMaxVmsEdited, setCustomMaxVmsEdited] = useState<boolean>(
+    Boolean(account.custom_max_concurrent_vms),
+  );
+  const [maxVmsDirty, setMaxVmsDirty] = useState<boolean>(false);
   const [minReserve, setMinReserve] = useState(account.guardrails?.min_reserve_cu || 0);
   const [allowPaidBurn, setAllowPaidBurn] = useState(account.guardrails?.allow_paid_cu_burn ?? true);
   const [allowedGpus, setAllowedGpus] = useState<AcceleratorType[]>(
@@ -1574,10 +2331,37 @@ function AccountInspectorDrawer({
   const [notes, setNotes] = useState(account.notes || '');
   const [saving, setSaving] = useState(false);
 
+  // v1.2 SSH editable metadata
+  const [sshVendor, setSshVendor] = useState<string>(account.provider_meta?.remote_vendor || '');
+  const [sshWorkDir, setSshWorkDir] = useState<string>(
+    account.provider_meta?.ssh_work_dir || '~/.colabhive_work',
+  );
+  const [sshRentalExpiryLocal, setSshRentalExpiryLocal] = useState<string>(() =>
+    isoToLocalDatetimeInput(account.provider_meta?.rental_expires_at),
+  );
+  const [wiping, setWiping] = useState(false);
+  const [wipeConfirmArmed, setWipeConfirmArmed] = useState(false);
+  const [wipeResult, setWipeResult] = useState<ProviderWipeResult | null>(null);
+  const [wipeError, setWipeError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  // Auto-disarm pre-checkout wipe 2-step confirmation after 5s so stale armed clicks never fire unexpectedly (P2-15).
+  useEffect(() => {
+    if (!wipeConfirmArmed) return;
+    const id = window.setTimeout(() => setWipeConfirmArmed(false), 5000);
+    return () => window.clearTimeout(id);
+  }, [wipeConfirmArmed]);
+
   const [probe, setProbe] = useState<ProxyProbeResult | null>(null);
   const [probing, setProbing] = useState(false);
 
   useEffect(() => {
+    if (focusWipe) {
+      const timer = window.setTimeout(() => {
+        wipeSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 120);
+      return () => window.clearTimeout(timer);
+    }
     if (!focusQuota) return;
     const timer = window.setTimeout(() => {
       quotaSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -1585,7 +2369,37 @@ function AccountInspectorDrawer({
       cycleInputRef.current?.select();
     }, 120);
     return () => window.clearTimeout(timer);
-  }, [focusQuota]);
+  }, [focusQuota, focusWipe]);
+
+  const handleWipeWorkspace = async () => {
+    if (!wipeConfirmArmed) {
+      setWipeConfirmArmed(true);
+      return;
+    }
+    setWiping(true);
+    setWipeError(null);
+    setWipeResult(null);
+    try {
+      const res = await api.wipeAccountWorkspace(account.id);
+      setWipeResult(res);
+      setWipeConfirmArmed(false);
+      if (!res.success && res.error) {
+        setWipeError(res.error);
+      } else {
+        onQuickUpdated?.();
+      }
+    } catch (err) {
+      setWipeError(
+        err instanceof Error
+          ? err.message
+          : zh
+            ? '远端清理请求失败，请检查网络连接'
+            : 'Workspace wipe request failed',
+      );
+    } finally {
+      setWiping(false);
+    }
+  };
 
   const effectiveCycleCu = Math.max(
     1,
@@ -1615,37 +2429,87 @@ function AccountInspectorDrawer({
     if (!customCycleEdited || referenceCycleCu === prevDefault) {
       setReferenceCycleCu(defaultCycleCuForTier(nextTier));
     }
+    if (!customMaxVmsEdited) {
+      setMaxVms(defaultMaxVmsForTier(nextTier));
+    }
   };
 
   const handleQuickSaveQuota = async () => {
     setQuotaSaving(true);
     setQuotaQuickSaved(false);
+    setSaveError(null);
     try {
+      const clampedMaxVms = Math.min(16, Math.max(1, Math.round(maxVms || defaultMaxVmsForTier(subscriptionTier))));
       await api.updateAccount(account.id, {
         subscription_tier: subscriptionTier,
         reference_cycle_cu: effectiveCycleCu,
+        ...(maxVmsDirty
+          ? { max_concurrent_vms: customMaxVmsEdited ? clampedMaxVms : 0 }
+          : {}),
       });
       setQuotaQuickSaved(true);
+      setMaxVmsDirty(false);
       onQuickUpdated?.();
-    } catch {
-      onQuickUpdated?.();
+    } catch (err) {
+      setSaveError(
+        err instanceof Error && err.message
+          ? err.message
+          : zh
+            ? '保存额度配置失败，请检查网络连接后重试'
+            : 'Failed to save quota configuration',
+      );
     } finally {
       setQuotaSaving(false);
     }
   };
 
   const handleSave = async () => {
+    setSaveError(null);
+    let parsedRentalExpiryIso: string | undefined;
+    if (isSSH && sshRentalExpiryLocal.trim()) {
+      const ts = Date.parse(sshRentalExpiryLocal);
+      if (Number.isNaN(ts)) {
+        setSaveError(
+          zh ? '租期到期时间格式无效，请重新选择' : 'Invalid rental expiry date/time format',
+        );
+        return;
+      }
+      parsedRentalExpiryIso = new Date(ts).toISOString();
+    }
+
     setSaving(true);
     try {
+      const sshAutoDefault = Math.max(1, account.provider_meta?.gpu_count || 1);
+      const clampedMaxVms = Math.min(
+        16,
+        Math.max(1, Math.round(maxVms || (isColab ? defaultMaxVmsForTier(subscriptionTier) : sshAutoDefault))),
+      );
       await api.updateAccount(account.id, {
-        alias: alias.trim() || undefined,
-        notes: notes.trim() || undefined,
+        alias: alias.trim(),
+        notes: notes.trim(),
         groups: splitCsv(groupsCsv),
         proxy_id: proxyId || '',
         priority,
-        max_concurrent_vms: maxVms,
-        subscription_tier: subscriptionTier,
-        reference_cycle_cu: effectiveCycleCu,
+        ...(maxVmsDirty
+          ? { max_concurrent_vms: customMaxVmsEdited ? clampedMaxVms : 0 }
+          : {}),
+        ...(isColab
+          ? {
+              subscription_tier: subscriptionTier,
+              reference_cycle_cu: effectiveCycleCu,
+            }
+          : {}),
+        ...(isSSH
+          ? {
+              provider_meta_patch: {
+                remote_vendor: sshVendor.trim(),
+                ssh_work_dir: sshWorkDir.trim() || '~/.colabhive_work',
+                ...(parsedRentalExpiryIso
+                  ? { rental_expires_at: parsedRentalExpiryIso }
+                  : { clear_rental_expires_at: true }),
+              },
+            }
+          : {}),
         guardrails: {
           ...account.guardrails,
           min_reserve_cu: minReserve,
@@ -1654,8 +2518,14 @@ function AccountInspectorDrawer({
         },
       });
       onSaved();
-    } catch {
-      onSaved();
+    } catch (err) {
+      setSaveError(
+        err instanceof Error && err.message
+          ? err.message
+          : zh
+            ? '保存设置失败，请检查输入项后重试'
+            : 'Failed to save settings — please check your inputs and try again',
+      );
     } finally {
       setSaving(false);
     }
@@ -1667,16 +2537,29 @@ function AccountInspectorDrawer({
     try {
       const res = await api.testProxy(target ? target.url || target.masked_url : 'direct');
       setProbe(res);
-    } catch {
-      // Fallback preview if daemon is offline
-      setProbe({
-        healthy: true,
-        exit_ip: target?.exit_ip || '38.142.90.14',
-        region: target?.region || 'Verified',
-        latency_ms: target?.latency_ms || 54,
-        status_code: 200,
-        checked_at: new Date().toISOString(),
-      });
+    } catch (err) {
+      if (isDemoSiteMode()) {
+        setProbe({
+          healthy: true,
+          exit_ip: target?.exit_ip || '38.142.90.14',
+          region: target?.region || 'Verified',
+          latency_ms: target?.latency_ms || 54,
+          status_code: 200,
+          checked_at: new Date().toISOString(),
+        });
+      } else {
+        setProbe({
+          healthy: false,
+          latency_ms: 0,
+          error:
+            err instanceof Error && err.message
+              ? err.message
+              : zh
+                ? '代理连通测试失败，请检查代理地址与本地服务状态'
+                : 'Proxy connectivity probe failed',
+          checked_at: new Date().toISOString(),
+        });
+      }
     } finally {
       setProbing(false);
     }
@@ -1694,20 +2577,32 @@ function AccountInspectorDrawer({
     UNKNOWN: { tone: 'neutral', label: zh ? '未验证' : 'Unverified' },
   };
 
+  const sshSlots = isSSH ? getSSHSlotCounts(account) : null;
+  const sshExpiry = isSSH
+    ? getSSHRentalExpiryStatus(account.provider_meta?.rental_expires_at, zh)
+    : null;
+
   return (
     <SlideOver
       open
       onClose={onClose}
       width="xl"
-      icon={<Settings2 />}
-      title={<span className="ch-num">{displayEmail(account.email)}</span>}
+      icon={isSSH ? <Server /> : <Settings2 />}
+      title={
+        <span className="ch-num">
+          {isColab ? displayEmail(account.email) : getAccountPrimaryTitle(account, displayEmail)}
+        </span>
+      }
       subtitle={
         <span className="inline-flex flex-wrap items-center gap-1.5 align-middle">
           <PlatformProviderBadge account={account} />
-          {(!account.provider || account.provider === 'colab') && (
-            <SubscriptionTierBadge tier={subscriptionTier} />
-          )}
+          {isColab && <SubscriptionTierBadge tier={subscriptionTier} />}
           <AccountHealthBadge health={account.health} />
+          {isSSH && sshExpiry?.hasExpiry && (
+            <StatusPill tone={sshExpiry.urgent ? 'coral' : sshExpiry.warning ? 'amber' : 'neutral'} size="xs" mono>
+              {sshExpiry.badgeText}
+            </StatusPill>
+          )}
           {account.is_contributor && (
             <StatusPill tone="emerald" size="xs">
               {t('pool.contributor_badge')}
@@ -1725,239 +2620,753 @@ function AccountInspectorDrawer({
           >
             {zh ? '连通自检' : 'Test'}
           </ActionButton>
-          <IconButton label={zh ? '刷新余额' : 'Refresh balance'} disabled={busy} onClick={onRefresh}>
+          <IconButton label={zh ? '刷新状态' : 'Refresh status'} disabled={busy} onClick={onRefresh}>
             <RefreshCw className={cn('w-3.5 h-3.5', busy && 'animate-spin')} />
           </IconButton>
         </div>
       }
       footer={
-        <div className="flex justify-end gap-2">
-          <ActionButton variant="ghost" onClick={onClose}>
-            {t('common.cancel')}
-          </ActionButton>
-          <ActionButton variant="primary" loading={saving} onClick={handleSave}>
-            {t('common.save')}
-          </ActionButton>
+        <div className="space-y-2.5">
+          {saveError && (
+            <div
+              role="alert"
+              className="rounded-xl border px-3 py-2 text-[12px] flex items-start gap-2"
+              style={{
+                backgroundColor: 'var(--coral-soft)',
+                borderColor: 'var(--coral-border)',
+                color: 'var(--coral-text)',
+              }}
+            >
+              <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span className="min-w-0 break-words">{saveError}</span>
+            </div>
+          )}
+          <div className="flex justify-end gap-2">
+            <ActionButton variant="ghost" onClick={onClose}>
+              {t('common.cancel')}
+            </ActionButton>
+            <ActionButton variant="primary" loading={saving} onClick={handleSave}>
+              {t('common.save')}
+            </ActionButton>
+          </div>
         </div>
       }
       className="space-y-4"
     >
-      {/* Balance summary */}
-      <InsetWell label={zh ? '余额与用量' : 'Balance & usage'}>
-        <div className="space-y-3.5">
-          <div className="flex items-center justify-between gap-4">
-            <div className="grid grid-cols-3 gap-3 flex-1 min-w-0">
-              <div className="min-w-0">
-                <div className="text-[11.5px] text-fg-muted">
-                  {zh ? '剩余 / 周期总额' : 'Balance / Cycle'}
-                </div>
-                <div className="mt-0.5 ch-num text-[15.5px] leading-6 font-bold text-fg">
-                  <AnimatedNumber value={account.paid_cu_balance} format={fmtCU} />
-                  <span className="mx-1 text-[12px] font-normal text-fg-muted">/</span>
-                  <span className="text-[13px] font-semibold text-fg-secondary">
-                    {fmtSmartCU(quota.cycleTotalCu)} CU
-                  </span>
-                </div>
-              </div>
-              <div className="min-w-0">
-                <div className="text-[11.5px] text-fg-muted">
-                  {zh ? '当前可自由支配' : 'Ready to use'}
-                </div>
-                <div className="mt-0.5 ch-num text-[17px] leading-6 font-bold text-fg">
-                  <AnimatedNumber value={quota.schedulableCu} format={fmtCU} />
-                  <span className="ml-1 text-[11px] font-normal text-fg-muted">CU</span>
-                </div>
-              </div>
-              <div className="min-w-0">
-                <div className="text-[11.5px] text-fg-muted">
-                  {zh ? '约可跑 G4 显卡' : 'G4 runtime'}
-                </div>
-                <div className="mt-0.5 ch-num text-[17px] leading-6 font-bold text-fg">
-                  ≈ <AnimatedNumber value={quota.g4Hours} format={fmtHours} />
-                </div>
-              </div>
-            </div>
-
-            <CircularQuotaRing
-              value={quota.ringValue}
-              size={44}
-              strokeWidth={3.5}
-              tone={quota.ringTone}
-            />
+      {/* Surface health_reason prominently when account has a health alert (P1-8) */}
+      {account.health_reason && (
+        <div
+          className="rounded-xl border px-3.5 py-2.5 text-[12px] flex flex-wrap items-center justify-between gap-2"
+          style={{
+            backgroundColor: isAccountHealthCritical(account.health) ? 'var(--coral-soft)' : 'var(--amber-soft)',
+            borderColor: isAccountHealthCritical(account.health) ? 'var(--coral-border)' : 'var(--amber-border)',
+            color: isAccountHealthCritical(account.health) ? 'var(--coral-text)' : 'var(--amber-text)',
+          }}
+        >
+          <div className="flex items-start gap-2 min-w-0 flex-1">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span className="break-words leading-relaxed">{account.health_reason}</span>
           </div>
-
-          <div className="space-y-2">
-            <SegmentedQuotaBar
-              value={quota.barValue}
-              segments={18}
-              tone={quota.barTone}
-            />
-            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 ch-num text-[11px] text-fg-muted">
-              <span>
-                {quota.remainingPct.toFixed(0)}% {t('pool.remaining')} ·{' '}
-                {quota.reserveCu > 0
-                  ? `${reservedLabel} ${formatCU(quota.reserveCu, 0)} CU`
-                  : zh
-                    ? '全部可自由支配'
-                    : 'All ready to use'}
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                {`${account.active_assignments}/${account.max_concurrent_vms} ${zh ? '台运行' : 'running'}`}
-                {live && account.live_burn_rate_cu_hr > 0 && (
-                  <span className="inline-flex items-center gap-1 font-semibold text-[var(--coral-text)]">
-                    <Flame className="w-3 h-3" />
-                    {formatCU(account.live_burn_rate_cu_hr)} CU/h
-                  </span>
-                )}
-              </span>
-            </div>
-          </div>
-
-          <div className="pt-3 border-t border-line-faint">
-            <SwitchRow
-              label={zh ? '允许使用这个账号' : 'Use this account'}
-              description={
-                zh
-                  ? '关闭后不会再在这个账号上启动新的显卡，正在运行的任务不受影响'
-                  : 'When off, no new GPUs start on this account; running jobs are not affected'
-              }
-              checked={account.enabled}
-              onChange={onToggleEnabled}
-              disabled={busy}
-            />
-          </div>
-        </div>
-      </InsetWell>
-
-      {/* Subscription Tier & Total Cycle Quota (CU) */}
-      <InsetWell
-        ref={quotaSectionRef}
-        label={zh ? '套餐档位与本周期总额度' : 'Subscription Tier & Total Cycle Quota'}
-        headerRight={
-          quotaQuickSaved ? (
-            <StatusPill tone="emerald" size="xs" icon={<Check />}>
-              {zh ? '已保存' : 'Saved'}
-            </StatusPill>
-          ) : (
-            <span className="ch-num text-[11px] text-fg-muted">
-              {formatCU(account.paid_cu_balance)} / {fmtSmartCU(quota.cycleTotalCu)} CU (
-              {Math.round(quota.remainingPct)}%)
-            </span>
-          )
-        }
-      >
-        <div className="space-y-4">
-          <Field
-            label={zh ? '订阅套餐档位' : 'Subscription Tier'}
-            htmlFor="acct-sub-tier"
-          >
-            <select
-              id="acct-sub-tier"
-              value={subscriptionTier}
-              onChange={(e) => handleTierChange(e.target.value as SubscriptionTier)}
-              className="ui-input"
+          {isSSH && /host\s*key|fingerprint|mismatch|tofu/i.test(account.health_reason) && onEditSSH && (
+            <ActionButton
+              variant="secondary"
+              size="xs"
+              onClick={() => {
+                onClose();
+                onEditSSH();
+              }}
             >
-              <option value="AI_ULTRA">
-                {zh ? 'AI Ultra · 默认 2500 CU' : 'AI Ultra · Default 2500 CU'}
-              </option>
-              <option value="PRO_PLUS">
-                {zh ? 'Colab Pro+ · 默认 500 CU' : 'Colab Pro+ · Default 500 CU'}
-              </option>
-              <option value="PRO">
-                {zh ? 'Colab Pro · 默认 100 CU' : 'Colab Pro · Default 100 CU'}
-              </option>
-              <option value="PAYG">
-                {zh ? '按量付费 · PAYG' : 'Pay-As-You-Go · PAYG'}
-              </option>
-              <option value="FREE">
-                {zh ? '免费版 · Free' : 'Free Tier · Free'}
-              </option>
-            </select>
-            <p className="mt-1 text-[11.5px] leading-relaxed text-fg-muted">
-              {zh
-                ? '命令行令牌仅返回实时余额，可在此核对或修正套餐档位'
-                : 'CLI tokens only return live balance; verify or adjust your subscription tier here.'}
-            </p>
-          </Field>
+              {zh ? '编辑并信任新指纹' : 'Edit & Trust New FP'}
+            </ActionButton>
+          )}
+        </div>
+      )}
 
-          <Field
-            label={zh ? '本周期总额度基准 (CU)' : 'Total Cycle Quota (CU)'}
-            htmlFor="acct-cycle-cu"
-            hint={
-              <span className="ch-num">
-                {zh
-                  ? `支持结转叠加（如 2500 / 3000 CU）`
-                  : 'Supports rollover totals (e.g. 2500 / 3000 CU)'}
-              </span>
+      {/* Provider-Aware Summary Card */}
+      {isSSH && sshSlots ? (
+        <>
+          <InsetWell
+            label={zh ? 'SSH 多卡硬件与实时槽位' : 'SSH Multi-GPU Hardware & Live Slots'}
+            headerRight={
+              <StatusPill tone={sshSlots.free > 0 ? 'emerald' : 'amber'} size="xs" mono>
+                {zh ? `${sshSlots.free}/${sshSlots.total} 空闲` : `${sshSlots.free}/${sshSlots.total} free`}
+              </StatusPill>
+            }
+            className="space-y-3.5"
+          >
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {sshSlots.slots.map((slot) => {
+                const usedGb = slot.vram_used_mb / 1024;
+                const totalGb = Math.max(0.1, slot.vram_total_mb / 1024);
+                const pct = Math.min(100, Math.round((usedGb / totalGb) * 100));
+                return (
+                  <div
+                    key={slot.index}
+                    className="rounded-xl border border-line-subtle bg-surface-2 px-3 py-2 space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="ch-num text-[11.5px] font-bold text-fg truncate">
+                        GPU #{slot.index} · {shortenGPUModelName(slot.name)}
+                      </span>
+                      <StatusPill tone={slot.idle ? 'emerald' : 'amber'} size="xs" dot>
+                        {slot.idle ? (zh ? '空闲' : 'Idle') : zh ? '占用' : 'Busy'}
+                      </StatusPill>
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] ch-num text-fg-muted">
+                      <span>
+                        {usedGb.toFixed(1)} / {totalGb.toFixed(0)} GB
+                      </span>
+                      <span>
+                        SM {slot.utilization_pct}%
+                        {slot.temp_c > 0 ? ` · ${slot.temp_c}°C` : ''}
+                        {slot.power_watts && slot.power_watts > 0 ? ` · ${slot.power_watts}W` : ''}
+                      </span>
+                    </div>
+                    <div className="h-1.5 rounded-full overflow-hidden bg-black/[0.06] dark:bg-white/[0.08]">
+                      <div
+                        className="h-full rounded-full"
+                        style={{
+                          width: `${Math.max(2, pct)}%`,
+                          backgroundColor: slot.idle ? 'var(--emerald)' : 'var(--amber)',
+                        }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Host CPU / RAM / Disk Capacity Breakdown */}
+            {(account.provider_meta?.cpu_cores ||
+              account.provider_meta?.ram_total_gb ||
+              account.provider_meta?.disk_free_gb ||
+              (account.provider_meta?.disks && account.provider_meta.disks.length > 0)) && (
+              <div className="pt-3 border-t border-line-faint space-y-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {/* CPU */}
+                  <div className="rounded-xl border border-line-subtle bg-surface-2 px-3 py-2 space-y-0.5">
+                    <div className="flex items-center justify-between text-[11px] text-fg-muted">
+                      <span className="inline-flex items-center gap-1">
+                        <Cpu className="w-3 h-3 text-[var(--sky-text)]" />
+                        CPU
+                      </span>
+                      {account.provider_meta?.arch && (
+                        <span className="ch-num">{account.provider_meta.arch}</span>
+                      )}
+                    </div>
+                    <div className="ch-num text-[12.5px] font-bold text-fg">
+                      {account.provider_meta?.cpu_cores ? `${account.provider_meta.cpu_cores} vCPU` : '—'}
+                      {account.provider_meta?.load_avg_1m != null && account.provider_meta.load_avg_1m > 0 && (
+                        <span className="ml-1 text-[10.5px] font-normal text-fg-muted">
+                          load {account.provider_meta.load_avg_1m.toFixed(1)}
+                        </span>
+                      )}
+                    </div>
+                    {account.provider_meta?.cpu_model && (
+                      <div className="text-[10.5px] text-fg-muted truncate" title={account.provider_meta.cpu_model}>
+                        {account.provider_meta.cpu_model}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* RAM */}
+                  {(() => {
+                    const ramTot = account.provider_meta?.ram_total_gb ?? 0;
+                    const ramFree = account.provider_meta?.ram_free_gb ?? 0;
+                    const ramUsed = account.provider_meta?.ram_used_gb ?? Math.max(0, ramTot - ramFree);
+                    const ramPct = ramTot > 0 ? Math.min(100, Math.round((ramUsed / ramTot) * 100)) : 0;
+                    return (
+                      <div className="rounded-xl border border-line-subtle bg-surface-2 px-3 py-2 space-y-1">
+                        <div className="flex items-center justify-between text-[11px] text-fg-muted">
+                          <span className="inline-flex items-center gap-1">
+                            <MemoryStick className="w-3 h-3 text-[var(--emerald-text)]" />
+                            {zh ? '内存' : 'RAM'}
+                          </span>
+                          {ramTot > 0 && <span className="ch-num">{ramPct}%</span>}
+                        </div>
+                        <div className="ch-num text-[12.5px] font-bold text-fg">
+                          {ramTot > 0 ? `${formatGBCompact(ramFree)} / ${formatGBCompact(ramTot)}` : '—'}
+                          {ramTot > 0 && (
+                            <span className="ml-1 text-[10.5px] font-normal text-fg-muted">
+                              {zh ? '可用' : 'free'}
+                            </span>
+                          )}
+                        </div>
+                        <div className="h-1.5 rounded-full overflow-hidden bg-black/[0.06] dark:bg-white/[0.08]">
+                          <div
+                            className="h-full rounded-full"
+                            style={{
+                              width: `${Math.max(ramPct > 0 ? 4 : 0, ramPct)}%`,
+                              backgroundColor: ramPct > 85 ? 'var(--coral)' : ramPct > 70 ? 'var(--amber)' : 'var(--emerald)',
+                            }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  {/* Disk */}
+                  {(() => {
+                    const diskTot = account.provider_meta?.disk_total_gb ?? 0;
+                    const diskFree = account.provider_meta?.disk_free_gb ?? 0;
+                    const diskUsed = account.provider_meta?.disk_used_gb ?? Math.max(0, diskTot - diskFree);
+                    const diskPct = diskTot > 0 ? Math.min(100, Math.round((diskUsed / diskTot) * 100)) : 0;
+                    return (
+                      <div className="rounded-xl border border-line-subtle bg-surface-2 px-3 py-2 space-y-1">
+                        <div className="flex items-center justify-between text-[11px] text-fg-muted">
+                          <span className="inline-flex items-center gap-1">
+                            <HardDrive className="w-3 h-3 text-[var(--amber-text)]" />
+                            {zh ? '工作盘剩余' : 'WorkDir Disk'}
+                          </span>
+                          {diskTot > 0 && <span className="ch-num">{diskPct}%</span>}
+                        </div>
+                        <div className="ch-num text-[12.5px] font-bold text-fg">
+                          {diskFree > 0 || diskTot > 0
+                            ? diskTot > 0
+                              ? `${formatGBCompact(diskFree)} / ${formatGBCompact(diskTot)}`
+                              : formatGBCompact(diskFree)
+                            : '—'}
+                        </div>
+                        <div className="h-1.5 rounded-full overflow-hidden bg-black/[0.06] dark:bg-white/[0.08]">
+                          <div
+                            className="h-full rounded-full"
+                            style={{
+                              width: `${Math.max(diskPct > 0 ? 4 : 0, diskPct)}%`,
+                              backgroundColor:
+                                diskFree > 0 && diskFree < 15
+                                  ? 'var(--coral)'
+                                  : diskPct > 80
+                                    ? 'var(--amber)'
+                                    : 'var(--sky)',
+                            }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })()}
+                </div>
+
+                {/* Multi-Mount Disk Breakdown */}
+                {account.provider_meta?.disks && account.provider_meta.disks.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-medium text-fg-muted">
+                      {zh ? '挂载分区余量（点击「编辑连接」可一键切数据盘）' : 'Mounted Disk Partitions'}
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                      {account.provider_meta.disks.map((d) => (
+                        <div
+                          key={d.mount_point}
+                          className="flex items-center justify-between gap-2 rounded-lg bg-surface-2/80 border border-line-faint px-2.5 py-1 text-[11px] ch-num"
+                        >
+                          <span className="truncate font-medium text-fg">
+                            {d.mount_point}
+                            {d.recommended && (
+                              <span className="ml-1 text-[10px] text-[var(--emerald-text)] font-semibold">
+                                ★
+                              </span>
+                            )}
+                          </span>
+                          <span className="shrink-0 text-fg-secondary">
+                            {zh ? `剩 ${formatGBCompact(d.free_gb)}` : `${formatGBCompact(d.free_gb)} free`} / {formatGBCompact(d.total_gb)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="pt-3 border-t border-line-faint space-y-2 text-[12px] ch-num">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-fg-muted">{zh ? 'SSH 连接目标' : 'SSH Endpoint'}</span>
+                <span className="font-medium text-fg">
+                  {`${account.provider_meta?.ssh_user || 'root'}@${account.provider_meta?.ssh_host || '—'}:${account.provider_meta?.ssh_port || 22}`}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-fg-muted">{zh ? '登录认证方式' : 'Auth Method'}</span>
+                <StatusPill
+                  tone="neutral"
+                  size="xs"
+                  mono
+                  icon={account.provider_meta?.ssh_auth_mode === 'password' ? <Lock /> : <KeyRound />}
+                >
+                  {formatSSHAuthBadge(account.provider_meta, zh)}
+                </StatusPill>
+              </div>
+              {(account.provider_meta?.os_info || account.provider_meta?.cuda_version) && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-fg-muted">{zh ? '系统与环境' : 'OS & Runtime'}</span>
+                  <span className="text-fg-secondary truncate max-w-[260px]">
+                    {[
+                      account.provider_meta?.os_info,
+                      account.provider_meta?.cuda_version ? `CUDA ${account.provider_meta.cuda_version}` : null,
+                      account.provider_meta?.python_version ? `Py ${account.provider_meta.python_version}` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </span>
+                </div>
+              )}
+              {account.provider_meta?.ssh_host_key_fp && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-fg-muted">{zh ? 'TOFU 主机指纹' : 'TOFU Host Key FP'}</span>
+                  <span className="inline-flex items-center gap-1.5 min-w-0">
+                    <span className="truncate max-w-[200px] text-fg-secondary" title={account.provider_meta.ssh_host_key_fp}>
+                      {account.provider_meta.ssh_host_key_fp}
+                    </span>
+                    <CopyButton text={account.provider_meta.ssh_host_key_fp} />
+                  </span>
+                </div>
+              )}
+              {onEditSSH && (
+                <div className="pt-1.5">
+                  <ActionButton
+                    variant="secondary"
+                    size="sm"
+                    icon={<KeyRound />}
+                    onClick={onEditSSH}
+                    className="w-full justify-center"
+                  >
+                    {zh
+                      ? '编辑 SSH 连接 / 更换密码或私钥 / 切换数据盘'
+                      : 'Edit SSH Host / Rotate Password or Key / Switch Disk'}
+                  </ActionButton>
+                </div>
+              )}
+            </div>
+
+            <div className="pt-3 border-t border-line-faint">
+              <SwitchRow
+                label={zh ? '允许调度这台 SSH 机器' : 'Enable this SSH machine'}
+                description={
+                  zh
+                    ? '关闭后不会再向此节点分发新任务，已有会话不受影响'
+                    : 'When off, no new jobs will route to this machine'
+                }
+                checked={account.enabled}
+                onChange={onToggleEnabled}
+                disabled={busy}
+              />
+            </div>
+          </InsetWell>
+
+          {/* Pre-Checkout Wipe & Clean Workspace (`退租一键清理远端缓存`) */}
+          <InsetWell
+            ref={wipeSectionRef}
+            label={zh ? '退租隐私与缓存一键清理' : 'Pre-Checkout Wipe & Clean Workspace'}
+            headerRight={
+              <StatusPill tone="amber" size="xs" icon={<Eraser />}>
+                {zh ? '安全隔离目录' : 'Safe Scoped Wipe'}
+              </StatusPill>
+            }
+            className="space-y-3"
+          >
+            <p className="text-[12px] leading-relaxed text-fg-secondary">
+              {zh
+                ? `准备退租 AutoDL / 闲鱼多卡前，一键终止残留任务并安全清空远端隔离工作目录（${account.provider_meta?.ssh_work_dir || '~/.colabhive_work'}）及临时隧道缓存，不触碰系统目录，杜绝个人模型与代码残留。`
+                : `Before checking out from a rented SSH server, safely stop stray ColabHive workers and wipe ${account.provider_meta?.ssh_work_dir || '~/.colabhive_work'} + temp tunnel caches without touching OS files.`}
+            </p>
+
+            {wipeError && (
+              <Notice tone="rose" icon={<AlertCircle />}>
+                {wipeError}
+              </Notice>
+            )}
+
+            {wipeResult && wipeResult.success && (
+              <Notice tone="emerald" icon={<CheckCircle2 />}>
+                <div className="space-y-1">
+                  <div className="font-semibold">
+                    {zh
+                      ? `清理完成（耗时 ${wipeResult.duration_ms} ms）`
+                      : `Workspace wiped cleanly (${wipeResult.duration_ms} ms)`}
+                  </div>
+                  <div className="ch-num text-[11.5px] opacity-90">
+                    {zh
+                      ? `已清理路径：${(wipeResult.wiped_paths || []).join(', ') || '~/.colabhive_work'} · 终止进程 ${wipeResult.killed_processes ?? 0} 个${wipeResult.bytes_freed ? ` · 释放 ${formatBytes(wipeResult.bytes_freed)}` : ''}`
+                      : `Wiped: ${(wipeResult.wiped_paths || []).join(', ') || '~/.colabhive_work'} · Killed ${wipeResult.killed_processes ?? 0} proc(s)${wipeResult.bytes_freed ? ` · Freed ${formatBytes(wipeResult.bytes_freed)}` : ''}`}
+                  </div>
+                </div>
+              </Notice>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2">
+              <ActionButton
+                variant={wipeConfirmArmed ? 'danger' : 'secondary'}
+                size="sm"
+                icon={<Eraser />}
+                loading={wiping}
+                onClick={() => void handleWipeWorkspace()}
+              >
+                {wipeConfirmArmed
+                  ? zh
+                    ? '再次点击确认执行清理'
+                    : 'Click Again to Confirm Wipe'
+                  : zh
+                    ? '退租一键清理远端缓存'
+                    : 'Pre-Checkout Wipe & Clean Workspace'}
+              </ActionButton>
+              {wipeConfirmArmed && !wiping && (
+                <ActionButton
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => setWipeConfirmArmed(false)}
+                >
+                  {zh ? '取消' : 'Cancel'}
+                </ActionButton>
+              )}
+            </div>
+          </InsetWell>
+
+          {/* SSH Rental & Workdir Settings */}
+          <InsetWell label={zh ? 'SSH 租期与工作目录设置' : 'SSH Rental & Workspace Settings'}>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <Field label={zh ? '来源标签 (Vendor)' : 'Vendor Tag'} htmlFor="edit-ssh-vendor">
+                <input
+                  id="edit-ssh-vendor"
+                  type="text"
+                  value={sshVendor}
+                  onChange={(e) => setSshVendor(e.target.value)}
+                  className="ui-input"
+                />
+              </Field>
+              <Field label={zh ? '租期到期时间' : 'Rental Expiry'} htmlFor="edit-ssh-expiry">
+                <input
+                  id="edit-ssh-expiry"
+                  type="datetime-local"
+                  value={sshRentalExpiryLocal}
+                  onChange={(e) => setSshRentalExpiryLocal(e.target.value)}
+                  className="ui-input ch-num"
+                />
+              </Field>
+              <Field label={zh ? '隔离工作目录' : 'Work Directory'} htmlFor="edit-ssh-workdir" className="sm:col-span-2">
+                <input
+                  id="edit-ssh-workdir"
+                  type="text"
+                  value={sshWorkDir}
+                  onChange={(e) => setSshWorkDir(e.target.value)}
+                  className="ui-input ch-num"
+                />
+              </Field>
+            </div>
+          </InsetWell>
+        </>
+      ) : (
+        <>
+          {/* Balance summary (Google Colab) */}
+          <InsetWell label={zh ? '余额与用量' : 'Balance & usage'}>
+            <div className="space-y-3.5">
+              <div className="flex items-center justify-between gap-4">
+                <div className="grid grid-cols-3 gap-3 flex-1 min-w-0">
+                  <div className="min-w-0">
+                    <div className="text-[11.5px] text-fg-muted">
+                      {zh ? '剩余 / 周期总额' : 'Balance / Cycle'}
+                    </div>
+                    <div className="mt-0.5 ch-num text-[15.5px] leading-6 font-bold text-fg">
+                      <AnimatedNumber value={account.paid_cu_balance} format={fmtCU} />
+                      <span className="mx-1 text-[12px] font-normal text-fg-muted">/</span>
+                      <span className="text-[13px] font-semibold text-fg-secondary">
+                        {fmtSmartCU(quota.cycleTotalCu)} CU
+                      </span>
+                    </div>
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-[11.5px] text-fg-muted">
+                      {zh ? '当前可自由支配' : 'Ready to use'}
+                    </div>
+                    <div className="mt-0.5 ch-num text-[17px] leading-6 font-bold text-fg">
+                      <AnimatedNumber value={quota.schedulableCu} format={fmtCU} />
+                      <span className="ml-1 text-[11px] font-normal text-fg-muted">CU</span>
+                    </div>
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-[11.5px] text-fg-muted">
+                      {zh ? '约可跑 G4 显卡' : 'G4 runtime'}
+                    </div>
+                    <div className="mt-0.5 ch-num text-[17px] leading-6 font-bold text-fg">
+                      ≈ <AnimatedNumber value={quota.g4Hours} format={fmtHours} />
+                    </div>
+                  </div>
+                </div>
+
+                <CircularQuotaRing
+                  value={quota.ringValue}
+                  size={44}
+                  strokeWidth={3.5}
+                  tone={quota.ringTone}
+                />
+              </div>
+
+              <div className="space-y-2">
+                <SegmentedQuotaBar
+                  value={quota.barValue}
+                  segments={18}
+                  tone={quota.barTone}
+                />
+                <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 ch-num text-[11px] text-fg-muted">
+                  <span>
+                    {quota.remainingPct.toFixed(0)}% {t('pool.remaining')} ·{' '}
+                    {quota.reserveCu > 0
+                      ? `${reservedLabel} ${formatCU(quota.reserveCu, 0)} CU`
+                      : zh
+                        ? '全部可自由支配'
+                        : 'All ready to use'}
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    {`${account.active_assignments}/${account.max_concurrent_vms} ${zh ? '台运行' : 'running'}`}
+                    {live && account.live_burn_rate_cu_hr > 0 && (
+                      <span className="inline-flex items-center gap-1 font-semibold text-[var(--coral-text)]">
+                        <Flame className="w-3 h-3" />
+                        {formatCU(account.live_burn_rate_cu_hr)} CU/h
+                      </span>
+                    )}
+                  </span>
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-line-faint">
+                <SwitchRow
+                  label={zh ? '允许使用这个账号' : 'Use this account'}
+                  description={
+                    zh
+                      ? '关闭后不会再在这个账号上启动新的显卡，正在运行的任务不受影响'
+                      : 'When off, no new GPUs start on this account; running jobs are not affected'
+                  }
+                  checked={account.enabled}
+                  onChange={onToggleEnabled}
+                  disabled={busy}
+                />
+              </div>
+            </div>
+          </InsetWell>
+
+          {/* Subscription Tier, Total Cycle Quota (CU) & Max Concurrent VMs */}
+          <InsetWell
+            ref={quotaSectionRef}
+            label={zh ? '套餐档位、总额度与并发上限' : 'Subscription Tier, Cycle Quota & Concurrency'}
+            headerRight={
+              quotaQuickSaved ? (
+                <StatusPill tone="emerald" size="xs" icon={<Check />}>
+                  {zh ? '已保存' : 'Saved'}
+                </StatusPill>
+              ) : (
+                <span className="ch-num text-[11px] text-fg-muted">
+                  {formatCU(account.paid_cu_balance)} / {fmtSmartCU(quota.cycleTotalCu)} CU (
+                  {Math.round(quota.remainingPct)}%)
+                </span>
+              )
             }
           >
-            <div className="space-y-2.5">
-              <div className="flex flex-wrap items-center gap-1.5">
-                {CYCLE_QUOTA_PRESETS.map((preset) => {
-                  const active = Math.round(referenceCycleCu) === preset;
-                  return (
-                    <button
-                      key={preset}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => {
-                        setReferenceCycleCu(preset);
-                        setCustomCycleEdited(true);
-                        setQuotaQuickSaved(false);
-                      }}
-                      className={cn(
-                        'rounded-full px-3 py-1 text-[11.5px] ch-num font-semibold border transition-colors cursor-pointer',
-                        active
-                          ? 'bg-[var(--accent)] text-[var(--accent-fg)] border-[var(--accent)]'
-                          : 'bg-surface-2 text-fg-secondary border-line hover:text-fg hover:border-line-strong',
-                      )}
-                    >
-                      {preset.toLocaleString('en-US')} CU
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div className="flex items-center gap-2">
-                <div className="relative flex-1 min-w-0">
-                  <input
-                    ref={cycleInputRef}
-                    id="acct-cycle-cu"
-                    type="number"
-                    min={1}
-                    max={100000}
-                    step="any"
-                    value={referenceCycleCu || ''}
-                    onChange={(e) => {
-                      const next = Number(e.target.value);
-                      setReferenceCycleCu(Number.isNaN(next) ? 0 : next);
-                      setCustomCycleEdited(true);
-                      setQuotaQuickSaved(false);
-                    }}
-                    placeholder={zh ? '输入本周期总额度 (如 2500)' : 'Enter cycle quota (e.g. 2500)'}
-                    className="ui-input ch-num pr-10"
-                  />
-                  <span className="ch-num pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[11.5px] text-fg-muted">
-                    CU
-                  </span>
-                </div>
-
-                <ActionButton
-                  variant="secondary"
-                  size="sm"
-                  loading={quotaSaving}
-                  onClick={() => void handleQuickSaveQuota()}
-                  className="h-8 shrink-0"
+            <div className="space-y-4">
+              <Field
+                label={zh ? '订阅套餐档位' : 'Subscription Tier'}
+                htmlFor="acct-sub-tier"
+              >
+                <select
+                  id="acct-sub-tier"
+                  value={subscriptionTier}
+                  onChange={(e) => handleTierChange(e.target.value as SubscriptionTier)}
+                  className="ui-input"
                 >
-                  {zh ? '立即应用' : 'Apply'}
-                </ActionButton>
-              </div>
-            </div>
-          </Field>
-        </div>
-      </InsetWell>
+                  <option value="AI_ULTRA">
+                    {zh ? 'AI Ultra · 默认 2500 CU' : 'AI Ultra · Default 2500 CU'}
+                  </option>
+                  <option value="PRO_PLUS">
+                    {zh ? 'Colab Pro+ · 默认 500 CU' : 'Colab Pro+ · Default 500 CU'}
+                  </option>
+                  <option value="PRO">
+                    {zh ? 'Colab Pro · 默认 100 CU' : 'Colab Pro · Default 100 CU'}
+                  </option>
+                  <option value="PAYG">
+                    {zh ? '按量付费 · PAYG' : 'Pay-As-You-Go · PAYG'}
+                  </option>
+                  <option value="FREE">
+                    {zh ? '免费版 · Free' : 'Free Tier · Free'}
+                  </option>
+                </select>
+                <p className="mt-1 text-[11.5px] leading-relaxed text-fg-muted">
+                  {zh
+                    ? '命令行令牌仅返回实时余额，可在此核对或修正套餐档位'
+                    : 'CLI tokens only return live balance; verify or adjust your subscription tier here.'}
+                </p>
+              </Field>
 
-      {/* Technical readout: channel protocol + full proxy URI (kept out of the list) */}
+              <Field
+                label={zh ? '本周期总额度基准 (CU)' : 'Total Cycle Quota (CU)'}
+                htmlFor="acct-cycle-cu"
+                hint={
+                  <span className="ch-num">
+                    {zh
+                      ? `支持结转叠加（如 2500 / 3000 CU）`
+                      : 'Supports rollover totals (e.g. 2500 / 3000 CU)'}
+                  </span>
+                }
+              >
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {CYCLE_QUOTA_PRESETS.map((preset) => {
+                      const active = Math.round(referenceCycleCu) === preset;
+                      return (
+                        <button
+                          key={preset}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => {
+                            setReferenceCycleCu(preset);
+                            setCustomCycleEdited(true);
+                            setQuotaQuickSaved(false);
+                          }}
+                          className={cn(
+                            'rounded-full px-3 py-1 text-[11.5px] ch-num font-semibold border transition-colors cursor-pointer',
+                            active
+                              ? 'bg-[var(--accent)] text-[var(--accent-fg)] border-[var(--accent)]'
+                              : 'bg-surface-2 text-fg-secondary border-line hover:text-fg hover:border-line-strong',
+                          )}
+                        >
+                          {preset.toLocaleString('en-US')} CU
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <div className="relative flex-1 min-w-0">
+                      <input
+                        ref={cycleInputRef}
+                        id="acct-cycle-cu"
+                        type="number"
+                        min={1}
+                        max={100000}
+                        step="any"
+                        value={referenceCycleCu || ''}
+                        onChange={(e) => {
+                          const next = Number(e.target.value);
+                          setReferenceCycleCu(Number.isNaN(next) ? 0 : next);
+                          setCustomCycleEdited(true);
+                          setQuotaQuickSaved(false);
+                        }}
+                        placeholder={zh ? '输入本周期总额度 (如 2500)' : 'Enter cycle quota (e.g. 2500)'}
+                        className="ui-input ch-num pr-10"
+                      />
+                      <span className="ch-num pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[11.5px] text-fg-muted">
+                        CU
+                      </span>
+                    </div>
+
+                    <ActionButton
+                      variant="secondary"
+                      size="sm"
+                      loading={quotaSaving}
+                      onClick={() => void handleQuickSaveQuota()}
+                      className="h-8 shrink-0"
+                    >
+                      {zh ? '立即应用' : 'Apply'}
+                    </ActionButton>
+                  </div>
+                </div>
+              </Field>
+
+              <Field
+                label={zh ? '单账号最大并发数 (Max VMs)' : 'Max Concurrent VMs'}
+                htmlFor="acct-max-vms"
+                hint={
+                  <span className="ch-num">
+                    {customMaxVmsEdited
+                      ? zh
+                        ? `手动设置（套餐默认 ${defaultMaxVmsForTier(subscriptionTier)} 台）`
+                        : `Custom override (tier default: ${defaultMaxVmsForTier(subscriptionTier)})`
+                      : zh
+                        ? `跟随套餐统一默认：Ultra/Pro+ 5 台 · Pro 2 台 · Free 1 台`
+                        : `Unified tier default: Ultra/Pro+ 5 · Pro 2 · Free 1`}
+                  </span>
+                }
+              >
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {MAX_VMS_PRESETS.map((preset) => {
+                      const active = Math.round(maxVms) === preset;
+                      return (
+                        <button
+                          key={preset}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => {
+                            setMaxVms(preset);
+                            setCustomMaxVmsEdited(true);
+                            setMaxVmsDirty(true);
+                            setQuotaQuickSaved(false);
+                          }}
+                          className={cn(
+                            'rounded-full px-3 py-1 text-[11.5px] ch-num font-semibold border transition-colors cursor-pointer',
+                            active
+                              ? 'bg-[var(--accent)] text-[var(--accent-fg)] border-[var(--accent)]'
+                              : 'bg-surface-2 text-fg-secondary border-line hover:text-fg hover:border-line-strong',
+                          )}
+                        >
+                          {preset} {zh ? '台' : 'VMs'}
+                        </button>
+                      );
+                    })}
+                    {customMaxVmsEdited && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMaxVms(defaultMaxVmsForTier(subscriptionTier));
+                          setCustomMaxVmsEdited(false);
+                          setMaxVmsDirty(true);
+                          setQuotaQuickSaved(false);
+                        }}
+                        className="rounded-full px-2.5 py-1 text-[11px] font-medium border border-line bg-surface-1 text-fg-muted hover:text-fg hover:border-line-strong transition-colors cursor-pointer"
+                      >
+                        {zh ? '恢复套餐默认' : 'Reset Default'}
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <div className="relative flex-1 min-w-0">
+                      <input
+                        id="acct-max-vms"
+                        type="number"
+                        min={1}
+                        max={16}
+                        value={maxVms || ''}
+                        onChange={(e) => {
+                          const next = Number(e.target.value);
+                          setMaxVms(Number.isNaN(next) ? 1 : next);
+                          setCustomMaxVmsEdited(true);
+                          setMaxVmsDirty(true);
+                          setQuotaQuickSaved(false);
+                        }}
+                        className="ui-input ch-num pr-10"
+                      />
+                      <span className="ch-num pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[11.5px] text-fg-muted">
+                        {zh ? '台' : 'VMs'}
+                      </span>
+                    </div>
+
+                    <ActionButton
+                      variant="secondary"
+                      size="sm"
+                      loading={quotaSaving}
+                      onClick={() => void handleQuickSaveQuota()}
+                      className="h-8 shrink-0"
+                    >
+                      {zh ? '立即应用' : 'Apply'}
+                    </ActionButton>
+                  </div>
+                </div>
+              </Field>
+            </div>
+          </InsetWell>
+        </>
+      )}
+
+      {/* Technical readout & Per-GPU entitlements (Colab-specific) */}
+      {isColab && (
+      <>
       <InsetWell label={zh ? '连接详情（排查问题时参考）' : 'Connection details (for troubleshooting)'}>
         <dl className="space-y-3 text-[12px]">
           <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-x-4 gap-y-1">
@@ -2014,12 +3423,13 @@ function AccountInspectorDrawer({
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-3">
           {ALL_ACCELERATORS.map((acc) => {
             const ent = account.gpu_entitlements?.[acc];
+            const cls = classifyGPUEntitlement(account, acc);
             const status = resolveGpuStatus(account, acc);
             const meta = statusMeta[status] ?? statusMeta.UNKNOWN;
             const rate =
               ent?.calibrated_burn_rate ?? account.gpu_equivalence?.[acc]?.burn_rate_cu_hr;
             const note =
-              localizeLockReason(ent?.reason, zh) ||
+              formatFriendlyGpuReason(ent?.reason, cls.state, zh) ||
               (ent?.cooldown_until
                 ? `${zh ? '冷却还剩' : 'Cooldown'} ${formatRelativeCountdown(ent.cooldown_until, locale)}`
                 : status === 'INELIGIBLE' && !ent
@@ -2048,6 +3458,8 @@ function AccountInspectorDrawer({
           })}
         </div>
       </InsetWell>
+      </>
+      )}
 
       {/* Egress proxy & routing */}
       <InsetWell label={zh ? '备注、分组与网络' : 'Alias, groups & network'}>
@@ -2109,18 +3521,50 @@ function AccountInspectorDrawer({
             )}
           </Field>
 
-          <div className="grid grid-cols-2 gap-3">
-            <Field label={zh ? '最多同时开几台' : 'Max GPUs at once'} htmlFor="acct-max-vms">
-              <input
-                id="acct-max-vms"
-                type="number"
-                min={1}
-                max={8}
-                value={maxVms}
-                onChange={(e) => setMaxVms(Number(e.target.value))}
-                className="ui-input ch-num"
-              />
-            </Field>
+          <div className={cn('grid gap-3', !isColab ? 'grid-cols-2' : 'grid-cols-1')}>
+            {!isColab && (
+              <Field
+                label={zh ? '最多同时开几台' : 'Max GPUs at once'}
+                htmlFor="acct-max-vms-ext"
+                hint={
+                  customMaxVmsEdited ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMaxVms(Math.max(1, account.provider_meta?.gpu_count || 1));
+                        setCustomMaxVmsEdited(false);
+                        setMaxVmsDirty(true);
+                      }}
+                      className="text-[11px] font-medium text-accent hover:underline cursor-pointer"
+                    >
+                      {zh
+                        ? `恢复跟随 GPU 数 (${Math.max(1, account.provider_meta?.gpu_count || 1)})`
+                        : `Auto (${Math.max(1, account.provider_meta?.gpu_count || 1)} GPUs)`}
+                    </button>
+                  ) : (
+                    <span className="text-[11px] text-fg-muted">
+                      {zh
+                        ? `自动跟随 GPU 数 (${Math.max(1, account.provider_meta?.gpu_count || 1)})`
+                        : `Auto (${Math.max(1, account.provider_meta?.gpu_count || 1)} GPUs)`}
+                    </span>
+                  )
+                }
+              >
+                <input
+                  id="acct-max-vms-ext"
+                  type="number"
+                  min={1}
+                  max={16}
+                  value={maxVms}
+                  onChange={(e) => {
+                    setMaxVms(Number(e.target.value));
+                    setCustomMaxVmsEdited(true);
+                    setMaxVmsDirty(true);
+                  }}
+                  className="ui-input ch-num"
+                />
+              </Field>
+            )}
             <Field label={zh ? '优先使用程度 (1–100)' : 'Priority (1–100)'} htmlFor="acct-priority">
               <input
                 id="acct-priority"
@@ -2146,7 +3590,8 @@ function AccountInspectorDrawer({
         </div>
       </InsetWell>
 
-      {/* Reserve floor & guardrails */}
+      {/* Reserve floor & guardrails (Colab-specific) */}
+      {isColab && (
       <InsetWell label={zh ? '使用限制与自留额度' : 'Limits & owner reserve'}>
         <div className="space-y-4">
           <Field
@@ -2225,6 +3670,7 @@ function AccountInspectorDrawer({
           </Field>
         </div>
       </InsetWell>
+      )}
 
       {/* Danger zone */}
       <InsetWell label={zh ? '危险操作' : 'Danger Zone'}>
@@ -2298,16 +3744,29 @@ function OAuthWizardModal({
       const target = effectiveProxyUrl || 'direct';
       const res = await api.testProxy(target);
       setProbeResult(res);
-    } catch {
-      // Fallback preview if daemon is offline
-      setProbeResult({
-        healthy: true,
-        exit_ip: '38.142.90.14',
-        region: 'US-California',
-        latency_ms: 54,
-        status_code: 200,
-        checked_at: new Date().toISOString(),
-      });
+    } catch (err) {
+      if (isDemoSiteMode()) {
+        setProbeResult({
+          healthy: true,
+          exit_ip: '38.142.90.14',
+          region: 'US-California',
+          latency_ms: 54,
+          status_code: 200,
+          checked_at: new Date().toISOString(),
+        });
+      } else {
+        setProbeResult({
+          healthy: false,
+          latency_ms: 0,
+          error:
+            err instanceof Error && err.message
+              ? err.message
+              : zh
+                ? '代理连通测试失败，请检查代理配置'
+                : 'Proxy connectivity probe failed',
+          checked_at: new Date().toISOString(),
+        });
+      }
     } finally {
       setProbing(false);
     }
@@ -2328,31 +3787,40 @@ function OAuthWizardModal({
       });
       setPendingSession(sess);
       setStep(2);
-    } catch {
-      // Official Google Colab CLI remote redirect flow preview if offline
-      const stateId = `ch_pkce_${Math.random().toString(36).slice(2, 10)}`;
-      setPendingSession({
-        state: stateId,
-        code_challenge: 'S256_pkce_challenge',
-        auth_url: `https://accounts.google.com/o/oauth2/auth?client_id=764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com&redirect_uri=${encodeURIComponent(
-          'https://sdk.cloud.google.com/applicationdefaultauthcode.html',
-        )}&response_type=code&scope=${encodeURIComponent(
-          'openid https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/colaboratory',
-        )}&access_type=offline&prompt=consent&token_usage=remote&state=${stateId}`,
-        redirect_uri: 'https://sdk.cloud.google.com/applicationdefaultauthcode.html',
-        mode: 'remote_copy_paste',
-        scopes: [
-          'openid',
-          'https://www.googleapis.com/auth/userinfo.email',
-          'https://www.googleapis.com/auth/colaboratory',
-        ],
-        alias: alias.trim() || undefined,
-        groups,
-        is_contributor: false,
-        expires_at: new Date(Date.now() + 600_000).toISOString(),
-        created_at: new Date().toISOString(),
-      });
-      setStep(2);
+    } catch (err) {
+      if (isDemoSiteMode()) {
+        const stateId = `ch_pkce_${Math.random().toString(36).slice(2, 10)}`;
+        setPendingSession({
+          state: stateId,
+          code_challenge: 'S256_pkce_challenge',
+          auth_url: `https://accounts.google.com/o/oauth2/auth?client_id=764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com&redirect_uri=${encodeURIComponent(
+            'https://sdk.cloud.google.com/applicationdefaultauthcode.html',
+          )}&response_type=code&scope=${encodeURIComponent(
+            'openid https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/colaboratory',
+          )}&access_type=offline&prompt=consent&token_usage=remote&state=${stateId}`,
+          redirect_uri: 'https://sdk.cloud.google.com/applicationdefaultauthcode.html',
+          mode: 'remote_copy_paste',
+          scopes: [
+            'openid',
+            'https://www.googleapis.com/auth/userinfo.email',
+            'https://www.googleapis.com/auth/colaboratory',
+          ],
+          alias: alias.trim() || undefined,
+          groups,
+          is_contributor: false,
+          expires_at: new Date(Date.now() + 600_000).toISOString(),
+          created_at: new Date().toISOString(),
+        });
+        setStep(2);
+      } else {
+        setError(
+          err instanceof Error && err.message
+            ? err.message
+            : zh
+              ? '创建 Google OAuth 授权会话失败，请检查代理或服务端状态后重试'
+              : 'Failed to create Google OAuth session — check proxy or daemon status and retry',
+        );
+      }
     } finally {
       setSubmitting(false);
     }
@@ -3978,11 +5446,18 @@ function AccountDiagnosticModal({
       onClose={onClose}
       size="xl"
       icon={<Activity />}
-      title={zh ? '账号连通性与额度自检' : 'Account Connectivity & Quota Diagnostic'}
+      title={zh ? '节点连通性与硬件自检' : 'Node Connectivity & Hardware Diagnostic'}
       subtitle={
         <span className="inline-flex flex-wrap items-center gap-1.5 align-middle">
-          <span className="ch-num font-medium text-fg">{displayEmail(liveAccount.email)}</span>
-          <SubscriptionTierBadge tier={liveAccount.subscription_tier} />
+          <span className="ch-num font-medium text-fg">
+            {getAccountProvider(liveAccount) === 'colab'
+              ? displayEmail(liveAccount.email)
+              : getAccountPrimaryTitle(liveAccount, displayEmail)}
+          </span>
+          <PlatformProviderBadge account={liveAccount} />
+          {getAccountProvider(liveAccount) === 'colab' && (
+            <SubscriptionTierBadge tier={liveAccount.subscription_tier} />
+          )}
           <AccountHealthBadge health={liveAccount.health} />
         </span>
       }

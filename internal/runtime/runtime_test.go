@@ -1692,12 +1692,12 @@ func TestRuntimeAuditRegressionsLifecycleIsolationAndJupyterSafety(t *testing.T)
 
 	// Failed upstream unassign (HTTP 500) MUST return real error and NOT mark STOPPED!
 	failUnassign.Store(true)
-	if err := eng.StopSession(ctx, sess.ID); err == nil {
-		t.Fatal("expected StopSession to return error when upstream /tun/m/unassign returns HTTP 500")
+	if err := eng.ForceDestroySession(ctx, sess.ID); err == nil {
+		t.Fatal("expected ForceDestroySession to return error when upstream /tun/m/unassign returns HTTP 500")
 	}
 	stillActive, _ := eng.GetSession(ctx, sess.ID)
 	if stillActive.Status == models.SessionStopped {
-		t.Fatal("StopSession marked session STOPPED despite upstream HTTP 500 failure")
+		t.Fatal("ForceDestroySession marked session STOPPED despite upstream HTTP 500 failure")
 	}
 	failUnassign.Store(false)
 

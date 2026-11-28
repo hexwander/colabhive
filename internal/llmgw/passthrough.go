@@ -12,11 +12,67 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/colabhive/colabhive/internal/commtunnel"
 	"github.com/colabhive/colabhive/internal/models"
 )
+
+// remoteTunnelOpener is optionally implemented by *runtime.Engine to open SSH direct-tcpip
+// port tunnels to 127.0.0.1:11434 on external SSH GPU sessions.
+type remoteTunnelOpener interface {
+	OpenRemoteTunnel(ctx context.Context, sessionID string, remotePort int) (models.RemoteTunnelDialer, error)
+}
+
+type ollamaTunnelCloser interface {
+	Transport() *http.Transport
+	Close() error
+	IsClosed() bool
+}
+
+type sshOllamaTunnel struct {
+	dialer    models.RemoteTunnelDialer
+	transport *http.Transport
+	closed    atomic.Bool
+}
+
+func (t *sshOllamaTunnel) Transport() *http.Transport {
+	if t == nil {
+		return nil
+	}
+	return t.transport
+}
+
+func (t *sshOllamaTunnel) IsClosed() bool {
+	return t == nil || t.closed.Load()
+}
+
+func (t *sshOllamaTunnel) Close() error {
+	if t == nil {
+		return nil
+	}
+	if t.closed.CompareAndSwap(false, true) {
+		if t.transport != nil {
+			t.transport.CloseIdleConnections()
+		}
+		if t.dialer != nil {
+			return t.dialer.Close()
+		}
+	}
+	return nil
+}
+
+func isExternalProviderSession(sess *models.RuntimeSession) bool {
+	if sess == nil {
+		return false
+	}
+	raw := strings.TrimSpace(string(sess.Provider))
+	if raw == "" {
+		return false
+	}
+	return models.NormalizeProviderType(raw) == models.ProviderSSH
+}
 
 // errNativePassThroughUnsupported signals that the remote runtime does not expose
 // Ollama's native `/v1/*` HTTP endpoint (e.g., DemoMode, mock test runtime, or an
@@ -94,6 +150,21 @@ __ch_req_bytes = base64.b64decode(%q)
 __ch_extra_hdrs = json.loads(%q)
 __ch_num_ctx = %d
 __ch_num_parallel = %d
+__ch_wd = os.environ.get("COLABHIVE_WORK_DIR", "").strip()
+__ch_port = 11434
+__ch_log_path = "/tmp/colabhive_ollama.log"
+if __ch_wd:
+    __ch_log_path = os.path.join(__ch_wd, "ollama", "ollama.log")
+    os.makedirs(os.path.dirname(__ch_log_path), mode=0o700, exist_ok=True)
+    __pf = os.path.join(__ch_wd, "ollama", "port")
+    if os.path.exists(__pf):
+        try:
+            __pv = int(open(__pf, "r", encoding="utf-8").read().strip() or "0")
+            if 0 < __pv <= 65535:
+                __ch_port = __pv
+        except Exception:
+            pass
+__ch_base_url = "http://127.0.0.1:" + str(__ch_port)
 
 def __ch_open_http():
     __hdrs = {"Content-Type": "application/json"}
@@ -101,7 +172,7 @@ def __ch_open_http():
         if __v:
             __hdrs[__k] = __v
     __req = urllib.request.Request(
-        "http://127.0.0.1:11434" + __ch_path,
+        __ch_base_url + __ch_path,
         data=__ch_req_bytes,
         headers=__hdrs,
         method="POST",
@@ -136,22 +207,38 @@ except urllib.error.HTTPError as __he:
     sys.stdout.flush()
     raise SystemExit(0)
 except urllib.error.URLError:
-    __ch_bin = shutil.which("ollama") or ("/usr/local/bin/ollama" if os.path.exists("/usr/local/bin/ollama") else None)
+    __ch_bin = None
+    if __ch_wd:
+        for __cand in (os.path.join(__ch_wd, "ollama_bin", "bin", "ollama"), os.path.join(__ch_wd, "bin", "ollama")):
+            if os.path.isfile(__cand) and os.access(__cand, os.X_OK):
+                __ch_bin = __cand
+                break
+    if not __ch_bin:
+        __ch_bin = shutil.which("ollama") or ("/usr/local/bin/ollama" if os.path.exists("/usr/local/bin/ollama") else None)
     if __ch_bin:
         __ch_env = dict(os.environ)
-        __ch_env["OLLAMA_HOST"] = "127.0.0.1:11434"
+        __ch_env["OLLAMA_HOST"] = "127.0.0.1:" + str(__ch_port)
         __ch_env["OLLAMA_KEEP_ALIVE"] = "30m"
         __ch_env["OLLAMA_CONTEXT_LENGTH"] = str(__ch_num_ctx)
         __ch_env["OLLAMA_FLASH_ATTENTION"] = "1"
         __ch_env["OLLAMA_KV_CACHE_TYPE"] = "q8_0"
         __ch_env["OLLAMA_NUM_PARALLEL"] = str(__ch_num_parallel)
         __ch_env["OLLAMA_MAX_LOADED_MODELS"] = "1"
-        with open("/tmp/colabhive_ollama.log", "ab") as __ch_log:
-            subprocess.Popen([__ch_bin, "serve"], env=__ch_env, stdin=subprocess.DEVNULL, stdout=__ch_log, stderr=__ch_log, start_new_session=True)
+        if __ch_wd:
+            __ch_env["OLLAMA_MODELS"] = os.path.join(__ch_wd, "ollama_models")
+        with open(__ch_log_path, "ab") as __ch_log:
+            __ch_srv = subprocess.Popen([__ch_bin, "serve"], env=__ch_env, stdin=subprocess.DEVNULL, stdout=__ch_log, stderr=__ch_log, start_new_session=True)
+        if __ch_wd and getattr(__ch_srv, "pid", 0) > 0:
+            try:
+                os.makedirs(__ch_wd, mode=0o700, exist_ok=True)
+                with open(os.path.join(__ch_wd, "managed.pids"), "a", encoding="utf-8") as __mfh:
+                    __mfh.write(str(__ch_srv.pid) + "\n")
+            except Exception:
+                pass
         for _ in range(25):
             time.sleep(0.4)
             try:
-                with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=2) as __r:
+                with urllib.request.urlopen(__ch_base_url + "/api/tags", timeout=2) as __r:
                     if __r.status == 200:
                         break
             except Exception:
@@ -1028,7 +1115,31 @@ func (s *Service) effectiveOllamaPort() int {
 	return 11434
 }
 
-func (s *Service) getOrCreateOllamaTunnel(ctx context.Context, sessionID string) (res *commtunnel.Tunnel) {
+func (s *Service) effectiveOllamaPortForSession(sessionID string) int {
+	if s != nil && strings.TrimSpace(sessionID) != "" {
+		s.tunnelMu.Lock()
+		p := s.sessionOllamaPorts[sessionID]
+		s.tunnelMu.Unlock()
+		if p > 0 && p <= 65535 {
+			return p
+		}
+	}
+	return s.effectiveOllamaPort()
+}
+
+func (s *Service) setSessionOllamaPort(sessionID string, port int) {
+	if s == nil || strings.TrimSpace(sessionID) == "" || port <= 0 || port > 65535 {
+		return
+	}
+	s.tunnelMu.Lock()
+	if s.sessionOllamaPorts == nil {
+		s.sessionOllamaPorts = make(map[string]int)
+	}
+	s.sessionOllamaPorts[sessionID] = port
+	s.tunnelMu.Unlock()
+}
+
+func (s *Service) getOrCreateOllamaTunnel(ctx context.Context, sessionID string) (res ollamaTunnelCloser) {
 	if s == nil || s.rt == nil || strings.TrimSpace(sessionID) == "" || s.closed.Load() {
 		return nil
 	}
@@ -1046,7 +1157,55 @@ func (s *Service) getOrCreateOllamaTunnel(ctx context.Context, sessionID string)
 	s.tunnelMu.Unlock()
 
 	sess, err := s.rt.GetSession(ctx, sessionID)
-	if err != nil || !commtunnel.SupportsJupyterCommTunnel(sess) {
+	if err != nil || sess == nil {
+		return nil
+	}
+
+	// External SSH sessions dial Ollama 127.0.0.1:11434 directly over
+	// SSH `direct-tcpip` via runtime.OpenRemoteTunnel without needing Jupyter Comm WS!
+	if isExternalProviderSession(sess) {
+		opener, ok := s.rt.(remoteTunnelOpener)
+		if !ok {
+			return nil
+		}
+		dialer, dErr := opener.OpenRemoteTunnel(ctx, sessionID, s.effectiveOllamaPortForSession(sessionID))
+		if dErr != nil || dialer == nil {
+			return nil
+		}
+		tr := &http.Transport{
+			DialContext:           dialer.DialContext,
+			ForceAttemptHTTP2:     false,
+			MaxIdleConns:          32,
+			MaxIdleConnsPerHost:   16,
+			IdleConnTimeout:       60 * time.Second,
+			ResponseHeaderTimeout: 5 * time.Minute,
+			DisableCompression:    true,
+		}
+		sshT := &sshOllamaTunnel{
+			dialer:    dialer,
+			transport: tr,
+		}
+
+		s.tunnelMu.Lock()
+		if s.closed.Load() {
+			s.tunnelMu.Unlock()
+			_ = sshT.Close()
+			return nil
+		}
+		if s.ollamaTunnels == nil {
+			s.ollamaTunnels = make(map[string]ollamaTunnelCloser)
+		}
+		if existing, ok := s.ollamaTunnels[sessionID]; ok && existing != nil && !existing.IsClosed() {
+			s.tunnelMu.Unlock()
+			_ = sshT.Close()
+			return existing
+		}
+		s.ollamaTunnels[sessionID] = sshT
+		s.tunnelMu.Unlock()
+		return sshT
+	}
+
+	if !commtunnel.SupportsJupyterCommTunnel(sess) {
 		return nil
 	}
 
@@ -1072,7 +1231,7 @@ func (s *Service) getOrCreateOllamaTunnel(ctx context.Context, sessionID string)
 		return nil
 	}
 	if s.ollamaTunnels == nil {
-		s.ollamaTunnels = make(map[string]*commtunnel.Tunnel)
+		s.ollamaTunnels = make(map[string]ollamaTunnelCloser)
 	}
 	if existing, ok := s.ollamaTunnels[sessionID]; ok && existing != nil && !existing.IsClosed() {
 		return existing
@@ -1119,6 +1278,7 @@ func (s *Service) closeOllamaTunnel(sessionID string) {
 	s.tunnelMu.Lock()
 	t := s.ollamaTunnels[sessionID]
 	delete(s.ollamaTunnels, sessionID)
+	delete(s.sessionOllamaPorts, sessionID)
 	s.tunnelMu.Unlock()
 	if t != nil {
 		_ = t.Close()
@@ -1130,13 +1290,14 @@ func (s *Service) closeAllOllamaTunnels() {
 		return
 	}
 	s.tunnelMu.Lock()
-	toClose := make([]*commtunnel.Tunnel, 0, len(s.ollamaTunnels))
+	toClose := make([]ollamaTunnelCloser, 0, len(s.ollamaTunnels))
 	for k, t := range s.ollamaTunnels {
 		delete(s.ollamaTunnels, k)
 		if t != nil {
 			toClose = append(toClose, t)
 		}
 	}
+	clear(s.sessionOllamaPorts)
 	s.tunnelMu.Unlock()
 	for _, t := range toClose {
 		_ = t.Close()
@@ -1189,7 +1350,7 @@ func (s *Service) proxyNativeOllamaV1ViaTunnel(
 		return false, true, nil
 	}
 
-	targetURL := fmt.Sprintf("http://127.0.0.1:%d%s", s.effectiveOllamaPort(), path)
+	targetURL := fmt.Sprintf("http://127.0.0.1:%d%s", s.effectiveOllamaPortForSession(snap.sessionID), path)
 	httpReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(rewrittenBody))
 	if reqErr != nil {
 		return false, true, nil

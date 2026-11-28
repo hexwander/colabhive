@@ -7,7 +7,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from 'react';
-import { Activity, Bot, GitBranch, Network, Pin, Terminal, X } from 'lucide-react';
+import { Activity, Bot, GitBranch, Lock, Network, Pin, Terminal, X, Zap } from 'lucide-react';
 import {
   DEFAULT_HARDWARE_CATALOG,
   type Account,
@@ -90,13 +90,13 @@ const TIER_LABEL: Record<SubscriptionTier, { zh: string; en: string }> = {
   FREE: { zh: '免费版', en: 'Free' },
 };
 
-/** Plain-words label for a session's lifecycle state. */
+/** Plain-words label for a session's lifecycle state (fallback when no GPU/lease telemetry exists). */
 function sessionStatusLabel(status: RuntimeSession['status'], isZh: boolean): string {
   switch (status) {
     case 'BUSY':
       return isZh ? '运行中' : 'Running';
     case 'IDLE':
-      return isZh ? '空闲待命' : 'Idle';
+      return isZh ? '空闲可复用' : 'Idle · Free';
     case 'PROVISIONING':
       return isZh ? '启动中' : 'Starting';
     case 'RECONNECTING':
@@ -110,6 +110,103 @@ function sessionStatusLabel(status: RuntimeSession['status'], isZh: boolean): st
     default:
       return isZh ? '已停止' : 'Stopped';
   }
+}
+
+function formatLeaseHolderShort(holder?: string): string {
+  const raw = (holder || '').trim();
+  if (!raw) return '';
+  // Strip trailing `:hash` suffix (e.g. `hunter-w18-creditrelay:8db49448` -> `hunter-w18-creditrelay`)
+  const colonIdx = raw.lastIndexOf(':');
+  const base = colonIdx > 0 ? raw.slice(0, colonIdx) : raw;
+  return base.length > 22 ? `${base.slice(0, 21)}…` : base;
+}
+
+interface SessionTopologyDisplay {
+  isComputing: boolean;
+  isLocked: boolean;
+  isWarmFree: boolean;
+  gpuPct: number;
+  vramUsedGB: number;
+  statusText: string;
+  statusColor?: string;
+  ownerShort: string;
+  ownerTooltip: string;
+}
+
+function describeSessionTopologyStatus(
+  sess: RuntimeSession,
+  isZh: boolean,
+): SessionTopologyDisplay {
+  const gpus = sess.resources?.gpus ?? [];
+  let maxUtil = 0;
+  let totalVramBytes = 0;
+  for (const g of gpus) {
+    const u = g.gpu_utilization > 1 ? g.gpu_utilization / 100 : g.gpu_utilization;
+    if (u > maxUtil) maxUtil = u;
+    if (g.memory_used_bytes > 0) totalVramBytes += g.memory_used_bytes;
+  }
+  const gpuPct = Math.max(0, Math.min(100, Math.round(maxUtil * 100)));
+  const vramUsedGB = totalVramBytes / (1024 * 1024 * 1024);
+
+  const holder = (sess.lease_holder || '').trim();
+  const isWarmFree = Boolean(sess.warm_pool_held && !holder);
+  const isLocked =
+    sess.lease_state === 'LOCKED' ||
+    (Boolean(holder) && !isWarmFree && sess.status !== 'STOPPED' && sess.status !== 'LOST');
+  const isComputing =
+    sess.status === 'BUSY' || gpuPct >= 8 || Boolean(sess.worker?.alive);
+
+  let statusText: string;
+  let statusColor: string | undefined;
+  if (isComputing) {
+    statusText =
+      gpuPct >= 8
+        ? isZh
+          ? `计算中 ${gpuPct}%`
+          : `Active ${gpuPct}%`
+        : isZh
+          ? '运行中'
+          : 'Running';
+    statusColor = 'var(--emerald-text)';
+  } else if (isWarmFree) {
+    statusText = isZh ? '温池可秒领' : 'Warm Pool · Free';
+    statusColor = 'var(--sky-text)';
+  } else if (isLocked) {
+    statusText =
+      vramUsedGB >= 1
+        ? isZh
+          ? `已锁占用 · ${vramUsedGB.toFixed(0)}G`
+          : `Locked · ${vramUsedGB.toFixed(0)}G`
+        : isZh
+          ? '已锁占用'
+          : 'Locked';
+    statusColor = 'var(--amber-text)';
+  } else {
+    statusText = sessionStatusLabel(sess.status, isZh);
+  }
+
+  const ownerShort = formatLeaseHolderShort(holder);
+  const tooltipParts: string[] = [];
+  if (holder) {
+    tooltipParts.push(isZh ? `独占持有者: ${holder}` : `Locked by: ${holder}`);
+  }
+  if (sess.lease_task) {
+    tooltipParts.push(isZh ? `任务: ${sess.lease_task}` : `Task: ${sess.lease_task}`);
+  }
+  if (gpuPct > 0 || vramUsedGB >= 0.1) {
+    tooltipParts.push(`GPU ${gpuPct}% · VRAM ${vramUsedGB.toFixed(1)} GB`);
+  }
+  return {
+    isComputing,
+    isLocked,
+    isWarmFree,
+    gpuPct,
+    vramUsedGB,
+    statusText,
+    statusColor,
+    ownerShort,
+    ownerTooltip: tooltipParts.join(' · '),
+  };
 }
 
 function usePrefersReducedMotion(): boolean {
@@ -954,8 +1051,10 @@ export function RouterTopologyGraph({
             ) : (
               topologySessions.map((sess) => {
                 const nodeKey = `sess:${sess.id}`;
-                const busy = sess.status === 'BUSY';
-                const hasOwner = callerNodes.some((c) => c.boundSessionIds.includes(sess.id));
+                const disp = describeSessionTopologyStatus(sess, isZh);
+                const busy = disp.isComputing;
+                const hasOwner =
+                  disp.isLocked || callerNodes.some((c) => c.boundSessionIds.includes(sess.id));
                 const isSessionLive = busy || sess.burn_rate_cu_hr > 0 || hasOwner;
                 const sessionTone: NodeTone = sess.fallback_applied
                   ? 'coral'
@@ -1032,6 +1131,27 @@ export function RouterTopologyGraph({
                         >
                           {isZh ? '大模型推理服务 · /v1' : 'LLM Inference · /v1'}
                         </span>
+                      ) : disp.isWarmFree ? (
+                        <span
+                          className="inline-flex items-center gap-1 truncate font-medium"
+                          style={{ color: 'var(--sky-text)' }}
+                          title={
+                            isZh
+                              ? '温池空闲卡：排队中的 Agent 可 0ms 直接接管'
+                              : 'Warm Pool GPU ready for 0ms claim by queued agents'
+                          }
+                        >
+                          <Zap className="w-3 h-3 shrink-0" />
+                          {isZh ? '温池待领' : 'Warm Pool'}
+                        </span>
+                      ) : disp.isLocked && disp.ownerShort ? (
+                        <span
+                          className="inline-flex items-center gap-1 truncate"
+                          title={disp.ownerTooltip}
+                        >
+                          <Lock className="w-3 h-3 shrink-0 text-[var(--amber-text)]" />
+                          <span className="truncate">{disp.ownerShort}</span>
+                        </span>
                       ) : sess.sticky_key ? (
                         <span className="inline-flex items-center gap-1 truncate">
                           <Pin className="w-3 h-3 shrink-0" />
@@ -1048,9 +1168,12 @@ export function RouterTopologyGraph({
                               : 'Instance'}
                         </span>
                       )}
-                      <span className="inline-flex items-center gap-1 shrink-0">
-                        <span style={busy ? { color: 'var(--emerald-text)' } : undefined}>
-                          {sessionStatusLabel(sess.status, isZh)}
+                      <span
+                        className="inline-flex items-center gap-1 shrink-0"
+                        title={disp.ownerTooltip || undefined}
+                      >
+                        <span style={disp.statusColor ? { color: disp.statusColor } : undefined}>
+                          {disp.statusText}
                         </span>
                         <span aria-hidden="true">·</span>
                         <span>

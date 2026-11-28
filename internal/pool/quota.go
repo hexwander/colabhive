@@ -99,9 +99,16 @@ func parseFreeQuotaWire(w *freeWire) *models.FreeQuotaInfo {
 // and `colab.pa.googleapis.com/v1/user-info?get_ccu_consumption_info=true`), updates
 // EWMA empirical burn calibration when `assignmentsCount == 1`, and persists updated telemetry.
 func (s *Service) RefreshAccountQuota(ctx context.Context, id string) (*models.Account, error) {
-	if existing, gErr := s.st.GetAccount(ctx, id); gErr == nil && existing != nil && existing.EffectiveProvider() != models.ProviderColab {
-		// Legacy non-Colab rows (if present in an older SQLite DB) are skipped strictly read-only.
-		return s.GetAccount(ctx, id)
+	if existing, gErr := s.st.GetAccount(ctx, id); gErr == nil && existing != nil {
+		switch existing.EffectiveProvider() {
+		case models.ProviderColab:
+			// Continue with Google Colab dual-endpoint quota polling below.
+		case models.ProviderSSH:
+			return s.refreshSSHAccountQuota(ctx, id)
+		default:
+			// Legacy non-Colab rows (if present in an older SQLite DB) are skipped strictly read-only.
+			return s.GetAccount(ctx, id)
+		}
 	}
 
 	accessToken, proxyURL, err := s.AcquireAccessToken(ctx, id)
@@ -201,6 +208,20 @@ func (s *Service) RefreshAccountQuota(ctx context.Context, id string) (*models.A
 		return nil, err
 	}
 
+	// Clear ONLY expired transient 503/COOLDOWN per-GPU markers before applying live Google telemetry;
+	// preserve active unexpired CooldownUntil windows so routine balance refreshes don't defeat 503 backoff.
+	for gpu, ent := range acc.GPUEntitlements {
+		if ent.Status == models.EntitlementCooldown {
+			if ent.CooldownUntil != nil && ent.CooldownUntil.After(now) {
+				continue
+			}
+			ent.Status = models.EntitlementAvailable
+			ent.Reason = ""
+			ent.CooldownUntil = nil
+			acc.GPUEntitlements[gpu] = ent
+		}
+	}
+
 	if tunData != nil {
 		acc.TunnelAPISupported = true
 		acc.PaidCUBalance = tunData.CurrentBalance
@@ -295,7 +316,22 @@ func (s *Service) RefreshAccountQuota(ctx context.Context, id string) (*models.A
 		acc.GPUEntitlements[sess.Accelerator] = ent
 	}
 
+	// A successful live quota refresh proves OAuth, proxy, and Google Colab telemetry are healthy:
+	// lift stale transient rate-limit/proxy markers and, once MaxConcurrentVMs is updated below,
+	// auto-clear HTTP 412 MAX_CONCURRENCY immediately whenever ActiveAssignments < effectiveMaxVMs.
+	if acc.Health == models.HealthCooldownRateLimit || acc.Health == models.HealthProxyError {
+		acc.CooldownUntil = nil
+		acc.Health = models.HealthHealthy
+		acc.HealthReason = ""
+	}
+
 	s.recomputeAccountDerivedFields(ctx, acc)
+	if acc.Health == models.HealthMaxConcurrency && acc.ActiveAssignments < effectiveMaxVMs(acc) {
+		acc.CooldownUntil = nil
+		acc.Health = models.HealthHealthy
+		acc.HealthReason = ""
+		s.recomputeAccountDerivedFields(ctx, acc)
+	}
 	if err := s.st.SaveAccount(ctx, acc); err != nil {
 		return nil, err
 	}
@@ -318,10 +354,19 @@ func (s *Service) RefreshAllQuotas(ctx context.Context) (*models.QuotaSummary, e
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 6)
 	for _, acc := range accts {
-		if !acc.Enabled || acc.Health == models.HealthRevokedByUser || acc.EffectiveProvider() != models.ProviderColab {
+		if !acc.Enabled || acc.Health == models.HealthRevokedByUser {
 			continue
 		}
-		if acc.EncryptedRefreshToken == "" && acc.EncryptedAccessToken == "" {
+		switch acc.EffectiveProvider() {
+		case models.ProviderColab:
+			if acc.EncryptedRefreshToken == "" && acc.EncryptedAccessToken == "" {
+				continue
+			}
+		case models.ProviderSSH:
+			if acc.EncryptedProviderSecret == "" {
+				continue
+			}
+		default:
 			continue
 		}
 		wg.Add(1)
@@ -379,26 +424,51 @@ func (s *Service) GetQuotaSummary(ctx context.Context) (*models.QuotaSummary, er
 		rates[spec.Accelerator] = r
 	}
 
-	// Count online VRAM from active tracked RuntimeSessions.
+	// Build supported account set so legacy unsupported providers (e.g. archived runpod/vastai rows)
+	// never inflate online VRAM or live burn-rate statistics.
+	supportedAccIDs := make(map[string]bool, len(accts))
+	for _, acc := range accts {
+		if acc == nil {
+			continue
+		}
+		prov := acc.EffectiveProvider()
+		if prov == models.ProviderColab || isSupportedExternalProvider(prov) {
+			supportedAccIDs[acc.ID] = true
+		}
+	}
+
+	// Count online VRAM from active tracked RuntimeSessions belonging to supported providers.
 	activeSessionsByAcc := make(map[string]int)
 	for _, sess := range sessions {
-		if isActiveSessionStatus(sess.Status) {
-			activeSessionsByAcc[sess.AccountID]++
-			if spec, ok := models.GetHardwareSpec(sess.Accelerator); ok {
-				summary.TotalOnlineVRAMGB += spec.VRAMGB
-			}
-			if sess.BurnRateCUHr > 0 {
-				rates[sess.Accelerator] = resolvedRate{
-					rate:   sess.BurnRateCUHr,
-					source: models.CalibrationLive,
-				}
+		if sess == nil || !isActiveSessionStatus(sess.Status) {
+			continue
+		}
+		sessProv := models.NormalizeProviderType(string(sess.Provider))
+		if sessProv != "" && sessProv != models.ProviderColab && !isSupportedExternalProvider(sessProv) {
+			continue
+		}
+		if sess.AccountID != "" && len(supportedAccIDs) > 0 && !supportedAccIDs[sess.AccountID] {
+			continue
+		}
+		activeSessionsByAcc[sess.AccountID]++
+		if spec, ok := models.GetHardwareSpec(sess.Accelerator); ok {
+			summary.TotalOnlineVRAMGB += spec.VRAMGB
+		}
+		if sess.BurnRateCUHr > 0 {
+			rates[sess.Accelerator] = resolvedRate{
+				rate:   sess.BurnRateCUHr,
+				source: models.CalibrationLive,
 			}
 		}
 	}
 
 	for _, acc := range accts {
-		if acc == nil || acc.EffectiveProvider() != models.ProviderColab {
-			// Legacy non-Colab rows (if present in an older DB) must not inflate Colab pool capacity counts.
+		if acc == nil {
+			continue
+		}
+		prov := acc.EffectiveProvider()
+		if prov != models.ProviderColab && !isSupportedExternalProvider(prov) {
+			// Legacy non-Colab rows (if present in an older DB) must not inflate pool capacity counts.
 			continue
 		}
 		s.recomputeAccountDerivedFields(ctx, acc)
@@ -424,24 +494,26 @@ func (s *Service) GetQuotaSummary(ctx context.Context) (*models.QuotaSummary, er
 			summary.TotalVMSlots += effectiveMaxVMs(acc)
 		}
 
-		summary.TotalAvailableCU += acc.PaidCUBalance
-		if acc.Enabled && acc.Health.IsSchedulable() {
-			summary.SchedulableCU += acc.SchedulableCU
-		}
-		summary.ActiveBurnRateCUHr += acc.LiveBurnRateCUHr
-
-		if acc.EarliestBatchExpiresAt != nil && acc.ExpiringSoonCU > 0 {
-			if summary.EarliestBatchExpiresAt == nil || acc.EarliestBatchExpiresAt.Before(*summary.EarliestBatchExpiresAt) {
-				expCopy := *acc.EarliestBatchExpiresAt
-				summary.EarliestBatchExpiresAt = &expCopy
-				summary.EarliestBatchExpiryCU = acc.ExpiringSoonCU
-			} else if acc.EarliestBatchExpiresAt.Equal(*summary.EarliestBatchExpiresAt) {
-				summary.EarliestBatchExpiryCU += acc.ExpiringSoonCU
+		if prov == models.ProviderColab {
+			summary.TotalAvailableCU += acc.PaidCUBalance
+			if acc.Enabled && acc.Health.IsSchedulable() {
+				summary.SchedulableCU += acc.SchedulableCU
 			}
-		}
+			summary.ActiveBurnRateCUHr += acc.LiveBurnRateCUHr
 
-		if acc.Enabled && acc.FreeQuota != nil && acc.FreeQuota.RemainingMilliCCU > 0 {
-			summary.FreeT4WindowsReady++
+			if acc.EarliestBatchExpiresAt != nil && acc.ExpiringSoonCU > 0 {
+				if summary.EarliestBatchExpiresAt == nil || acc.EarliestBatchExpiresAt.Before(*summary.EarliestBatchExpiresAt) {
+					expCopy := *acc.EarliestBatchExpiresAt
+					summary.EarliestBatchExpiresAt = &expCopy
+					summary.EarliestBatchExpiryCU = acc.ExpiringSoonCU
+				} else if acc.EarliestBatchExpiresAt.Equal(*summary.EarliestBatchExpiresAt) {
+					summary.EarliestBatchExpiryCU += acc.ExpiringSoonCU
+				}
+			}
+
+			if acc.Enabled && acc.FreeQuota != nil && acc.FreeQuota.RemainingMilliCCU > 0 {
+				summary.FreeT4WindowsReady++
+			}
 		}
 	}
 
@@ -473,7 +545,21 @@ func (s *Service) GetQuotaSummary(ctx context.Context) (*models.QuotaSummary, er
 		)
 
 		for _, acc := range accts {
-			if acc == nil || acc.EffectiveProvider() != models.ProviderColab || !acc.Enabled || acc.Health == models.HealthRevokedByUser {
+			if acc == nil || !acc.Enabled || acc.Health == models.HealthRevokedByUser {
+				continue
+			}
+			prov := acc.EffectiveProvider()
+			if prov != models.ProviderColab && !isSupportedExternalProvider(prov) {
+				continue
+			}
+			if isSupportedExternalProvider(prov) {
+				if ok, _ := s.CanScheduleAccount(acc, spec.Accelerator); ok {
+					eligibleAccounts++
+					freeSlots := effectiveMaxVMs(acc) - acc.ActiveAssignments
+					if freeSlots > 0 {
+						maxSlots += freeSlots
+					}
+				}
 				continue
 			}
 			if !isAccountEntitledToGPU(acc, spec.Accelerator, now) {
@@ -537,7 +623,9 @@ func (s *Service) recomputeAccountDerivedFields(ctx context.Context, acc *models
 		return
 	}
 	now := s.now()
-	isNonColab := acc.EffectiveProvider() != models.ProviderColab
+	prov := acc.EffectiveProvider()
+	isNonColab := prov != models.ProviderColab
+	isSupportedExternal := isSupportedExternalProvider(prov)
 
 	// Heal tunnel-polled accounts persisted earlier with FREE tier before RefreshAccountQuota re-runs.
 	if !isNonColab && !acc.CustomSubscriptionTier &&
@@ -570,12 +658,22 @@ func (s *Service) recomputeAccountDerivedFields(ctx context.Context, acc *models
 	}
 
 	tierDefault := tierDefaultMaxVMs(acc.SubscriptionTier)
-	if !acc.IsContributor {
-		if acc.MaxConcurrentVMs <= 0 || (acc.MaxConcurrentVMs == 1 && tierDefault > 1) {
-			acc.MaxConcurrentVMs = tierDefault
+	if isSupportedExternal {
+		if acc.MaxConcurrentVMs <= 0 {
+			if prov == models.ProviderSSH && acc.ProviderMeta != nil && acc.ProviderMeta.GPUCount > 0 {
+				acc.MaxConcurrentVMs = acc.ProviderMeta.GPUCount
+			} else {
+				acc.MaxConcurrentVMs = 1
+			}
 		}
-		if acc.ActiveAssignments > acc.MaxConcurrentVMs {
-			acc.MaxConcurrentVMs = acc.ActiveAssignments
+	} else if !acc.IsContributor {
+		if !acc.CustomMaxConcurrentVMs {
+			acc.MaxConcurrentVMs = tierDefault
+			if acc.ActiveAssignments > acc.MaxConcurrentVMs {
+				acc.MaxConcurrentVMs = acc.ActiveAssignments
+			}
+		} else if acc.MaxConcurrentVMs <= 0 {
+			acc.MaxConcurrentVMs = tierDefault
 		}
 	} else {
 		if acc.MaxConcurrentVMs <= 0 {
@@ -633,8 +731,24 @@ func (s *Service) recomputeAccountDerivedFields(ctx context.Context, acc *models
 	// Synchronize non-terminal Health state with live telemetry & guardrails.
 	hasActiveCooldown := acc.CooldownUntil != nil && now.Before(*acc.CooldownUntil)
 	switch {
+	case isSupportedExternal:
+		if prov == models.ProviderSSH && acc.ProviderMeta != nil && acc.ProviderMeta.RentalExpiresAt != nil && !now.Before(*acc.ProviderMeta.RentalExpiresAt) {
+			acc.Health = HealthExpired
+			acc.HealthReason = "SSH rental period has expired"
+		} else if !acc.Enabled && acc.Health != models.HealthRevokedByUser && acc.Health != models.HealthAuthExpired && acc.Health != HealthExpired {
+			acc.Health = models.HealthPausedManual
+			if acc.HealthReason == "" {
+				acc.HealthReason = "Paused"
+			}
+		} else if acc.Enabled && (acc.Health == models.HealthHealthy || acc.Health == models.HealthActiveWorking) {
+			if acc.ActiveAssignments > 0 {
+				acc.Health = models.HealthActiveWorking
+			} else {
+				acc.Health = models.HealthHealthy
+			}
+		}
 	case isNonColab:
-		// Never flip or mutate non-Colab provider health during read-only derived computation;
+		// Never flip or mutate legacy non-Colab provider health during read-only derived computation;
 		// only reflect explicit administrative pause when disabled.
 		if !acc.Enabled && acc.Health != models.HealthRevokedByUser && acc.Health != models.HealthAuthExpired {
 			acc.Health = models.HealthPausedManual
@@ -919,8 +1033,9 @@ func applyEligibleStrings(acc *models.Account, eligible []string, ineligible []s
 	for _, tier := range models.AllAccelerators {
 		prev := acc.GPUEntitlements[tier]
 		prev.Accelerator = tier
-		// Keep active temporary cooldowns if still in the future.
-		if (prev.Status == models.EntitlementCooldown || prev.Status == models.EntitlementTierRestricted) &&
+		// Keep active HTTP 400 tier-restriction cooldowns if still in the future;
+		// transient 503/COOLDOWN entries are cleared on live refresh so eligible GPUs recover immediately.
+		if prev.Status == models.EntitlementTierRestricted &&
 			prev.CooldownUntil != nil && now.Before(*prev.CooldownUntil) {
 			acc.GPUEntitlements[tier] = prev
 			continue
@@ -968,7 +1083,12 @@ func isAccountEntitledToGPU(acc *models.Account, gpu models.AcceleratorType, now
 	switch ent.Status {
 	case models.EntitlementAvailable, models.EntitlementUnknown, "":
 		return true
-	case models.EntitlementCooldown, models.EntitlementTierRestricted:
+	case models.EntitlementCooldown:
+		if ent.CooldownUntil == nil || !now.Before(*ent.CooldownUntil) {
+			return true
+		}
+		return false
+	case models.EntitlementTierRestricted:
 		if ent.CooldownUntil != nil && !now.Before(*ent.CooldownUntil) {
 			return true
 		}
@@ -992,7 +1112,16 @@ func isActiveSessionStatus(st models.SessionStatus) bool {
 func effectiveMaxVMs(acc *models.Account) int {
 	maxVMs := acc.MaxConcurrentVMs
 	if maxVMs <= 0 {
-		maxVMs = tierDefaultMaxVMs(acc.SubscriptionTier)
+		switch acc.EffectiveProvider() {
+		case models.ProviderSSH:
+			if acc.ProviderMeta != nil && acc.ProviderMeta.GPUCount > 0 {
+				maxVMs = acc.ProviderMeta.GPUCount
+			} else {
+				maxVMs = 1
+			}
+		default:
+			maxVMs = tierDefaultMaxVMs(acc.SubscriptionTier)
+		}
 	}
 	if acc.IsContributor && acc.Guardrails.MaxConcurrentVMs > 0 && acc.Guardrails.MaxConcurrentVMs < maxVMs {
 		maxVMs = acc.Guardrails.MaxConcurrentVMs

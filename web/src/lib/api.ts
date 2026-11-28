@@ -21,9 +21,12 @@ import type {
   HardwareSpec,
   KernelExecRequest,
   KernelExecResult,
+  LocalSSHDiscovery,
   NotebookCell,
   OAuthPendingSession,
   OAuthStartRequest,
+  ProviderType,
+  ProviderWipeResult,
   ProxyConfig,
   ProxyProbeResult,
   QuotaSummary,
@@ -33,6 +36,8 @@ import type {
   RuntimeSession,
   SavingsReceiptStats,
   SessionAllocRequest,
+  SSHConnectRequest,
+  SSHProbeResult,
   SystemSelfTestResult,
   ToolTraceEvent,
   WSEvent,
@@ -40,9 +45,9 @@ import type {
 import {
   handleDemoApiRequest,
   isDemoSiteMode,
-  subscribeDemoWsEvents,
   triggerDemoFileDownload,
 } from './demoSiteAdapter';
+import { wsEventBus, type WSConnectionState } from './eventBus';
 
 export class APIError extends Error {
   status: number;
@@ -234,6 +239,24 @@ export const api = {
       body: JSON.stringify(req ?? {}),
     }),
 
+  // v1.2 SSH GPU Machine Onboarding, Local ~/.ssh Discovery & Privacy Wipe
+  discoverLocalSSH: (): Promise<LocalSSHDiscovery> =>
+    request<LocalSSHDiscovery>('/api/v1/providers/ssh/local-keys'),
+  probeSSHNode: (payload: SSHConnectRequest): Promise<SSHProbeResult> =>
+    request<SSHProbeResult>('/api/v1/providers/ssh/probe', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  connectSSHNode: (payload: SSHConnectRequest): Promise<Account> =>
+    request<Account>('/api/v1/providers/ssh/connect', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  wipeAccountWorkspace: (id: string): Promise<ProviderWipeResult> =>
+    request<ProviderWipeResult>(`/api/v1/accounts/${encodeURIComponent(id)}/wipe`, {
+      method: 'POST',
+    }),
+
   // 4-Step Owner OAuth2 PKCE Wizard
   startOAuth: (payload: OAuthStartRequest) =>
     request<OAuthPendingSession>('/api/v1/accounts/oauth/start', {
@@ -314,8 +337,44 @@ export const api = {
     }),
   getSession: (id: string) =>
     request<RuntimeSession>(`/api/v1/sessions/${encodeURIComponent(id)}`),
-  stopSession: (id: string) =>
-    request<void>(`/api/v1/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  stopSession: (id: string, opts?: { force?: boolean }) =>
+    request<void>(
+      `/api/v1/sessions/${encodeURIComponent(id)}${opts?.force ? '?force=true' : ''}`,
+      { method: 'DELETE' },
+    ),
+  releaseSessionToWarmPool: (id: string, ttlMin?: number) =>
+    request<RuntimeSession>(
+      `/api/v1/sessions/${encodeURIComponent(id)}/release-warm`,
+      {
+        method: 'POST',
+        body: JSON.stringify(
+          ttlMin != null && Number.isFinite(ttlMin) && ttlMin > 0
+            ? { ttl_min: Math.round(ttlMin) }
+            : {},
+        ),
+      },
+    ),
+  unlockSessionLease: (id: string) =>
+    request<RuntimeSession>(`/api/v1/sessions/${encodeURIComponent(id)}/unlock`, {
+      method: 'POST',
+    }),
+  listGrabTickets: (activeOnly = true) =>
+    request<{ tickets: import('../types').GPUGrabTicket[] }>(
+      `/api/v1/grab-queue${activeOnly ? '?active_only=true' : ''}`,
+    ),
+  submitGrabTicket: (body: import('../types').GPUGrabRequest) =>
+    request<{ ticket: import('../types').GPUGrabTicket; deduplicated: boolean }>(
+      '/api/v1/grab-queue',
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
+  cancelGrabTicket: (id: string) =>
+    request<{ ticket: import('../types').GPUGrabTicket }>(
+      `/api/v1/grab-queue/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
   restartKernel: (id: string) =>
     request<{ restarted: boolean }>(
       `/api/v1/sessions/${encodeURIComponent(id)}/restart-kernel`,
@@ -387,22 +446,27 @@ export const api = {
     }
 
     const totalChunks = Math.ceil(fileOrBase64.size / CHUNK_BYTES);
-    let lastRes: { uploaded: boolean; remote_path: string; bytes: number } | undefined;
+    let uploadId: string | undefined;
+    let lastRes: { uploaded: boolean; remote_path: string; bytes: number; upload_id?: string } | undefined;
     for (let i = 0; i < totalChunks; i += 1) {
       const start = i * CHUNK_BYTES;
       const end = Math.min(fileOrBase64.size, start + CHUNK_BYTES);
       const buf = await fileOrBase64.slice(start, end).arrayBuffer();
       const b64 = bytesToBase64(new Uint8Array(buf));
       const chunkNum = i === totalChunks - 1 ? -1 : i + 1;
-      lastRes = await request<{ uploaded: boolean; remote_path: string; bytes: number }>(endpoint, {
+      lastRes = await request<{ uploaded: boolean; remote_path: string; bytes: number; upload_id?: string }>(endpoint, {
         method: 'POST',
         body: JSON.stringify({
           remote_path: remotePath,
           format: 'base64',
           chunk: chunkNum,
+          ...(uploadId ? { upload_id: uploadId } : {}),
           content_base64: b64,
         }),
       });
+      if (!uploadId && lastRes?.upload_id) {
+        uploadId = lastRes.upload_id;
+      }
     }
     return lastRes!;
   },
@@ -494,6 +558,11 @@ export const api = {
         body: JSON.stringify({ force_kill_running: forceKill }),
       },
     ),
+  deleteExperiment: (id: string) =>
+    request<{ deleted: boolean; id: string }>(
+      `/api/v1/experiments/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
 
   // Agent Router, Sticky Sessions, API Keys & `cc-switch` Config Sync
   getRouterPolicy: () => request<RouterPolicy>('/api/v1/router/policy'),
@@ -571,204 +640,72 @@ export const api = {
 };
 
 // ============================================================================
-// Auto-Reconnecting `/ws/events` Real-Time Telemetry Hook
+// Auto-Reconnecting `/ws/events` Singleton Telemetry Hook (1 WS per tab, P2-7)
 // ============================================================================
 
-export interface WSConnectionState {
-  connected: boolean;
-  reconnecting: boolean;
-  latencyMs: number | null;
-  lastEventAt: number | null;
+export type { WSConnectionState };
+
+wsEventBus.configure({
+  getStoredToken: getStoredAdminToken,
+  createWsTicket: () => api.createWsTicket(),
+  onUnauthorized: () => {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent(UNAUTHORIZED_EVENT, { detail: { path: '/api/v1/ws-ticket' } }),
+      );
+    }
+  },
+  isHttpStatus: (err: unknown, statuses: number[]) =>
+    err instanceof APIError && statuses.includes(err.status),
+});
+
+if (typeof window !== 'undefined') {
+  window.addEventListener(ADMIN_TOKEN_CHANGED_EVENT, () => {
+    wsEventBus.reconnect();
+  });
 }
+
+const DISCONNECTED_WS_STATE: WSConnectionState = {
+  connected: false,
+  reconnecting: false,
+  latencyMs: null,
+  lastEventAt: null,
+};
 
 export function useColabHiveEvents(
   onEvent?: (event: WSEvent) => void,
   enabled = true,
 ): WSConnectionState {
-  const [state, setState] = useState<WSConnectionState>({
-    connected: false,
-    reconnecting: false,
-    latencyMs: null,
-    lastEventAt: null,
-  });
+  const [state, setState] = useState<WSConnectionState>(() =>
+    enabled ? wsEventBus.getState() : DISCONNECTED_WS_STATE,
+  );
 
   const handlerRef = useRef(onEvent);
   handlerRef.current = onEvent;
 
   useEffect(() => {
     if (!enabled || typeof window === 'undefined') {
+      setState((prev) =>
+        prev.connected || prev.reconnecting || prev.latencyMs !== null
+          ? { ...prev, connected: false, reconnecting: false, latencyMs: null }
+          : prev,
+      );
       return;
     }
-
-    if (isDemoSiteMode()) {
-      setState({
-        connected: true,
-        reconnecting: false,
-        latencyMs: 12,
-        lastEventAt: Date.now(),
-      });
-      const unsubscribe = subscribeDemoWsEvents((evt) => {
-        const now = Date.now();
-        setState((prev) => ({
-          ...prev,
-          connected: true,
-          reconnecting: false,
-          latencyMs: 10 + (now % 7),
-          lastEventAt: now,
-        }));
-        handlerRef.current?.(evt);
-      });
-      return () => {
-        unsubscribe();
-      };
-    }
-
-    let disposed = false;
-    let ws: WebSocket | null = null;
-    let retryTimer: number | null = null;
-    let attempt = 0;
-    let connectSeq = 0;
-
-    const scheduleReconnect = () => {
-      if (disposed) return;
-      if (retryTimer !== null) {
-        window.clearTimeout(retryTimer);
-      }
-      const baseMs = Math.min(1000 * Math.pow(1.8, attempt), 15000);
-      const jitter = Math.round(baseMs * (0.8 + Math.random() * 0.4));
-      attempt += 1;
-      retryTimer = window.setTimeout(() => {
-        retryTimer = null;
-        void connect();
-      }, jitter);
+    const listener = (evt: WSEvent) => {
+      handlerRef.current?.(evt);
     };
-
-    const connect = async () => {
-      if (disposed) return;
-      const mySeq = ++connectSeq;
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const token = getStoredAdminToken();
-      let query = '';
-
-      if (token) {
-        try {
-          const ticketRes = await api.createWsTicket();
-          if (disposed || mySeq !== connectSeq) return;
-          if (ticketRes?.ticket) {
-            query = `?ticket=${encodeURIComponent(ticketRes.ticket)}`;
-          } else {
-            setState((prev) => ({ ...prev, connected: false, reconnecting: true }));
-            scheduleReconnect();
-            return;
-          }
-        } catch (err) {
-          if (disposed || mySeq !== connectSeq) return;
-          if (err instanceof APIError && (err.status === 401 || err.status === 403)) {
-            setState((prev) => ({ ...prev, connected: false, reconnecting: false }));
-            window.dispatchEvent(
-              new CustomEvent(UNAUTHORIZED_EVENT, { detail: { path: '/api/v1/ws-ticket' } }),
-            );
-            return;
-          }
-          if (err instanceof APIError && err.status === 404) {
-            // Legacy daemon fallback ONLY when POST /api/v1/ws-ticket returns 404
-            query = `?token=${encodeURIComponent(token)}`;
-          } else {
-            setState((prev) => ({ ...prev, connected: false, reconnecting: true }));
-            scheduleReconnect();
-            return;
-          }
-        }
-      }
-
-      if (disposed || mySeq !== connectSeq) return;
-      const wsUrl = `${proto}//${window.location.host}/ws/events${query}`;
-
-      const openedAt = performance.now();
-      let socket: WebSocket;
-      try {
-        socket = new WebSocket(wsUrl);
-        ws = socket;
-      } catch {
-        scheduleReconnect();
-        return;
-      }
-
-      socket.onopen = () => {
-        if (disposed || mySeq !== connectSeq) return;
-        attempt = 0;
-        setState((prev) => ({
-          ...prev,
-          connected: true,
-          reconnecting: false,
-          latencyMs: Math.max(1, Math.round(performance.now() - openedAt)),
-        }));
-      };
-
-      socket.onmessage = (msg) => {
-        if (disposed || mySeq !== connectSeq) return;
-        try {
-          const parsed = JSON.parse(String(msg.data)) as WSEvent;
-          const now = Date.now();
-          const serverTs = parsed.timestamp ? Date.parse(parsed.timestamp) : NaN;
-          const rtt = !Number.isNaN(serverTs)
-            ? Math.max(1, Math.min(999, Math.abs(now - serverTs)))
-            : null;
-          setState((prev) => ({
-            ...prev,
-            lastEventAt: now,
-            latencyMs: rtt ?? prev.latencyMs,
-          }));
-          handlerRef.current?.(parsed);
-        } catch {
-          // Ignore malformed non-JSON frames
-        }
-      };
-
-      socket.onclose = () => {
-        if (disposed || mySeq !== connectSeq) return;
-        setState((prev) => ({ ...prev, connected: false, reconnecting: true }));
-        scheduleReconnect();
-      };
-
-      socket.onerror = () => {
-        socket.close();
-      };
-    };
-
-    const handleTokenChange = () => {
-      if (disposed) return;
-      connectSeq += 1;
-      if (retryTimer !== null) {
-        window.clearTimeout(retryTimer);
-        retryTimer = null;
-      }
-      attempt = 0;
-      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-        ws.onclose = null;
-        ws.close();
-      }
-      void connect();
-    };
-
-    window.addEventListener(ADMIN_TOKEN_CHANGED_EVENT, handleTokenChange);
-    void connect();
-
-    return () => {
-      disposed = true;
-      connectSeq += 1;
-      window.removeEventListener(ADMIN_TOKEN_CHANGED_EVENT, handleTokenChange);
-      if (retryTimer !== null) {
-        window.clearTimeout(retryTimer);
-      }
-      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-        ws.onclose = null;
-        ws.close();
-      }
-    };
+    return wsEventBus.subscribe(listener, setState);
   }, [enabled]);
 
-  return state;
+  return enabled
+    ? state
+    : {
+        ...state,
+        connected: false,
+        reconnecting: false,
+        latencyMs: null,
+      };
 }
 
 // ============================================================================

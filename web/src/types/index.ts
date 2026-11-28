@@ -312,9 +312,10 @@ export interface Account {
   avatar_url?: string;
   alias?: string;
   notes?: string;
-  provider?: import('./v11').ProviderType;
-  provider_meta?: import('./v11').ProviderAccountMeta;
+  provider?: import('./v12').ProviderType;
+  provider_meta?: import('./v12').ProviderAccountMeta;
   subscription_tier: SubscriptionTier;
+  custom_subscription_tier?: boolean;
   health: AccountHealth;
   health_reason?: string;
   cooldown_until?: string;
@@ -325,7 +326,11 @@ export interface Account {
   proxy_id?: string;
   proxy?: ProxyConfig;
   max_concurrent_vms: number;
+  custom_max_concurrent_vms?: boolean;
   active_assignments: number;
+  upstream_assignments_count?: number;
+  upstream_unadopted_count?: number;
+  upstream_burn_rate_cu_hr?: number;
   sticky_agent_count: number;
   paid_cu_balance: number;
   reference_cycle_cu: number;
@@ -466,6 +471,9 @@ export interface AccountPatch {
   max_concurrent_vms?: number;
   subscription_tier?: SubscriptionTier;
   reference_cycle_cu?: number;
+  hourly_rate?: import('./v12').HourlyRateSpec;
+  provider_meta?: import('./v12').ProviderAccountMeta;
+  provider_meta_patch?: import('./v12').ProviderMetaPatch;
   guardrails?: ContributorGuardrails;
 }
 
@@ -503,7 +511,11 @@ export interface VMResourceTelemetry {
   memory_used_bytes: number;
   disk_total_bytes: number;
   disk_used_bytes: number;
+  disk_free_bytes?: number;
   hf_cache_bytes?: number;
+  cpu_cores?: number;
+  cpu_model?: string;
+  load_avg_1m?: number;
   gpus: VMGPUTelemetry[];
   sampled_at: string;
 }
@@ -636,6 +648,107 @@ export interface RuntimeSession {
   created_at: string;
   updated_at: string;
   stopped_at?: string;
+  provider?: import('./v12').ProviderType;
+  external_instance_id?: string;
+  gpu_indices?: number[];
+  ssh_host?: string;
+  ssh_port?: number;
+  remote_work_dir?: string;
+  hourly_cost_usd?: number;
+  hourly_cost_native?: number;
+  hourly_cost_currency?: import('./v12').CurrencyCode;
+  remote_gpu_name?: string;
+  warm_pool_held?: boolean;
+  warm_pool_until?: string;
+  warm_pool_reused_count?: number;
+  max_lifetime_sec?: number;
+  remaining_lifetime_sec?: number;
+  idle_sec?: number;
+  lifetime_stage?: 'HEALTHY' | 'EXPIRING_SOON' | 'CRITICAL';
+  termination_reason?:
+    | 'USER_STOPPED'
+    | 'WARM_POOL_TTL'
+    | 'GUARDRAIL_PREEMPTED'
+    | 'IDLE_AUTO_KILL'
+    | 'MAX_LIFETIME_REACHED'
+    | 'IDLE_TIMEOUT_RECLAIMED'
+    | 'UPSTREAM_PREEMPTED';
+  lease_id?: string;
+  lease_holder?: string;
+  lease_task?: string;
+  lease_acquired_at?: string;
+  lease_expires_at?: string;
+  lease_state?: 'FREE' | 'LOCKED' | 'WARM_AVAILABLE';
+  reuse_eligible?: boolean;
+  reuse_block_reason?: string;
+}
+
+export type GrabTicketStatus =
+  | 'QUEUED'
+  | 'PROBING'
+  | 'READY'
+  | 'EXPIRED'
+  | 'CANCELLED'
+  | 'FAILED';
+
+export interface GPUGrabTicket {
+  id: string;
+  name?: string;
+  accelerator: AcceleratorType;
+  provider?: import('./v12').ProviderType;
+  strategy?: RoutingStrategy;
+  account_selector?: string;
+  allow_external_fallback?: boolean;
+  max_price_usd_hr?: number;
+  strict_gpu?: boolean;
+  auto_fallback?: boolean;
+  priority?: 'high' | 'normal' | 'low';
+  caller_group?: string;
+  lease_holder?: string;
+  lease_task?: string;
+  status: GrabTicketStatus;
+  status_message?: string;
+  last_error?: string;
+  attempts: number;
+  queue_position?: number;
+  next_probe_at?: string;
+  next_probe_in_sec?: number;
+  recommended_poll_after_sec?: number;
+  session_id?: string;
+  assigned_gpu?: AcceleratorType;
+  assigned_provider?: import('./v12').ProviderType;
+  warm_pool_held?: boolean;
+  warm_pool_until?: string;
+  hold_warm_min?: number;
+  max_wait_min: number;
+  sticky_key?: string;
+  caller_name?: string;
+  created_at: string;
+  updated_at: string;
+  expires_at: string;
+  completed_at?: string;
+}
+
+export interface GPUGrabRequest {
+  accelerator: AcceleratorType;
+  name?: string;
+  high_mem?: boolean;
+  max_wait_min?: number;
+  hold_warm_min?: number;
+  strict_gpu?: boolean;
+  auto_fallback?: boolean;
+  provider?: import('./v12').ProviderType;
+  allow_external_fallback?: boolean;
+  max_price_usd_hr?: number;
+  strategy?: RoutingStrategy;
+  account_selector?: string;
+  priority?: 'high' | 'normal' | 'low';
+  caller_group?: string;
+  lease_holder?: string;
+  lease_task?: string;
+  caller_name?: string;
+  sticky_key?: string;
+  idempotency_key?: string;
 }
 
 export interface SessionAllocRequest {
@@ -652,6 +765,11 @@ export interface SessionAllocRequest {
   caller_name?: string;
   experiment_id?: string;
   shard_index?: number;
+  provider?: import('./v12').ProviderType;
+  gpu_count?: number;
+  gpu_indices?: number[];
+  max_price_usd_hr?: number;
+  allow_external_fallback?: boolean;
 }
 
 export interface RemoteFileEntry {
@@ -788,6 +906,8 @@ export interface RouterPolicy {
   auto_release_on_zombie: boolean;
   keepalive_interval_sec: number;
   resource_poll_interval_sec: number;
+  warm_pool_scarce_gpus?: boolean;
+  warm_pool_ttl_min?: number;
   updated_at: string;
 }
 
@@ -957,6 +1077,7 @@ export interface DaemonHealthStatus {
   resource_poll_sec: number;
   anti_zombie_armed: boolean;
   contributor_firewall_on: boolean;
+  supports_app_session_reuse?: boolean;
   active_sessions: number;
   active_experiments: number;
   connected_ws_clients: number;
@@ -1004,3 +1125,4 @@ export interface SystemSelfTestResult {
 }
 
 export * from './v11';
+export * from './v12';

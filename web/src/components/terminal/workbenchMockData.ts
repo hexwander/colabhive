@@ -929,11 +929,13 @@ export const DEMO_ROUTER_POLICY: RouterPolicy = {
   sticky_session_enabled: true,
   sticky_idle_ttl_sec: 1800,
   auto_fallback_enabled: true,
-  fallback_chain: ['H100', 'G4', 'A100', 'L4', 'T4'],
-  large_vram_fallback_chain: ['H100', 'G4'],
+  fallback_chain: ['A100', 'G4', 'H100', 'L4', 'T4'],
+  large_vram_fallback_chain: ['A100', 'G4', 'H100'],
   auto_release_on_zombie: true,
   keepalive_interval_sec: 8,
   resource_poll_interval_sec: 10,
+  warm_pool_scarce_gpus: true,
+  warm_pool_ttl_min: 20,
   updated_at: new Date().toISOString(),
 };
 

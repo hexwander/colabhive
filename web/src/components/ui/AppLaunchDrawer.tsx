@@ -1,19 +1,25 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
   Clock,
+  Cloud,
   Copy,
   Cpu,
+  Flame,
   HardDrive,
   Link2,
   Loader2,
+  Lock,
   Play,
+  Server,
   ShieldAlert,
   Sparkles,
   Square,
   Terminal,
   Users,
+  X,
+  Zap,
 } from 'lucide-react';
 import type {
   AcceleratorType,
@@ -22,10 +28,32 @@ import type {
   AppLaunchRequest,
   AppModelOption,
   AppTemplate,
+  RuntimeSession,
 } from '../../types';
-import { formatCU, formatHours } from '../../lib/api';
+import { api, formatCU, formatHours, useColabHiveEvents } from '../../lib/api';
+import { isDemoSiteMode } from '../../lib/demoSiteAdapter';
+import { usePolling } from '../../lib/usePolling';
+import {
+  describeSessionReuseBlockReason,
+  generateLaunchOpId,
+  getReusableSessionTag,
+  partitionLiveSessionsForReuse,
+} from '../../lib/reusableSessions';
+import {
+  filterSupportedPoolAccounts,
+  formatSSHGpuSummaryPill,
+  getAccountPrimaryTitle,
+  getAccountProvider,
+  getSSHSlotCounts,
+  isAccountHealthCritical,
+  isExternalProviderAccount,
+  isSSHAccount,
+  shortenGPUModelName,
+} from '../../lib/providers';
 import { formatFriendlyAppError } from '../../lib/friendlyErrors';
 import { useI18n } from '../../i18n';
+import { PlatformProviderBadge } from '../layout/telemetryUi';
+import { SSHSlotPicker } from '../providers/SSHSlotPicker';
 import {
   ActionButton,
   InsetWell,
@@ -111,6 +139,47 @@ export function getGpuOptionMeta(acc: AcceleratorType | undefined): LaunchGpuOpt
   );
 }
 
+export interface SessionVramInfo {
+  perGpuGb: number;
+  totalGb: number;
+  gpuCount: number;
+  fromTelemetry: boolean;
+  label: string;
+}
+
+/**
+ * Derives actual VRAM capacity from `sess.resources.gpus` telemetry (e.g. A100-80GB or
+ * multi-GPU SSH nodes), keeping per-GPU capacity distinct from aggregate VRAM so model
+ * fit checks do not falsely warn on 80GB A100s or mislead on multi-GPU hosts.
+ */
+export function getSessionVramInfo(sess: RuntimeSession, zh: boolean): SessionVramInfo {
+  const validGpus = (sess.resources?.gpus ?? []).filter(
+    (g) => typeof g.memory_total_bytes === 'number' && g.memory_total_bytes > 0,
+  );
+  if (validGpus.length > 0) {
+    const perGpuBytes = Math.min(...validGpus.map((g) => g.memory_total_bytes));
+    const totalBytes = validGpus.reduce((sum, g) => sum + g.memory_total_bytes, 0);
+    const perGpuGb = Math.max(1, Math.round(perGpuBytes / (1024 ** 3)));
+    const totalGb = Math.max(perGpuGb, Math.round(totalBytes / (1024 ** 3)));
+    const gpuCount = validGpus.length;
+    const label =
+      gpuCount > 1
+        ? zh
+          ? `${gpuCount}× ${perGpuGb}GB（总 ${totalGb}GB）`
+          : `${gpuCount}× ${perGpuGb}GB (${totalGb}GB total)`
+        : `${perGpuGb}GB`;
+    return { perGpuGb, totalGb, gpuCount, fromTelemetry: true, label };
+  }
+  const fallback = getGpuOptionMeta(sess.accelerator);
+  return {
+    perGpuGb: fallback.vramGb,
+    totalGb: fallback.vramGb,
+    gpuCount: 1,
+    fromTelemetry: false,
+    label: fallback.vramLabel,
+  };
+}
+
 export interface VramMatchInfo {
   status: 'ok' | 'tight' | 'insufficient';
   tone: SemanticTone;
@@ -151,17 +220,27 @@ export function getVramMatchInfo(
   };
 }
 
-/** Filters executable Google Colab accounts (safely skips any legacy non-Colab DB rows). */
-export function filterExecutableColabAccounts(accounts: Account[]): Account[] {
-  return accounts.filter((a) => !a.provider || String(a.provider) === 'colab');
+/** Filters all v1.2 first-class executable GPU accounts (`colab`, `ssh`). */
+export function filterExecutableAccounts(accounts: Account[]): Account[] {
+  return filterSupportedPoolAccounts(accounts);
 }
 
-/** Estimates usable remaining hours on a specific Colab account for the given GPU. */
+/** Backwards-compatible export alias returning all v1.2 executable providers. */
+export function filterExecutableColabAccounts(accounts: Account[]): Account[] {
+  return filterExecutableAccounts(accounts);
+}
+
+/** Formats remaining quota or multi-GPU free slots for any executable provider. */
 export function formatColabAccountQuotaHint(
   acc: Account,
   gpu: AcceleratorType,
   zh: boolean,
 ): string {
+  const prov = getAccountProvider(acc);
+  if (prov === 'ssh') {
+    return formatSSHGpuSummaryPill(acc, zh);
+  }
+
   const meta = getGpuOptionMeta(gpu);
   if (acc.subscription_tier === 'FREE' && acc.paid_cu_balance <= 0) {
     const freeCu = Math.max(0, acc.free_quota?.remaining_free_cu ?? 0);
@@ -267,6 +346,10 @@ export interface AppLaunchDrawerProps {
   open: boolean;
   template: AppTemplate | null;
   accounts: Account[];
+  /** Optional pre-selected GPU session ID (e.g. from Workbench Grab Queue 1-click deploy). */
+  initialSessionId?: string | null;
+  /** Session IDs currently bound to active App Store instances (excluded from reuse). */
+  busyAppSessionIds?: string[];
   defaultAutoResume?: boolean;
   launching?: boolean;
   launchingInstance?: AppInstance | null;
@@ -275,16 +358,20 @@ export interface AppLaunchDrawerProps {
   isCloudMode?: boolean;
   onClose: () => void;
   onConfirm: (req: AppLaunchRequest) => Promise<void> | void;
-  onCancelLaunch?: (instanceId: string) => Promise<void> | void;
+  onCancelLaunch?: (instanceId: string, launchOpId?: string) => Promise<void> | void;
 }
 
 const CUSTOM_MODEL_SENTINEL = '__custom_model_url__';
 const QUEUE_WAIT_PRESETS_MIN = [5, 10, 20] as const;
 
+type ReuseCapabilityState = 'loading' | 'supported' | 'unsupported' | 'error';
+
 export function AppLaunchDrawer({
   open,
   template,
   accounts,
+  initialSessionId = null,
+  busyAppSessionIds = [],
   defaultAutoResume = true,
   launching = false,
   launchingInstance = null,
@@ -299,12 +386,32 @@ export function AppLaunchDrawer({
   const zh = locale === 'zh-CN';
 
   const modelOptions = useMemo(() => template?.model_options ?? [], [template]);
-  const colabAccounts = useMemo(() => filterExecutableColabAccounts(accounts), [accounts]);
+  const colabAccounts = useMemo(() => filterExecutableAccounts(accounts), [accounts]);
+  const externalReadyCount = useMemo(
+    () =>
+      colabAccounts.filter(
+        (a) =>
+          isExternalProviderAccount(a) &&
+          a.enabled &&
+          !isAccountHealthCritical(a.health),
+      ).length,
+    [colabAccounts],
+  );
 
   const [selectedModelKey, setSelectedModelKey] = useState<string>('');
   const [customModelUrl, setCustomModelUrl] = useState<string>('');
   const [selectedGpu, setSelectedGpu] = useState<AcceleratorType>('T4');
   const [selectedAccountId, setSelectedAccountId] = useState<string>('');
+  const [allocationMode, setAllocationMode] = useState<'reuse' | 'new'>('new');
+  const [requestedReuseSessionId, setRequestedReuseSessionId] = useState<string | null>(null);
+  const [liveSessions, setLiveSessions] = useState<RuntimeSession[]>([]);
+  const [sessionsLoading, setSessionsLoading] = useState<boolean>(false);
+  const [sessionsLoadError, setSessionsLoadError] = useState<string | null>(null);
+  const [reuseCapabilityState, setReuseCapabilityState] = useState<ReuseCapabilityState>('loading');
+  const [sshSlotMode, setSshSlotMode] = useState<'auto' | 'manual'>('auto');
+  const [selectedGpuIndices, setSelectedGpuIndices] = useState<number[]>([]);
+  const [allowExternalFallback, setAllowExternalFallback] = useState<boolean>(false);
+  const [maxPriceUsdHr, setMaxPriceUsdHr] = useState<string>('1.50');
   const [idleMinutes, setIdleMinutes] = useState<number>(45);
   const [launchMode, setLaunchMode] = useState<'headless' | 'native_webui'>('headless');
   const [queueRetryEnabled, setQueueRetryEnabled] = useState<boolean>(false);
@@ -313,6 +420,17 @@ export function AppLaunchDrawer({
   const [launchElapsedSec, setLaunchElapsedSec] = useState<number>(0);
   const [copiedLogs, setCopiedLogs] = useState<boolean>(false);
   const logBoxRef = useRef<HTMLDivElement | null>(null);
+  const draftKeyRef = useRef<string>('');
+  const userTouchedGpuRef = useRef<boolean>(false);
+  const sessionFetchSeqRef = useRef<number>(0);
+  const mountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const launchLogs = launchingInstance?.deploy_logs ?? [];
 
@@ -335,20 +453,145 @@ export function AppLaunchDrawer({
     logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
   }, [launchLogs.length]);
 
-  // Reset defaults cleanly whenever drawer opens for a template
+  const busySessionIdSet = useMemo(() => new Set(busyAppSessionIds), [busyAppSessionIds]);
+
+  const refreshLiveSessionsAndHealth = useCallback(
+    async (markLoading: boolean, initialPin?: string | null) => {
+      const seq = ++sessionFetchSeqRef.current;
+      if (markLoading) {
+        setSessionsLoading(true);
+        setSessionsLoadError(null);
+        setReuseCapabilityState(isDemoSiteMode() ? 'supported' : 'loading');
+      }
+
+      const [sessRes, healthRes] = await Promise.allSettled([
+        api.listSessions(),
+        api.getHealth(),
+      ]);
+
+      if (!mountedRef.current || seq !== sessionFetchSeqRef.current) return;
+
+      if (sessRes.status === 'fulfilled') {
+        const safe = Array.isArray(sessRes.value) ? sessRes.value : [];
+        setLiveSessions(safe);
+        setSessionsLoadError(null);
+        if (initialPin && !userTouchedGpuRef.current) {
+          const { reusable } = partitionLiveSessionsForReuse(safe, busySessionIdSet);
+          const matched = reusable.find((s) => s.id === initialPin);
+          if (matched?.accelerator) {
+            setSelectedGpu(matched.accelerator);
+          }
+        }
+      } else {
+        const errMsg =
+          sessRes.reason instanceof Error ? sessRes.reason.message : String(sessRes.reason || 'Failed to load sessions');
+        setSessionsLoadError(errMsg);
+      }
+
+      if (isDemoSiteMode()) {
+        setReuseCapabilityState('supported');
+      } else if (healthRes.status === 'fulfilled' && healthRes.value) {
+        setReuseCapabilityState(
+          healthRes.value.supports_app_session_reuse === true ? 'supported' : 'unsupported',
+        );
+      } else {
+        setReuseCapabilityState('error');
+      }
+
+      if (markLoading) {
+        setSessionsLoading(false);
+      }
+    },
+    [busySessionIdSet],
+  );
+
+  // Reset defaults ONLY when drawer opens or switches template.id (never on background template object updates)
+  const templateId = template?.id ?? '';
   useEffect(() => {
-    if (!open || !template) return;
+    if (!open || !template) {
+      draftKeyRef.current = '';
+      return;
+    }
+    const nextDraftKey = `${template.id}`;
+    if (draftKeyRef.current === nextDraftKey) {
+      return;
+    }
+    draftKeyRef.current = nextDraftKey;
+    userTouchedGpuRef.current = false;
+
     const firstOpt = template.model_options?.[0];
+    const cleanPin = initialSessionId?.trim() || null;
     setSelectedModelKey(firstOpt ? firstOpt.id : '');
     setCustomModelUrl('');
     setSelectedGpu(firstOpt?.recommended_gpu ?? template.recommended_gpu ?? 'T4');
     setSelectedAccountId('');
+    setAllocationMode(cleanPin ? 'reuse' : 'new');
+    setRequestedReuseSessionId(cleanPin);
+    setLiveSessions([]);
+    setSshSlotMode('auto');
+    setSelectedGpuIndices([]);
+    setAllowExternalFallback(false);
+    setMaxPriceUsdHr('1.50');
     setIdleMinutes(45);
     setLaunchMode(template.media_api_base ? 'headless' : 'native_webui');
     setQueueRetryEnabled(false);
     setQueueMaxWaitMin(10);
     setAutoFallback(false);
-  }, [open, template]);
+
+    void refreshLiveSessionsAndHealth(true, cleanPin);
+  }, [open, templateId, template, initialSessionId, refreshLiveSessionsAndHealth]);
+
+  // Keep liveSessions fresh on WS session_updated and light 5s poll while drawer is open & idle
+  useColabHiveEvents(
+    (evt) => {
+      if (evt.type === 'session_updated') {
+        void refreshLiveSessionsAndHealth(false);
+      }
+    },
+    open && !launching,
+  );
+
+  usePolling(
+    () => refreshLiveSessionsAndHealth(false),
+    {
+      intervalMs: 5000,
+      enabled: open && !launching,
+      visibleOnly: true,
+      immediate: false,
+    },
+  );
+
+  const { reusable: reusableSessions, agentLockedCount } = useMemo(
+    () => partitionLiveSessionsForReuse(liveSessions, busySessionIdSet),
+    [liveSessions, busySessionIdSet],
+  );
+
+  const isReuseMode = allocationMode === 'reuse';
+  const matchedLiveReuseSession = useMemo(
+    () =>
+      isReuseMode && requestedReuseSessionId
+        ? liveSessions.find((s) => s.id === requestedReuseSessionId) ?? null
+        : null,
+    [isReuseMode, liveSessions, requestedReuseSessionId],
+  );
+  const selectedReusableSession = useMemo(
+    () =>
+      isReuseMode && requestedReuseSessionId
+        ? reusableSessions.find((s) => s.id === requestedReuseSessionId) ?? null
+        : null,
+    [isReuseMode, reusableSessions, requestedReuseSessionId],
+  );
+
+  // Fail-closed capability gate (AGY-01): require strict confirmed capability in reuse mode
+  const supportsSessionReuse = isDemoSiteMode()
+    ? true
+    : reuseCapabilityState === 'supported'
+      ? true
+      : reuseCapabilityState === 'unsupported'
+        ? false
+        : null;
+  const reuseBlockedByCapability = isReuseMode && supportsSessionReuse !== true;
+  const reuseBlockedByUnresolvedSession = isReuseMode && !selectedReusableSession;
 
   const isCustomModel =
     Boolean(template?.supports_custom_model_url) && selectedModelKey === CUSTOM_MODEL_SENTINEL;
@@ -372,7 +615,15 @@ export function AppLaunchDrawer({
   }, [isCustomModel, customModelUrl, zh]);
 
   const selectedGpuMeta = getGpuOptionMeta(selectedGpu);
-  const selectedVramMatch = getVramMatchInfo(selectedGpuMeta.vramGb, requiredVramGb, zh);
+  const selectedSessionVram = useMemo(
+    () => (selectedReusableSession ? getSessionVramInfo(selectedReusableSession, zh) : null),
+    [selectedReusableSession, zh],
+  );
+  const effectiveVramGb = selectedSessionVram ? selectedSessionVram.perGpuGb : selectedGpuMeta.vramGb;
+  const effectiveGpuLabel = selectedReusableSession
+    ? `${selectedReusableSession.accelerator} (${selectedSessionVram?.label ?? selectedGpuMeta.vramLabel})`
+    : `${selectedGpuMeta.label} (${selectedGpuMeta.vramLabel})`;
+  const selectedVramMatch = getVramMatchInfo(effectiveVramGb, requiredVramGb, zh);
 
   // Count how many enabled Colab accounts appear eligible for each GPU
   const eligibleCountByGpu = useMemo(() => {
@@ -380,7 +631,7 @@ export function AppLaunchDrawer({
     for (const opt of LAUNCH_GPU_OPTIONS) {
       let n = 0;
       for (const acc of colabAccounts) {
-        if (!acc.enabled || acc.health === 'AUTH_EXPIRED' || acc.health === 'QUARANTINED_DENYLIST') {
+        if (!acc.enabled || isAccountHealthCritical(acc.health)) {
           continue;
         }
         const ent = acc.gpu_entitlements?.[opt.accelerator];
@@ -394,6 +645,11 @@ export function AppLaunchDrawer({
 
   const handleSelectModelOption = (nextKey: string) => {
     setSelectedModelKey(nextKey);
+    // In reuse mode, never overwrite selectedGpu when switching model presets (AGY-12).
+    if (isReuseMode) {
+      return;
+    }
+    userTouchedGpuRef.current = true;
     if (nextKey === CUSTOM_MODEL_SENTINEL) {
       setSelectedGpu('L4');
       return;
@@ -413,8 +669,18 @@ export function AppLaunchDrawer({
 
   const appDisplayName = zh ? template.name_zh || template.name : template.name || template.name_zh;
   const selectedAccount = colabAccounts.find((a) => a.id === selectedAccountId) ?? null;
+  const selectedAccountProvider = selectedAccount ? getAccountProvider(selectedAccount) : null;
+  const selectedSshSlots =
+    selectedAccount && isSSHAccount(selectedAccount) ? getSSHSlotCounts(selectedAccount) : null;
+  const parsedCapUsd = Number(maxPriceUsdHr);
+  const effectiveCapUsd =
+    Number.isFinite(parsedCapUsd) && parsedCapUsd > 0 ? parsedCapUsd : undefined;
+  const manualGpuSuffix =
+    selectedAccountProvider === 'ssh' && sshSlotMode === 'manual' && selectedGpuIndices.length > 0
+      ? ` · GPU #${selectedGpuIndices.join(',#')}`
+      : '';
   const accountSummaryText = selectedAccount
-    ? selectedAccount.alias || displayEmail(selectedAccount.email)
+    ? `${getAccountPrimaryTitle(selectedAccount, displayEmail)}${manualGpuSuffix}`
     : zh
       ? '自动智能分配'
       : 'Auto-Route';
@@ -436,16 +702,99 @@ export function AppLaunchDrawer({
   const canSubmit =
     !launching &&
     !isCloudMode &&
+    !reuseBlockedByCapability &&
+    !reuseBlockedByUnresolvedSession &&
     (!isCustomModel || Boolean(customUrlValidation?.ok));
 
-  const buildLaunchRequest = (overrides?: Partial<AppLaunchRequest>): AppLaunchRequest => {
+  const switchToNewAllocation = () => {
+    userTouchedGpuRef.current = true;
+    setAllocationMode('new');
+    setRequestedReuseSessionId(null);
+  };
+
+  const handleSelectReusableSession = (sess: RuntimeSession | null) => {
+    userTouchedGpuRef.current = true;
+    if (!sess) {
+      setAllocationMode('new');
+      setRequestedReuseSessionId(null);
+      return;
+    }
+    setAllocationMode('reuse');
+    setRequestedReuseSessionId(sess.id);
+    setSelectedGpu(sess.accelerator);
+    setSelectedAccountId('');
+    setQueueRetryEnabled(false);
+    setAutoFallback(false);
+  };
+
+  const handleSelectAccount = (accId: string) => {
+    userTouchedGpuRef.current = true;
+    setAllocationMode('new');
+    setRequestedReuseSessionId(null);
+    setSelectedAccountId(accId);
+    setSshSlotMode('auto');
+    setSelectedGpuIndices([]);
+    const found = colabAccounts.find((a) => a.id === accId);
+    if (found && isSSHAccount(found)) {
+      const slotTier = found.provider_meta?.gpu_slots?.[0]?.tier;
+      if (slotTier) {
+        setSelectedGpu(slotTier);
+      } else {
+        // 0-GPU CPU-only SSH host: automatically switch to CPU (P2-13).
+        setSelectedGpu('CPU');
+      }
+    }
+  };
+
+  const toggleSshGpuIndex = (idx: number) => {
+    setSelectedGpuIndices((prev) =>
+      prev.includes(idx) ? prev.filter((x) => x !== idx) : [...prev, idx].sort((a, b) => a - b),
+    );
+  };
+
+  const buildLaunchRequest = (overrides?: Partial<AppLaunchRequest>): AppLaunchRequest | null => {
+    // Fail-closed invariant (XCODEX-01 & AGY-01): reuse mode NEVER emits a fresh allocation without session_id!
+    if (isReuseMode) {
+      if (!selectedReusableSession || supportsSessionReuse !== true) {
+        return null;
+      }
+      const isFreeGpu =
+        selectedReusableSession.accelerator === 'T4' || selectedReusableSession.accelerator === 'CPU';
+      return {
+        template_id: template.id,
+        session_id: selectedReusableSession.id,
+        launch_op_id: overrides?.launch_op_id ?? generateLaunchOpId(),
+        preferred_gpu: selectedReusableSession.accelerator,
+        strategy: isFreeGpu ? 'free-first' : 'waste-zero',
+        selected_model_id: isCustomModel ? undefined : activeModelOption?.id || undefined,
+        model_download_url: isCustomModel && customUrlValidation?.ok ? customUrlValidation.url : undefined,
+        preferred_local_port: template.default_local_port,
+        idle_auto_stop_min: idleMinutes,
+        auto_resume_enabled: defaultAutoResume,
+        launch_mode: template.media_api_base ? launchMode : undefined,
+        auto_fallback: false,
+        queue_retry_enabled: false,
+      };
+    }
+
     const isFreeGpu = selectedGpu === 'T4' || selectedGpu === 'CPU';
     const nextQueue = overrides?.queue_retry_enabled ?? queueRetryEnabled;
     const nextFallback = overrides?.auto_fallback ?? autoFallback;
+    const useManualIndices =
+      selectedAccountProvider === 'ssh' &&
+      sshSlotMode === 'manual' &&
+      selectedGpuIndices.length > 0;
+    const sendCap = allowExternalFallback ? effectiveCapUsd : undefined;
     return {
       template_id: template.id,
+      launch_op_id: overrides?.launch_op_id ?? generateLaunchOpId(),
       preferred_gpu: selectedGpu,
       account_id: selectedAccountId || undefined,
+      provider: selectedAccountProvider ?? undefined,
+      gpu_count: useManualIndices ? selectedGpuIndices.length : undefined,
+      gpu_indices: useManualIndices ? selectedGpuIndices : undefined,
+      max_price_usd_hr: sendCap,
+      allow_external_fallback: allowExternalFallback ? true : undefined,
       strategy: isFreeGpu ? 'free-first' : 'waste-zero',
       selected_model_id: isCustomModel ? undefined : activeModelOption?.id || undefined,
       model_download_url: isCustomModel && customUrlValidation?.ok ? customUrlValidation.url : undefined,
@@ -462,19 +811,42 @@ export function AppLaunchDrawer({
 
   const handleConfirmClick = () => {
     if (!canSubmit) return;
-    void onConfirm(buildLaunchRequest());
+    const req = buildLaunchRequest();
+    if (!req) return;
+    void onConfirm(req);
   };
 
   const handleEnableQueueAndRetry = () => {
-    if (!canSubmit) return;
+    // AGY-16: Never emit queue_retry_enabled while in reuse mode or silently strip session_id!
+    if (!canSubmit || isReuseMode) return;
     setQueueRetryEnabled(true);
-    void onConfirm(
-      buildLaunchRequest({
-        queue_retry_enabled: true,
-        queue_max_wait_sec: queueMaxWaitMin * 60,
-      }),
-    );
+    const req = buildLaunchRequest({
+      queue_retry_enabled: true,
+      queue_max_wait_sec: queueMaxWaitMin * 60,
+    });
+    if (!req) return;
+    void onConfirm(req);
   };
+
+  const unresolvedReuseMessage = isReuseMode && !selectedReusableSession
+    ? sessionsLoading
+      ? zh
+        ? `正在核验锁定显卡会话（${requestedReuseSessionId ?? ''}）状态，核验完成前已锁定提交以防误开新卡…`
+        : `Verifying pinned GPU session (${requestedReuseSessionId ?? ''}); submit locked until confirmed...`
+      : sessionsLoadError
+        ? zh
+          ? `暂时无法拉取在线显卡状态（${sessionsLoadError}）。为防止误开新卡，已锁定提交；可重试刷新或手动切换为新申请显卡。`
+          : `Unable to verify live GPU sessions (${sessionsLoadError}). Blocked to prevent allocating a new GPU; retry or switch to new GPU explicitly.`
+        : describeSessionReuseBlockReason(matchedLiveReuseSession, busySessionIdSet, zh)
+    : null;
+
+  const canCancelActiveLaunch = Boolean(
+    launching &&
+      launchingInstance?.id &&
+      launchingInstance.state !== 'running' &&
+      launchingInstance.state !== 'stopped' &&
+      onCancelLaunch,
+  );
 
   return (
     <SlideOver
@@ -488,7 +860,7 @@ export function AppLaunchDrawer({
       subtitle={
         zh
           ? '3 步透明确认模型权重、目标显卡与执行账号 —— 所选即所得，不偷偷替换配置'
-          : '3-step transparent launch: choose model weights, exact GPU tier, and Colab account.'
+          : '3-step transparent launch: choose model weights, exact GPU tier, and compute node.'
       }
       className="space-y-5"
       footer={
@@ -518,7 +890,48 @@ export function AppLaunchDrawer({
             />
             <div className="min-w-0 flex-1">
               <div className="font-semibold text-fg">
-                {zh ? (
+                {selectedReusableSession ? (
+                  zh ? (
+                    <>
+                      即将 <span className="text-[var(--emerald-text)]">⚡ 0 秒复用已有实例</span>{' '}
+                      <span className="ch-num text-[var(--emerald-text)]">
+                        [{selectedReusableSession.accelerator}{' '}
+                        {selectedSessionVram?.label ? `${selectedSessionVram.label} ` : ''}·{' '}
+                        {selectedReusableSession.name} ·{' '}
+                        {displayEmail(selectedReusableSession.account_email)}]
+                      </span>{' '}
+                      启动 <span>[{appDisplayName}]</span>，加载 <span>[{modelSummaryText}]</span>
+                    </>
+                  ) : (
+                    <>
+                      Reusing live session{' '}
+                      <span className="ch-num text-[var(--emerald-text)]">
+                        [{selectedReusableSession.accelerator}{' '}
+                        {selectedSessionVram?.label ? `${selectedSessionVram.label} ` : ''}·{' '}
+                        {selectedReusableSession.name}]
+                      </span>{' '}
+                      in 0s for <span>[{appDisplayName}]</span> ({modelSummaryText})
+                    </>
+                  )
+                ) : isReuseMode ? (
+                  zh ? (
+                    <>
+                      复用模式已锁定目标实例{' '}
+                      <span className="ch-num text-[var(--amber-text)]">
+                        [{requestedReuseSessionId ?? '—'}]
+                      </span>
+                      （未验证前不会自动新申请显卡）
+                    </>
+                  ) : (
+                    <>
+                      Reuse mode locked to session{' '}
+                      <span className="ch-num text-[var(--amber-text)]">
+                        [{requestedReuseSessionId ?? '—'}]
+                      </span>{' '}
+                      (will not allocate a new GPU)
+                    </>
+                  )
+                ) : zh ? (
                   <>
                     即将使用{' '}
                     <span className="ch-num text-[var(--emerald-text)]">
@@ -536,11 +949,73 @@ export function AppLaunchDrawer({
                   </>
                 )}
               </div>
-              {selectedVramMatch.status === 'insufficient' && (
+              {reuseBlockedByCapability && (
+                <div className="mt-1.5 rounded-lg border px-2.5 py-2 text-[11.5px] leading-relaxed space-y-1.5" style={{ backgroundColor: 'var(--amber-soft)', borderColor: 'var(--amber-border)', color: 'var(--amber-text)' }}>
+                  <div>
+                    {reuseCapabilityState === 'loading'
+                      ? zh
+                        ? '正在核验桌面端是否支持「复用已有实例」接口，核验通过前已锁定提交以防误开新卡…'
+                        : 'Verifying daemon support for session reuse; submit is locked until confirmed...'
+                      : reuseCapabilityState === 'error'
+                        ? zh
+                          ? '无法连接 /api/v1/health 核验复用能力。为防止旧版后端忽略 session_id 导致误开新卡，已锁定提交。'
+                          : 'Could not verify session-reuse capability via /api/v1/health. Submit is blocked to prevent accidental fresh GPU allocation.'
+                        : zh
+                          ? '当前运行中的 ColabHive 桌面端尚未重启升级，暂未加载后端「复用已有实例」接口。为防止误开新卡，已锁定提交；请等现有任务空闲后重启一次新版桌面端，或手动切换为新申请显卡。'
+                          : 'Running desktop daemon has not restarted onto the updated backend yet, so session reuse is unavailable. Restart ColabHive when idle, or explicitly switch to allocating a new GPU.'}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {reuseCapabilityState === 'error' && (
+                      <button
+                        type="button"
+                        disabled={launching}
+                        onClick={() => void refreshLiveSessionsAndHealth(true, requestedReuseSessionId)}
+                        className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-surface-2 border border-line text-fg cursor-pointer"
+                      >
+                        {zh ? '重试核验' : 'Retry check'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={launching}
+                      onClick={switchToNewAllocation}
+                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-surface-2 border border-line text-fg cursor-pointer"
+                    >
+                      {zh ? '改用新卡重新分配' : 'Switch to new GPU'}
+                    </button>
+                  </div>
+                </div>
+              )}
+              {unresolvedReuseMessage && (
+                <div className="mt-1.5 rounded-lg border px-2.5 py-2 text-[11.5px] leading-relaxed space-y-1.5" style={{ backgroundColor: 'var(--amber-soft)', borderColor: 'var(--amber-border)', color: 'var(--amber-text)' }}>
+                  <div>{unresolvedReuseMessage}</div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!sessionsLoading && (
+                      <button
+                        type="button"
+                        disabled={launching}
+                        onClick={() => void refreshLiveSessionsAndHealth(true, requestedReuseSessionId)}
+                        className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-surface-2 border border-line text-fg cursor-pointer"
+                      >
+                        {zh ? '重新刷新显卡状态' : 'Refresh sessions'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={launching}
+                      onClick={switchToNewAllocation}
+                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-surface-2 border border-line text-fg cursor-pointer"
+                    >
+                      {zh ? '改用新卡重新分配' : 'Switch to new GPU'}
+                    </button>
+                  </div>
+                </div>
+              )}
+              {selectedVramMatch.status === 'insufficient' && !reuseBlockedByUnresolvedSession && (
                 <div className="mt-1 text-[11.5px] text-[var(--amber-text)]">
                   {zh
-                    ? `提醒：当前所选 ${selectedGpuMeta.label} (${selectedGpuMeta.vramLabel}) 显存低于模型建议值 (${requiredVramGb}GB)，建议切换至 ${recommendedGpu} 或更高显存显卡。`
-                    : `Heads up: ${selectedGpuMeta.label} (${selectedGpuMeta.vramLabel}) is below the recommended ${requiredVramGb}GB VRAM. Consider picking ${recommendedGpu}.`}
+                    ? `提醒：当前所选 ${effectiveGpuLabel} 单卡显存低于模型建议值 (${requiredVramGb}GB)，建议切换至 ${recommendedGpu} 或更高显存显卡。`
+                    : `Heads up: ${effectiveGpuLabel} per-GPU VRAM is below the recommended ${requiredVramGb}GB. Consider picking ${recommendedGpu}.`}
                 </div>
               )}
               {launching && (
@@ -656,7 +1131,7 @@ export function AppLaunchDrawer({
                   )}
                 </div>
               </div>
-              {friendlyLaunchErr.canQueueRetry && (
+              {friendlyLaunchErr.canQueueRetry && !isReuseMode && (
                 <div className="flex flex-wrap items-center gap-2 pt-1 pl-6">
                   <button
                     type="button"
@@ -693,7 +1168,7 @@ export function AppLaunchDrawer({
                     ? '取消'
                     : 'Cancel'}
               </ActionButton>
-              {launching && launchingInstance?.id && onCancelLaunch ? (
+              {canCancelActiveLaunch && launchingInstance?.id && launchingInstance.launch_op_id && onCancelLaunch ? (
                 <ActionButton
                   variant="danger"
                   size="sm"
@@ -701,7 +1176,13 @@ export function AppLaunchDrawer({
                   icon={<Square />}
                   onClick={() => void onCancelLaunch(launchingInstance.id)}
                 >
-                  {zh ? '取消部署并释放显卡' : 'Cancel & Release GPU'}
+                  {launchingInstance.reused_session || isReuseMode
+                    ? zh
+                      ? '取消部署（保留显卡）'
+                      : 'Cancel Deploy (Keep GPU)'
+                    : zh
+                      ? '取消部署并释放显卡'
+                      : 'Cancel & Release GPU'}
                 </ActionButton>
               ) : (
                 <ActionButton
@@ -720,13 +1201,17 @@ export function AppLaunchDrawer({
                       : zh
                         ? '正在启动并加载…'
                         : 'Launching…'
-                    : queueRetryEnabled
+                    : selectedReusableSession
                       ? zh
-                        ? `候补抢卡并启动 (${selectedGpu})`
-                        : `Queue & Launch (${selectedGpu})`
-                      : zh
-                        ? '确认并立即启动'
-                        : 'Confirm & Launch'}
+                        ? `⚡ 0 秒复用 ${selectedReusableSession.accelerator} 并启动`
+                        : `⚡ Reuse ${selectedReusableSession.accelerator} & Launch`
+                      : queueRetryEnabled
+                        ? zh
+                          ? `候补抢卡并启动 (${selectedGpu})`
+                          : `Queue & Launch (${selectedGpu})`
+                        : zh
+                          ? '确认并立即启动'
+                          : 'Confirm & Launch'}
                 </ActionButton>
               )}
             </div>
@@ -959,12 +1444,162 @@ export function AppLaunchDrawer({
           </span>
         </div>
 
+        {/* Reusable Live / Manually-Grabbed GPU Sessions (0s Direct Attach!) */}
+        {(reusableSessions.length > 0 || agentLockedCount > 0 || isReuseMode) && (
+          <div
+            className="rounded-2xl border p-3.5 space-y-2.5"
+            style={{
+              backgroundColor: selectedReusableSession
+                ? 'var(--emerald-soft)'
+                : isReuseMode
+                  ? 'var(--amber-soft)'
+                  : 'var(--surface-1)',
+              borderColor: selectedReusableSession
+                ? 'var(--emerald-border)'
+                : isReuseMode
+                  ? 'var(--amber-border)'
+                  : 'var(--border-subtle)',
+            }}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-fg">
+                <Zap className="w-3.5 h-3.5 text-[var(--emerald-text)] shrink-0" />
+                <span>
+                  {zh
+                    ? '复用已就绪 / 刚抢到的 GPU 实例（0 秒直连，不重新抢卡）'
+                    : 'Reuse Ready / Manually-Grabbed GPU Session (0s Attach)'}
+                </span>
+              </div>
+              {isReuseMode ? (
+                <button
+                  type="button"
+                  disabled={launching}
+                  onClick={switchToNewAllocation}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-surface-2 border border-line hover:border-line-strong text-fg-secondary hover:text-fg cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                  <span>{zh ? '改用新卡重新分配' : 'Switch to new GPU'}</span>
+                </button>
+              ) : (
+                <StatusPill size="xs" tone={reusableSessions.length > 0 ? 'emerald' : 'neutral'} mono>
+                  {zh ? `${reusableSessions.length} 台可复用` : `${reusableSessions.length} ready`}
+                </StatusPill>
+              )}
+            </div>
+
+            {reusableSessions.length > 0 ? (
+              <div className="grid grid-cols-1 gap-2" role="radiogroup">
+                {reusableSessions.map((sess) => {
+                  const isPicked = selectedReusableSession?.id === sess.id;
+                  const tag = getReusableSessionTag(sess, zh);
+                  const sessVram = getSessionVramInfo(sess, zh);
+                  const vramFit = getVramMatchInfo(sessVram.perGpuGb, requiredVramGb, zh);
+                  return (
+                    <button
+                      key={sess.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={isPicked}
+                      disabled={launching}
+                      onClick={() => handleSelectReusableSession(isPicked ? null : sess)}
+                      className={cn(
+                        'w-full rounded-xl border px-3 py-2.5 text-left transition-all cursor-pointer flex items-center justify-between gap-3',
+                        isPicked
+                          ? 'bg-surface-2 border-[var(--emerald)] shadow-[var(--shadow-control)]'
+                          : 'bg-surface-2/85 border-line-faint hover:border-line-strong hover:bg-surface-2',
+                      )}
+                    >
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <span
+                          className={cn(
+                            'mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 transition-colors',
+                            isPicked
+                              ? 'border-[var(--emerald)] bg-[var(--emerald)] text-white'
+                              : 'border-line-strong bg-surface-1',
+                          )}
+                        >
+                          {isPicked && <Check className="w-2.5 h-2.5" />}
+                        </span>
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[12.5px] font-semibold text-fg truncate">
+                              {sess.name}
+                            </span>
+                            <StatusPill size="xs" tone="accent" mono>
+                              {sess.accelerator} · {sessVram.label}
+                            </StatusPill>
+                            <StatusPill size="xs" tone={tag.tone} icon={sess.warm_pool_held ? <Flame /> : undefined}>
+                              {tag.label}
+                            </StatusPill>
+                          </div>
+                          <div className="ch-num text-[11px] text-fg-muted truncate">
+                            {displayEmail(sess.account_email)} · {sess.id}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="shrink-0 flex flex-col items-end gap-1">
+                        <StatusPill size="xs" tone={vramFit.tone}>
+                          {vramFit.label}
+                        </StatusPill>
+                        <span className="text-[10.5px] font-medium text-fg-muted">
+                          {isPicked
+                            ? zh
+                              ? '已绑定复用'
+                              : 'Selected'
+                            : zh
+                              ? '点击复用'
+                              : 'Click to reuse'}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="flex items-center gap-2 text-[11.5px] text-fg-muted">
+                <Lock className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  {sessionsLoading
+                    ? zh
+                      ? '正在加载在线显卡会话列表…'
+                      : 'Loading live GPU sessions...'
+                    : zh
+                      ? `当前暂无可直接复用的空闲/工作台显卡${agentLockedCount > 0 ? `（另有 ${agentLockedCount} 台正由 AI Agent 独占运行中，已自动保护防冲突）` : ''}。`
+                      : `No idle/workbench GPU ready to reuse right now${agentLockedCount > 0 ? ` (${agentLockedCount} active AI agent session(s) protected from collision)` : ''}.`}
+                </span>
+              </div>
+            )}
+
+            {reusableSessions.length > 0 && agentLockedCount > 0 && (
+              <div className="flex items-center gap-1.5 text-[11px] text-fg-muted">
+                <Lock className="w-3 h-3 shrink-0" />
+                <span>
+                  {zh
+                    ? `另有 ${agentLockedCount} 台显卡正由 AI Agent 独占运行中，已自动隐藏以防冲突`
+                    : `${agentLockedCount} other session(s) are locked by AI agents and automatically protected`}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* GPU Picker Cards Grid */}
-        <div className="space-y-2">
+        <div className={cn('space-y-2 transition-opacity', isReuseMode && 'opacity-50')}>
           <div className="flex items-center justify-between text-[12px] font-medium text-fg-secondary">
             <span className="inline-flex items-center gap-1.5">
               <Cpu className="w-3.5 h-3.5 text-fg-muted" />
-              {zh ? '目标显卡规格与显存匹配' : 'Target GPU & Live VRAM Fit'}
+              {selectedReusableSession
+                ? zh
+                  ? `已锁定复用实例显卡（${selectedReusableSession.accelerator}）— 点击下方任一规格可改为新申请`
+                  : `Bound to reused ${selectedReusableSession.accelerator} — click any tier below to allocate fresh`
+                : isReuseMode
+                  ? zh
+                    ? '当前处于复用锁定模式 — 点击下方任一规格将切换为新申请显卡'
+                    : 'Currently in reuse mode — click any tier below to switch to fresh allocation'
+                  : zh
+                    ? '目标显卡规格与显存匹配'
+                    : 'Target GPU & Live VRAM Fit'}
             </span>
             <span className="ch-num text-[11px] text-fg-muted">
               {requiredVramGb > 0
@@ -983,7 +1618,7 @@ export function AppLaunchDrawer({
             className="grid grid-cols-2 sm:grid-cols-3 gap-2.5"
           >
             {LAUNCH_GPU_OPTIONS.map((gpu) => {
-              const selected = selectedGpu === gpu.accelerator;
+              const selected = !isReuseMode && selectedGpu === gpu.accelerator;
               const match = getVramMatchInfo(gpu.vramGb, requiredVramGb, zh);
               const isRec = gpu.accelerator === recommendedGpu;
               const availAccounts = eligibleCountByGpu[gpu.accelerator] ?? 0;
@@ -995,7 +1630,12 @@ export function AppLaunchDrawer({
                   role="radio"
                   aria-checked={selected}
                   disabled={launching}
-                  onClick={() => setSelectedGpu(gpu.accelerator)}
+                  onClick={() => {
+                    userTouchedGpuRef.current = true;
+                    setAllocationMode('new');
+                    setRequestedReuseSessionId(null);
+                    setSelectedGpu(gpu.accelerator);
+                  }}
                   className={cn(
                     'rounded-2xl border p-3 text-left transition-all cursor-pointer flex flex-col justify-between gap-2',
                     selected
@@ -1031,11 +1671,11 @@ export function AppLaunchDrawer({
                       <div className="ch-num text-[10.5px] text-fg-muted text-center">
                         {availAccounts > 0
                           ? zh
-                            ? `${availAccounts} 个 Colab 号支持`
-                            : `${availAccounts} Colab acct`
+                            ? `${availAccounts} 个节点支持`
+                            : `${availAccounts} node${availAccounts > 1 ? 's' : ''}`
                           : zh
                             ? '池内暂不可用'
-                            : 'No eligible acct'}
+                            : 'No eligible node'}
                       </div>
                     )}
                   </div>
@@ -1045,30 +1685,32 @@ export function AppLaunchDrawer({
           </div>
         </div>
 
-        {/* Account Assignment Selector (Strictly Colab-Only!) */}
+        {/* Unified Multi-Provider Account Assignment (Colab + SSH Multi-GPU) */}
         <InsetWell
           padding="sm"
           label={
             <span className="inline-flex items-center gap-1.5">
               <Users className="w-3.5 h-3.5" />
-              {zh ? '执行账号分配（仅限 Google Colab 算力池）' : 'Account Assignment (Executable Colab Pool Only)'}
+              {zh
+                ? '执行节点分配（Colab / SSH 显卡机器）'
+                : 'Compute Target (Colab / SSH GPU Machine)'}
             </span>
           }
           headerRight={
             <span className="ch-num text-[11px] text-fg-muted">
-              {zh ? `${colabAccounts.length} 个可执行账号` : `${colabAccounts.length} Colab accounts`}
+              {zh ? `${colabAccounts.length} 个可执行节点` : `${colabAccounts.length} executable nodes`}
             </span>
           }
-          className="space-y-2"
+          className="space-y-2.5"
         >
-          <div role="radiogroup" aria-label={zh ? '账号分配方式' : 'Account selection'} className="space-y-2">
+          <div role="radiogroup" aria-label={zh ? '节点分配方式' : 'Compute node selection'} className="space-y-2">
             {/* Option A: Auto Smart Routing */}
             <button
               type="button"
               role="radio"
               aria-checked={selectedAccountId === ''}
               disabled={launching}
-              onClick={() => setSelectedAccountId('')}
+              onClick={() => handleSelectAccount('')}
               className={cn(
                 'w-full rounded-xl border px-3 py-2.5 text-left transition-all cursor-pointer flex items-center justify-between gap-2',
                 selectedAccountId === ''
@@ -1093,8 +1735,8 @@ export function AppLaunchDrawer({
                   </div>
                   <div className="text-[11px] text-fg-muted">
                     {zh
-                      ? '自动选择最健康且满足所选显卡的 Colab 账号，避免额度过期浪费'
-                      : 'Automatically picks the healthiest eligible Colab account'}
+                      ? '自动选择最健康且满足所选显卡的节点，避免额度过期浪费'
+                      : 'Automatically picks the healthiest eligible compute node across your pool'}
                   </div>
                 </div>
               </div>
@@ -1103,18 +1745,20 @@ export function AppLaunchDrawer({
               </StatusPill>
             </button>
 
-            {/* Option B: Explicit Colab Account Pick */}
+            {/* Option B: Explicit Node Pick (Colab / SSH GPU Machines) */}
             {colabAccounts.length > 0 && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-0.5">
                 {colabAccounts.map((acc) => {
+                  const prov = getAccountProvider(acc);
                   const selected = selectedAccountId === acc.id;
                   const ent = acc.gpu_entitlements?.[selectedGpu];
+                  const hasCriticalHealth = isAccountHealthCritical(acc.health);
                   const isRestricted =
                     !acc.enabled ||
-                    acc.health === 'AUTH_EXPIRED' ||
-                    ent?.status === 'TIER_RESTRICTED' ||
-                    ent?.status === 'INELIGIBLE';
-                  const title = acc.alias || displayEmail(acc.email);
+                    hasCriticalHealth ||
+                    (prov === 'colab' &&
+                      (ent?.status === 'TIER_RESTRICTED' || ent?.status === 'INELIGIBLE'));
+                  const title = getAccountPrimaryTitle(acc, displayEmail);
 
                   return (
                     <button
@@ -1122,14 +1766,14 @@ export function AppLaunchDrawer({
                       type="button"
                       role="radio"
                       aria-checked={selected}
-                      disabled={launching || !acc.enabled}
-                      onClick={() => setSelectedAccountId(acc.id)}
+                      disabled={launching || !acc.enabled || hasCriticalHealth}
+                      onClick={() => handleSelectAccount(acc.id)}
                       className={cn(
                         'rounded-xl border px-3 py-2 text-left transition-all cursor-pointer flex items-start justify-between gap-2',
                         selected
                           ? 'bg-surface-2 border-[var(--accent)] shadow-[var(--shadow-control)]'
                           : 'bg-surface-2/40 border-line-faint hover:border-line-strong',
-                        !acc.enabled && 'opacity-50 cursor-not-allowed',
+                        (!acc.enabled || hasCriticalHealth) && 'opacity-50 cursor-not-allowed',
                       )}
                     >
                       <div className="min-w-0 space-y-0.5">
@@ -1137,7 +1781,11 @@ export function AppLaunchDrawer({
                           <span
                             className="w-1.5 h-1.5 rounded-full shrink-0"
                             style={{
-                              backgroundColor: isRestricted ? 'var(--amber)' : 'var(--emerald)',
+                              backgroundColor: hasCriticalHealth
+                                ? 'var(--coral)'
+                                : isRestricted
+                                  ? 'var(--amber)'
+                                  : 'var(--emerald)',
                             }}
                           />
                           <span className="text-[12px] font-semibold text-fg truncate">{title}</span>
@@ -1146,27 +1794,55 @@ export function AppLaunchDrawer({
                           {formatColabAccountQuotaHint(acc, selectedGpu, zh)}
                         </div>
                       </div>
-                      <StatusPill
-                        size="xs"
-                        tone={isRestricted ? 'amber' : 'neutral'}
-                        className="shrink-0"
-                      >
-                        {acc.subscription_tier === 'AI_ULTRA'
-                          ? 'Ultra'
-                          : acc.subscription_tier === 'PRO_PLUS'
-                            ? 'Pro+'
-                            : acc.subscription_tier === 'PRO'
-                              ? 'Pro'
-                              : acc.subscription_tier === 'FREE'
-                                ? 'Free'
-                                : 'PAYG'}
-                      </StatusPill>
+                      <div className="shrink-0">
+                        {prov === 'colab' ? (
+                          <StatusPill
+                            size="xs"
+                            tone={isRestricted ? 'amber' : 'neutral'}
+                          >
+                            {acc.subscription_tier === 'AI_ULTRA'
+                              ? 'Ultra'
+                              : acc.subscription_tier === 'PRO_PLUS'
+                                ? 'Pro+'
+                                : acc.subscription_tier === 'PRO'
+                                  ? 'Pro'
+                                  : acc.subscription_tier === 'FREE'
+                                    ? 'Free'
+                                    : 'PAYG'}
+                          </StatusPill>
+                        ) : (
+                          <PlatformProviderBadge account={acc} />
+                        )}
+                      </div>
                     </button>
                   );
                 })}
               </div>
             )}
           </div>
+
+          {/* Shared SSH Multi-GPU Slot Picker (P2-13) */}
+          {selectedAccount && selectedAccountProvider === 'ssh' && selectedSshSlots && (
+            <div className="pt-2.5 border-t border-line-faint">
+              <SSHSlotPicker
+                slots={selectedSshSlots.slots}
+                mode={sshSlotMode}
+                selectedIndices={selectedGpuIndices}
+                onModeChange={(nextMode) => {
+                  setSshSlotMode(nextMode);
+                  if (nextMode === 'auto') setSelectedGpuIndices([]);
+                }}
+                onToggleIndex={toggleSshGpuIndex}
+                zh={zh}
+                disabled={launching}
+                title={
+                  zh
+                    ? 'SSH 多卡槽位选择 (CUDA_VISIBLE_DEVICES)'
+                    : 'SSH GPU Slot Selection (CUDA_VISIBLE_DEVICES)'
+                }
+              />
+            </div>
+          )}
         </InsetWell>
 
         {/* Plugin Platform v2 Launch Mode Selector for media.v1 engines (WanGP, etc.) */}
@@ -1231,7 +1907,7 @@ export function AppLaunchDrawer({
         )}
 
         {/* Safe GPU Waitlist & Auto-Fallback Protection (Anti-503/412 Shortage) */}
-        <div className="rounded-2xl border border-line-subtle bg-surface-1/60 px-3.5 py-3 space-y-3">
+        <div className={cn('rounded-2xl border border-line-subtle bg-surface-1/60 px-3.5 py-3 space-y-3', isReuseMode && 'opacity-50')}>
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0 space-y-0.5">
               <div className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-semibold text-fg">
@@ -1241,14 +1917,18 @@ export function AppLaunchDrawer({
                 </StatusPill>
               </div>
               <div className="text-[11.5px] text-fg-muted leading-relaxed">
-                {zh
-                  ? '遇到 Google Colab 503/412 无卡或账号并发满时，按 15–45 秒安全间隔自动候补重试（绝不高频狂刷），抢到卡立即自动启动，随时可取消（0 消耗）。'
-                  : 'On Colab 503/412 capacity shortage or full concurrency, retries politely every 15–45s with jitter and auto-boots as soon as a GPU opens (cancel anytime, 0 CU burned).'}
+                {isReuseMode
+                  ? zh
+                    ? '复用已有显卡模式不会触发新卡排队或顺延。如需排队抢新卡，请先点击上方「改用新卡重新分配」。'
+                    : 'Waitlist & fallback are disabled in GPU reuse mode. Switch to new GPU above to use waitlist.'
+                  : zh
+                    ? '遇到 Google Colab 503/412 无卡或账号并发满时，按 15–45 秒安全间隔自动候补重试（绝不高频狂刷），抢到卡立即自动启动，随时可取消（0 消耗）。'
+                    : 'On Colab 503/412 capacity shortage or full concurrency, retries politely every 15–45s with jitter and auto-boots as soon as a GPU opens (cancel anytime, 0 CU burned).'}
               </div>
             </div>
             <Switch
-              checked={queueRetryEnabled}
-              disabled={launching}
+              checked={!isReuseMode && queueRetryEnabled}
+              disabled={launching || isReuseMode}
               onChange={(next) => setQueueRetryEnabled(next)}
               aria-label={zh ? '开启安全候补抢卡模式' : 'Enable safe GPU waitlist'}
             />
@@ -1284,6 +1964,77 @@ export function AppLaunchDrawer({
               </div>
             </div>
           )}
+
+          {/* Hybrid Cloud Fallback Toggle (directly below Safe GPU Waitlist!) */}
+          <div className="space-y-2.5 pt-2.5 border-t border-line-faint">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-semibold text-fg">
+                  <span>{zh ? '🖥️ SSH 显卡缺卡兜底 (SSH GPU Fallback)' : '🖥️ SSH GPU Fallback (Burst to SSH)'}</span>
+                  <StatusPill size="xs" tone={externalReadyCount > 0 ? 'sky' : 'neutral'}>
+                    {zh
+                      ? externalReadyCount > 0
+                        ? `${externalReadyCount} 台 SSH 机器就绪`
+                        : '需先接入 SSH 显卡'
+                      : externalReadyCount > 0
+                        ? `${externalReadyCount} SSH ready`
+                        : 'Add SSH GPU'}
+                  </StatusPill>
+                </div>
+                <div className="text-[11.5px] text-fg-muted leading-relaxed">
+                  {zh
+                    ? '当 Google Colab 触发 503/412 缺卡或并发满时，自动平滑溢流到已接入的 SSH 显卡机器（受每小时参考单价上限保护）。'
+                    : 'When Colab hits 503/412 shortage or concurrency limit, automatically burst to connected SSH GPU machines within your Max $/hr cap.'}
+                </div>
+              </div>
+              <Switch
+                checked={allowExternalFallback}
+                disabled={launching}
+                onChange={setAllowExternalFallback}
+                label={zh ? '开启 SSH 显卡缺卡兜底' : 'Enable SSH GPU fallback'}
+              />
+            </div>
+
+            {allowExternalFallback && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-surface-2/80 border border-line-faint px-3 py-2">
+                <span className="text-[11.5px] font-medium text-fg-secondary">
+                  {zh ? 'SSH 兜底最高参考单价上限 (Max $/hr)' : 'SSH Fallback Max Price Cap ($/hr)'}
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[1.0, 1.5, 2.5].map((cap) => {
+                    const active = Math.abs((effectiveCapUsd ?? 0) - cap) < 0.005;
+                    return (
+                      <button
+                        key={cap}
+                        type="button"
+                        disabled={launching}
+                        onClick={() => setMaxPriceUsdHr(cap.toFixed(2))}
+                        className={cn(
+                          'px-2 py-0.5 rounded-full text-[11px] ch-num font-semibold border transition-colors cursor-pointer',
+                          active
+                            ? 'bg-[var(--accent)] text-[var(--accent-fg)] border-[var(--accent)]'
+                            : 'bg-surface-1 text-fg-secondary border-line hover:text-fg',
+                        )}
+                      >
+                        ${cap.toFixed(2)}
+                      </button>
+                    );
+                  })}
+                  <input
+                    type="number"
+                    min={0.05}
+                    max={50}
+                    step="0.05"
+                    value={maxPriceUsdHr}
+                    disabled={launching}
+                    onChange={(e) => setMaxPriceUsdHr(e.target.value)}
+                    aria-label={zh ? '兜底最高单价' : 'Fallback max $/hr'}
+                    className="ui-input ch-num w-20 h-7 text-[11.5px]"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
 
           <div className="flex items-start justify-between gap-3 pt-2 border-t border-line-faint">
             <div className="min-w-0 space-y-0.5">

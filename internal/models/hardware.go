@@ -7,6 +7,7 @@ package models
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -293,18 +294,22 @@ var hardwareByType = func() map[AcceleratorType]HardwareSpec {
 }()
 
 // DefaultGPUFallbackChain is the general-purpose auto-tier waterfall on HTTP 400/503.
+// A100 is placed first as the most reliable 80GB workhorse across Colab Pro+/AI Ultra pools,
+// while keeping G4/H100 available for explicit requests and fallback.
 var DefaultGPUFallbackChain = []AcceleratorType{
-	AcceleratorH100,
-	AcceleratorG4,
 	AcceleratorA100,
+	AcceleratorG4,
+	AcceleratorH100,
 	AcceleratorL4,
 	AcceleratorT4,
 }
 
-// LargeVRAMFallbackChain prevents >=26B workloads from silently dropping onto <=40GB GPUs.
+// LargeVRAMFallbackChain prevents large-model workloads from silently dropping onto <=24GB GPUs (L4/T4).
+// Keeps A100 (80GB SXM4 on Colab Pro+/Ultra) first, alongside G4 (96GB) and H100 (80GB).
 var LargeVRAMFallbackChain = []AcceleratorType{
-	AcceleratorH100,
+	AcceleratorA100,
 	AcceleratorG4,
+	AcceleratorH100,
 }
 
 // NormalizeAccelerator parses CLI/API/wire strings ("g4", "NVIDIA_G4", "TPU_V6E_1", "NONE", "") into canonical AcceleratorType.
@@ -334,6 +339,206 @@ func NormalizeAccelerator(raw string) (AcceleratorType, error) {
 	default:
 		return "", fmt.Errorf("unsupported accelerator %q (valid: G4, H100, A100, L4, T4, V6E1, V5E1, CPU)", raw)
 	}
+}
+
+// NormalizeExternalGPUName maps real-world GPU names reported by nvidia-smi, SSH hosts,
+// RunPod, or Vast.ai (e.g. "NVIDIA RTX PRO 6000 Blackwell", "NVIDIA H200", "NVIDIA B200",
+// "NVIDIA H20", "NVIDIA A800 80GB PCIe", "NVIDIA L40S", "NVIDIA GeForce RTX 4090",
+// "Tesla T4") plus optional memory.total in MiB into a canonical ColabHive AcceleratorType
+// tier and accurate VRAM size in GB.
+func NormalizeExternalGPUName(rawName string, vramMB int) (tier AcceleratorType, vramGB int) {
+	tokens := tokenizeGPUName(rawName)
+	padded := ""
+	if len(tokens) > 0 {
+		padded = " " + strings.Join(tokens, " ") + " "
+	}
+
+	hasToken := func(tok string) bool {
+		return padded != "" && strings.Contains(padded, " "+tok+" ")
+	}
+	hasAny := func(toks ...string) bool {
+		for _, tok := range toks {
+			if hasToken(tok) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Determine reported VRAM in GB from vramMB (nvidia-smi MiB) or explicit "<N>GB" in name.
+	reportedGB := 0
+	if vramMB > 0 {
+		reportedGB = (vramMB + 512) / 1024
+		if reportedGB < 1 {
+			reportedGB = 1
+		}
+	} else {
+		reportedGB = extractVRAMGBFromTokens(tokens)
+	}
+
+	resolveVRAM := func(defaultGB int) int {
+		if reportedGB > 0 {
+			return reportedGB
+		}
+		return defaultGB
+	}
+
+	// Explicit CPU / empty check when no GPU memory is reported.
+	if len(tokens) == 0 || (hasAny("CPU", "NONE") && reportedGB == 0) {
+		if reportedGB <= 0 {
+			return AcceleratorCPU, 0
+		}
+	}
+
+	// 1. 96GB+ Workstation / Inference Flagships -> G4 (checked before generic 6000 / H20 / Blackwell)
+	if strings.Contains(padded, " PRO 6000 ") || hasAny("PRO6000", "G4") {
+		return AcceleratorG4, resolveVRAM(96)
+	}
+
+	// 2. Datacenter Hopper & Blackwell SXM Flagships -> H100 (checked before H20 and generic Blackwell)
+	if hasAny("GB200") {
+		return AcceleratorH100, resolveVRAM(192)
+	}
+	if hasAny("B200", "B100") {
+		return AcceleratorH100, resolveVRAM(180)
+	}
+	if hasAny("H200") {
+		return AcceleratorH100, resolveVRAM(141)
+	}
+	if hasAny("H100", "H800") {
+		return AcceleratorH100, resolveVRAM(80)
+	}
+
+	// 3. NVIDIA H20 (96GB / 141GB HBM3) -> G4
+	if hasAny("H20") {
+		return AcceleratorG4, resolveVRAM(96)
+	}
+
+	// 4. Ampere Datacenter A100 / A800 (40GB / 80GB) -> A100
+	if hasAny("A100", "A800") {
+		return AcceleratorA100, resolveVRAM(80)
+	}
+
+	// 5. 24-48GB Ada / Ampere / Blackwell Consumer & Workstation GPUs -> L4
+	if hasAny("L40S", "L40") {
+		return AcceleratorL4, resolveVRAM(48)
+	}
+	if hasAny("A6000", "A40") || strings.Contains(padded, " RTX 6000 ") || strings.Contains(padded, " 6000 ADA ") {
+		return AcceleratorL4, resolveVRAM(48)
+	}
+	if hasAny("5090", "5090D", "RTX5090", "RTX5090D") {
+		return AcceleratorL4, resolveVRAM(32)
+	}
+	if hasAny("4090", "4090D", "RTX4090", "RTX4090D") {
+		return AcceleratorL4, resolveVRAM(24)
+	}
+	if hasAny("3090", "RTX3090") {
+		return AcceleratorL4, resolveVRAM(24)
+	}
+	if hasAny("L4", "A10", "A10G", "A5000", "P40") || strings.Contains(padded, " 5000 ADA ") {
+		if strings.Contains(padded, " 5000 ADA ") {
+			return AcceleratorL4, resolveVRAM(32)
+		}
+		return AcceleratorL4, resolveVRAM(24)
+	}
+	if hasAny("A4500") || strings.Contains(padded, " 4500 ADA ") {
+		return AcceleratorL4, resolveVRAM(20)
+	}
+
+	// 6. Generic Blackwell workstation/server card (after B200/B100/5090/5080 checks)
+	if hasAny("BLACKWELL") && !hasAny("5080", "5070", "5060", "RTX5080", "RTX5070", "RTX5060") {
+		return AcceleratorG4, resolveVRAM(96)
+	}
+
+	// 7. Volta V100: 32GB -> L4, 16GB -> T4
+	if hasAny("V100") {
+		gb := resolveVRAM(16)
+		if gb >= 24 {
+			return AcceleratorL4, gb
+		}
+		return AcceleratorT4, gb
+	}
+
+	// 8. 16GB & Entry Consumer/Datacenter GPUs -> T4 (or L4 if modded >=24GB VRAM)
+	if hasAny("T4") {
+		return AcceleratorT4, resolveVRAM(16)
+	}
+	if hasAny("5080", "RTX5080", "4080", "RTX4080", "A4000", "P100") || strings.Contains(padded, " 4000 ADA ") {
+		gb := resolveVRAM(16)
+		if gb >= 24 {
+			return AcceleratorL4, gb
+		}
+		return AcceleratorT4, gb
+	}
+	if hasAny("5070", "RTX5070", "4070", "RTX4070", "3080", "RTX3080", "3070", "RTX3070", "3060", "RTX3060", "4060", "RTX4060") {
+		gb := resolveVRAM(12)
+		if gb >= 24 {
+			return AcceleratorL4, gb
+		}
+		return AcceleratorT4, gb
+	}
+
+	// 9. Cloud TPUs (if passed through external inventory)
+	if hasAny("V6E1", "V6E") {
+		return AcceleratorV6E1, resolveVRAM(32)
+	}
+	if hasAny("V5E1", "V5E") {
+		return AcceleratorV5E1, resolveVRAM(16)
+	}
+
+	// 10. Generic VRAM-based classification for unrecognized GPU models
+	switch {
+	case reportedGB >= 96:
+		return AcceleratorG4, reportedGB
+	case reportedGB >= 70:
+		return AcceleratorA100, reportedGB
+	case reportedGB >= 24:
+		return AcceleratorL4, reportedGB
+	case reportedGB > 0:
+		return AcceleratorT4, reportedGB
+	default:
+		return AcceleratorT4, 0
+	}
+}
+
+func tokenizeGPUName(raw string) []string {
+	upper := strings.ToUpper(strings.TrimSpace(raw))
+	if upper == "" {
+		return nil
+	}
+	var b strings.Builder
+	b.Grow(len(upper))
+	for _, r := range upper {
+		if (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte(' ')
+		}
+	}
+	return strings.Fields(b.String())
+}
+
+func extractVRAMGBFromTokens(tokens []string) int {
+	for i, tok := range tokens {
+		for _, suffix := range []string{"GIB", "GB"} {
+			if strings.HasSuffix(tok, suffix) && len(tok) > len(suffix) {
+				if n, err := strconv.Atoi(strings.TrimSuffix(tok, suffix)); err == nil && n >= 4 && n <= 1024 {
+					return n
+				}
+			}
+		}
+		if strings.HasSuffix(tok, "G") && len(tok) > 1 {
+			if n, err := strconv.Atoi(strings.TrimSuffix(tok, "G")); err == nil && n >= 8 && n <= 1024 {
+				return n
+			}
+		}
+		if i+1 < len(tokens) && (tokens[i+1] == "GB" || tokens[i+1] == "GIB") {
+			if n, err := strconv.Atoi(tok); err == nil && n >= 4 && n <= 1024 {
+				return n
+			}
+		}
+	}
+	return 0
 }
 
 // GetHardwareSpec returns the canonical HardwareSpec for an AcceleratorType.
@@ -369,6 +574,9 @@ func EffectiveMachineShape(acc AcceleratorType, highMem bool) MachineShape {
 
 // FallbackCandidatesFrom returns the ordered slice of accelerators starting at requested
 // along the given chain (or just [requested] if autoFallback is false).
+// When the user places a preferred tier (e.g. A100) ahead of a higher-cost tier (e.g. H100)
+// in chain, requesting H100 still falls back to lower-or-equal-cost tiers earlier in chain
+// (such as A100/G4) before dropping to L4/T4, without ever upgrading L4/T4 to expensive tiers.
 func FallbackCandidatesFrom(requested AcceleratorType, autoFallback bool, chain []AcceleratorType) []AcceleratorType {
 	if !autoFallback {
 		return []AcceleratorType{requested}
@@ -378,8 +586,25 @@ func FallbackCandidatesFrom(requested AcceleratorType, autoFallback bool, chain 
 	}
 	for i, item := range chain {
 		if item == requested {
-			out := make([]AcceleratorType, len(chain[i:]))
-			copy(out, chain[i:])
+			reqSpec, hasReqSpec := GetHardwareSpec(requested)
+			out := make([]AcceleratorType, 0, len(chain))
+			out = append(out, requested)
+			seen := map[AcceleratorType]bool{requested: true}
+			// Walk configured chain order: keep any lower-or-equal-cost tier that precedes
+			// requested, plus all tiers that follow requested in the chain.
+			for j, cand := range chain {
+				if j == i || seen[cand] {
+					continue
+				}
+				if j < i {
+					candSpec, hasCandSpec := GetHardwareSpec(cand)
+					if !hasReqSpec || !hasCandSpec || candSpec.DefaultBurnRateCUHr > reqSpec.DefaultBurnRateCUHr {
+						continue
+					}
+				}
+				seen[cand] = true
+				out = append(out, cand)
+			}
 			return out
 		}
 	}

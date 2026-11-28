@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "colabhive"
-version = "1.0.0"
+version = "1.2.0"
 description = "Official Python SDK & Zero-Friction Contributor CLI for ColabHive — Multi-Account Google Colab GPU Pool, Sharded Runner & Agent Router"
 readme = "README.md"
 requires-python = ">=3.10"

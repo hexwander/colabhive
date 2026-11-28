@@ -144,6 +144,127 @@ function stripAnsi(raw: string): string {
   return raw.replace(/\x1b\[[0-9;]*m/g, '');
 }
 
+const HTML_BLOCK_START_RE =
+  /^\s*(?:<!doctype\s+html|<html\b|<head\b|<style\b|<meta\s+charset=)/i;
+const HTML_ERROR_SIGNATURE_RE =
+  /www\.google\.com\/images\/errors\/robot\.png|error_logo-|that['’]s an error\.|that['’]s all we know\.|<\/html>|<\/style>|<p><b>\d{3}\.<\/b>/i;
+const HTML_BLOCK_LINE_RE =
+  /^\s*(?:<[^>]+>|\*\{|body\{|#logo|@media\s+screen|p\{|ins\{|a\s+img\{|margin:|padding:|background:|font:|display:|height:|width:|color:|<\/?(?:html|head|body|style|title|meta|div|p|a|span|b|ins|br)\b)/i;
+const INLINE_HTML_ERROR_RE =
+  /(<!doctype\s+html[\s\S]*|<html\b[\s\S]*|<style\b[\s\S]*<\/style>[\s\S]*)/i;
+
+function extractHtmlErrorSummary(rawHtml: string, lineCount: number, isZh: boolean): string {
+  const codeMatch =
+    rawHtml.match(/<b>(\d{3})\.<\/b>/i) ||
+    rawHtml.match(/<title>[^<]*?\b(\d{3})\b/i) ||
+    rawHtml.match(/\b(429|500|502|503|504)\b/);
+  const code = codeMatch ? codeMatch[1] : '';
+  const isGoogle = /google\.com|error_logo-|robot\.png|that['’]s all we know/i.test(rawHtml);
+  const vendor = isGoogle ? 'Google' : isZh ? '上游服务' : 'Upstream';
+  if (isZh) {
+    const label = code ? `${vendor} HTTP ${code} 临时繁忙/报错` : `${vendor} HTML 错误页`;
+    return `⚠ [${label}] 已自动折叠 ${lineCount} 行原始错误网页 HTML（通常是临时过载，重试即可）`;
+  }
+  const label = code ? `${vendor} HTTP ${code} transient error` : `${vendor} HTML error page`;
+  return `⚠ [${label}] Collapsed ${lineCount} raw HTML error lines (transient upstream overload)`;
+}
+
+type TerminalLineRow = {
+  id: string;
+  timestamp: string;
+  stream: 'stdout' | 'stderr' | 'colab';
+  shardIndex?: number;
+  rawLine: string;
+  plainLine: string;
+};
+
+/**
+ * Collapses noisy Google/upstream raw HTML error pages (e.g. `<style>...robot.png...503. That's an error.</ins>`)
+ * emitted across multiple stdout/stderr lines into a single concise human-readable line.
+ */
+function collapseHtmlErrorBlocks(
+  rows: TerminalLineRow[],
+  isZh: boolean,
+): { rows: TerminalLineRow[]; collapsedBlocks: number } {
+  const out: TerminalLineRow[] = [];
+  let collapsedBlocks = 0;
+
+  let i = 0;
+  while (i < rows.length) {
+    const cur = rows[i];
+    const plain = cur.plainLine;
+
+    // Case 1: Single line containing inline HTML error boilerplate alongside a prefix.
+    const inlineIdx = plain.search(INLINE_HTML_ERROR_RE);
+    if (inlineIdx > 0 && HTML_ERROR_SIGNATURE_RE.test(plain.slice(inlineIdx))) {
+      const prefix = plain.slice(0, inlineIdx).trim();
+      const summary = extractHtmlErrorSummary(plain.slice(inlineIdx), 1, isZh);
+      const nextText = prefix ? `${prefix} ${summary}` : summary;
+      out.push({
+        ...cur,
+        rawLine: nextText,
+        plainLine: nextText,
+      });
+      collapsedBlocks++;
+      i++;
+      continue;
+    }
+
+    // Case 2: Multi-line HTML error block (e.g. <style> ... CSS ... </style> <a ...> <p><b>503.</b> ...).
+    if (HTML_BLOCK_START_RE.test(plain) || HTML_ERROR_SIGNATURE_RE.test(plain)) {
+      let j = i;
+      const collected: string[] = [];
+      let sawHtmlSignature = HTML_ERROR_SIGNATURE_RE.test(plain);
+
+      while (j < rows.length && j - i < 80) {
+        const cand = rows[j];
+        if (cand.shardIndex !== cur.shardIndex || cand.stream !== cur.stream) {
+          break;
+        }
+        const candPlain = cand.plainLine;
+        const looksLikePart =
+          j === i ||
+          candPlain.trim() === '' ||
+          HTML_BLOCK_LINE_RE.test(candPlain) ||
+          HTML_ERROR_SIGNATURE_RE.test(candPlain) ||
+          /^\s*[{}a-z0-9#.,:;()\-%/\s'"]+\}\s*$/i.test(candPlain) ||
+          candPlain.includes('</') ||
+          candPlain.includes('/>') ||
+          candPlain.includes('google.com/images');
+        if (!looksLikePart) {
+          break;
+        }
+        collected.push(candPlain);
+        if (HTML_ERROR_SIGNATURE_RE.test(candPlain)) {
+          sawHtmlSignature = true;
+        }
+        j++;
+        if (/<\/html>/i.test(candPlain) || /that['’]s all we know\./i.test(candPlain)) {
+          break;
+        }
+      }
+
+      const joined = collected.join('\n');
+      if (sawHtmlSignature || (collected.length >= 3 && /<\/style>/i.test(joined))) {
+        const summary = extractHtmlErrorSummary(joined, collected.length, isZh);
+        out.push({
+          ...cur,
+          rawLine: summary,
+          plainLine: summary,
+        });
+        collapsedBlocks++;
+        i = j;
+        continue;
+      }
+    }
+
+    out.push(cur);
+    i++;
+  }
+
+  return { rows: out, collapsedBlocks };
+}
+
 function renderSearchHighlighted(text: string, query: string): React.ReactNode {
   if (!query.trim()) return text;
   const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -240,19 +361,15 @@ export function LiveTerminalConsole({
   const [autoScroll, setAutoScroll] = useState(true);
   const [wrapLines, setWrapLines] = useState(true);
   const [copied, setCopied] = useState(false);
+  const [showRawHtml, setShowRawHtml] = useState(false);
+  const [showAllLines, setShowAllLines] = useState(false);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const MAX_DOM_TAIL_LINES = 500;
 
   // Split multi-line chunks into discrete terminal lines for crisp timestamp + stream gutters
-  const renderedLines = useMemo(() => {
-    const out: Array<{
-      id: string;
-      timestamp: string;
-      stream: 'stdout' | 'stderr' | 'colab';
-      shardIndex?: number;
-      rawLine: string;
-      plainLine: string;
-    }> = [];
+  const { renderedLines, collapsedHtmlBlocks } = useMemo(() => {
+    const rawOut: TerminalLineRow[] = [];
 
     chunks.forEach((chunk, cIdx) => {
       if (selectedShardFilter !== 'all' && chunk.shard_index !== selectedShardFilter) {
@@ -271,10 +388,7 @@ export function LiveTerminalConsole({
 
       lines.forEach((ln, lIdx) => {
         const plain = stripAnsi(ln);
-        if (searchQuery.trim() && !plain.toLowerCase().includes(searchQuery.trim().toLowerCase())) {
-          return;
-        }
-        out.push({
+        rawOut.push({
           id: `${cIdx}-${lIdx}`,
           timestamp: ts,
           stream: chunk.stream,
@@ -285,8 +399,19 @@ export function LiveTerminalConsole({
       });
     });
 
-    return out;
-  }, [chunks, selectedShardFilter, streamFilter, searchQuery]);
+    const collapsed = showRawHtml
+      ? { rows: rawOut, collapsedBlocks: 0 }
+      : collapseHtmlErrorBlocks(rawOut, isZh);
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = q
+      ? collapsed.rows.filter((row) => row.plainLine.toLowerCase().includes(q))
+      : collapsed.rows;
+
+    return {
+      renderedLines: filtered,
+      collapsedHtmlBlocks: collapsed.collapsedBlocks,
+    };
+  }, [chunks, selectedShardFilter, streamFilter, searchQuery, isZh, showRawHtml]);
 
   useEffect(() => {
     if (!autoScroll || !viewportRef.current) return;
@@ -588,7 +713,27 @@ export function LiveTerminalConsole({
             </div>
           ) : (
             <div>
-              {renderedLines.map((line) => {
+              {!showAllLines && renderedLines.length > MAX_DOM_TAIL_LINES && (
+                <div className="mb-2 flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-[11px] bg-white/[0.04] border border-white/[0.08]">
+                  <span style={{ color: 'var(--code-muted)', fontFamily: 'var(--font-sans)' }}>
+                    {isZh
+                      ? `为节省内存，仅渲染最新 ${MAX_DOM_TAIL_LINES} 行（共 ${renderedLines.length} 行；搜索与导出包含全部）`
+                      : `Showing latest ${MAX_DOM_TAIL_LINES} of ${renderedLines.length} lines to keep memory low (search & export include all)`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowAllLines(true)}
+                    className="shrink-0 px-2 py-0.5 rounded bg-white/[0.08] hover:bg-white/[0.14] cursor-pointer text-[11px] font-medium"
+                    style={{ color: 'var(--code-fg)', fontFamily: 'var(--font-sans)' }}
+                  >
+                    {isZh ? '展开全部' : 'Show all'}
+                  </button>
+                </div>
+              )}
+              {(showAllLines || renderedLines.length <= MAX_DOM_TAIL_LINES
+                ? renderedLines
+                : renderedLines.slice(renderedLines.length - MAX_DOM_TAIL_LINES)
+              ).map((line) => {
                 const ansiSegments = parseAnsiText(line.rawLine);
                 const streamColor =
                   line.stream === 'stderr'
@@ -697,11 +842,34 @@ export function LiveTerminalConsole({
                 : 'Session stopped · showing saved output'}
           </span>
         </span>
-        {searchQuery.trim() && (
-          <span className="ch-num shrink-0">
-            {isZh ? `搜索：${searchQuery.trim()}` : `filter: ${searchQuery.trim()}`}
-          </span>
-        )}
+        <span className="inline-flex items-center gap-2 shrink-0">
+          {(collapsedHtmlBlocks > 0 || showRawHtml) && (
+            <button
+              type="button"
+              onClick={() => setShowRawHtml((v) => !v)}
+              className="ch-num px-1.5 py-0.5 rounded hover:bg-white/[0.08] cursor-pointer transition-colors"
+              style={{ color: '#fcd34d' }}
+              title={
+                isZh
+                  ? '切换是否折叠 Google 503/502 等原始 HTML 错误页'
+                  : 'Toggle collapsing raw upstream HTML error pages'
+              }
+            >
+              {showRawHtml
+                ? isZh
+                  ? '重新折叠 HTML 报错'
+                  : 'Collapse HTML errors'
+                : isZh
+                  ? `已折叠 ${collapsedHtmlBlocks} 处 HTML 报错（查看原文）`
+                  : `Collapsed ${collapsedHtmlBlocks} HTML error(s) (show raw)`}
+            </button>
+          )}
+          {searchQuery.trim() && (
+            <span className="ch-num shrink-0">
+              {isZh ? `搜索：${searchQuery.trim()}` : `filter: ${searchQuery.trim()}`}
+            </span>
+          )}
+        </span>
       </div>
     </div>
   );

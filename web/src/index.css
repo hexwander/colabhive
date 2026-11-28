@@ -952,6 +952,7 @@
   }
 
   .ui-dot {
+    position: relative;
     display: inline-block;
     width: 6px;
     height: 6px;
@@ -960,7 +961,14 @@
     background-color: var(--tone-solid);
   }
 
-  .ui-dot-pulse {
+  .ui-dot-pulse::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: 9999px;
+    background-color: var(--tone-solid);
+    pointer-events: none;
+    will-change: transform, opacity;
     animation: ui-dot-ring 2.6s cubic-bezier(0.4, 0, 0.6, 1) infinite;
   }
 
@@ -987,19 +995,19 @@
   .ui-progress-shimmer::after {
     content: "";
     position: absolute;
-    inset: 0;
+    inset-block: 0;
+    left: 0;
+    width: 55%;
     border-radius: inherit;
     pointer-events: none;
     background-image: linear-gradient(
       100deg,
       transparent 0%,
-      transparent 36%,
       var(--shimmer-sheen) 50%,
-      transparent 64%,
       transparent 100%
     );
-    background-size: 200% 100%;
-    animation: ui-shimmer 2.8s linear infinite;
+    will-change: transform;
+    animation: ui-shimmer-slide 2.8s linear infinite;
   }
 
   /* --- Brand / Onboarding Icon Badge (Obsidian Ink) ----------------------- */
@@ -1296,15 +1304,28 @@
   }
 }
 
-@keyframes ui-dot-ring {
+@keyframes ui-shimmer-slide {
   0% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--tone-solid) 48%, transparent);
-  }
-  70% {
-    box-shadow: 0 0 0 6px color-mix(in srgb, var(--tone-solid) 0%, transparent);
+    transform: translateX(-120%);
   }
   100% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--tone-solid) 0%, transparent);
+    transform: translateX(260%);
+  }
+}
+
+/* Pure GPU-composited pulse ring (transform + opacity only — zero 60fps box-shadow repaints!) */
+@keyframes ui-dot-ring {
+  0% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  70% {
+    transform: scale(2.8);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.8);
+    opacity: 0;
   }
 }
 
@@ -1412,48 +1433,46 @@ a.ch-surface-2:hover {
   background-color: var(--neutral-soft);
 }
 
-@keyframes ch-pulse-ring {
-  0% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--emerald) 45%, transparent);
-  }
-  70% {
-    box-shadow: 0 0 0 6px color-mix(in srgb, var(--emerald) 0%, transparent);
-  }
-  100% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--emerald) 0%, transparent);
-  }
-}
-
-@keyframes ch-amber-ring {
-  0% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--coral) 45%, transparent);
-  }
-  70% {
-    box-shadow: 0 0 0 6px color-mix(in srgb, var(--coral) 0%, transparent);
-  }
-  100% {
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--coral) 0%, transparent);
-  }
-}
-
 .ch-live-dot {
+  position: relative;
   display: inline-block;
   width: 6px;
   height: 6px;
   flex-shrink: 0;
   border-radius: 9999px;
   background-color: var(--emerald);
-  animation: ch-pulse-ring 2.6s infinite cubic-bezier(0.4, 0, 0.6, 1);
+}
+
+.ch-live-dot::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  background-color: var(--emerald);
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: ui-dot-ring 2.6s infinite cubic-bezier(0.4, 0, 0.6, 1);
 }
 
 .ch-burn-dot {
+  position: relative;
   display: inline-block;
   width: 6px;
   height: 6px;
   flex-shrink: 0;
   border-radius: 9999px;
   background-color: var(--coral);
-  animation: ch-amber-ring 2.6s infinite cubic-bezier(0.4, 0, 0.6, 1);
+}
+
+.ch-burn-dot::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  background-color: var(--coral);
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: ui-dot-ring 2.6s infinite cubic-bezier(0.4, 0, 0.6, 1);
 }
 
 @keyframes ch-reveal-up {
@@ -1469,6 +1488,71 @@ a.ch-surface-2:hover {
 
 .ch-reveal {
   animation: ch-reveal-up 300ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+@keyframes ui-probe-sweep {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+.ui-probe-track {
+  position: relative;
+  overflow: hidden;
+  border-radius: 9999px;
+  background-color: var(--quota-track);
+}
+
+.ui-probe-sweep-bar {
+  position: absolute;
+  inset-block: 0;
+  left: 0;
+  width: 42%;
+  border-radius: 9999px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--sky) 50%,
+    transparent 100%
+  );
+  animation: ui-probe-sweep 1.55s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+/* Poker-hand / Wallet stacked Grab Queue card deck animations */
+@keyframes ui-deck-deal {
+  0% {
+    opacity: 0.72;
+    transform: translateY(-10px) scale(0.975);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.ui-deck-front {
+  animation: ui-deck-deal 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.ui-deck-peek {
+  transform: translate3d(var(--deck-x, 0px), 0px, 0) scale(var(--deck-scale, 1))
+    rotate(var(--deck-rot, 0deg));
+  transform-origin: center top;
+  transition:
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 220ms ease,
+    border-color 180ms ease,
+    opacity 200ms ease;
+}
+
+.ui-deck-peek:hover,
+.ui-deck-peek:focus-visible {
+  transform: translate3d(var(--deck-x, 0px), -5px, 0) scale(calc(var(--deck-scale, 1) + 0.012))
+    rotate(0deg);
+  box-shadow: var(--shadow-card-hover);
 }
 
 /* ----------------------------------------------------------------------------
@@ -1489,6 +1573,13 @@ html[data-theme-switching] *,
 html[data-theme-switching] *::before,
 html[data-theme-switching] *::after {
   transition: none !important;
+}
+
+/* Pause all infinite CSS animations immediately when window/tab is hidden or minimized to tray */
+html[data-page-hidden="true"] *,
+html[data-page-hidden="true"] *::before,
+html[data-page-hidden="true"] *::after {
+  animation-play-state: paused !important;
 }
 
 @media (prefers-reduced-motion: reduce) {

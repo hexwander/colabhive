@@ -4,18 +4,13 @@
  */
 
 import type { AcceleratorType, RoutingStrategy } from './index';
+import type { ProviderAccountMeta, ProviderType } from './v12';
 
 // ============================================================================
-// Compute Provider Identity (Google Colab)
+// Compute Provider Identity (re-exported from v12.ts for compatibility)
 // ============================================================================
 
-export type ProviderType = 'colab';
-
-export interface ProviderAccountMeta {
-  username?: string;
-  preferred_region?: string;
-  default_gpu_name?: string;
-}
+export type { ProviderAccountMeta, ProviderType };
 
 // ============================================================================
 // Pillar 1: Private AI Chat & Zero-Tunnel Local `/v1` + Ollama Gateway
@@ -64,6 +59,9 @@ export interface LLMGatewayStatus {
   account_label?: string;
   provider?: ProviderType;
   assigned_gpu?: AcceleratorType;
+  gpu_indices?: number[];
+  hourly_cost_usd?: number;
+  remote_gpu_name?: string;
   free_tier_active: boolean;
   auto_failover: boolean;
   failover_count: number;
@@ -79,16 +77,25 @@ export interface LLMGatewayStatus {
   last_active_at?: string;
   error_message?: string;
   deploy_logs?: string[];
+  reused_session?: boolean;
+  lease_id?: string;
 }
 
 export interface LLMStartRequest {
   model_id: string;
+  session_id?: string;
   preferred_gpu?: AcceleratorType;
   account_id?: string;
   strategy?: RoutingStrategy;
   engine?: LLMEngineType;
   auto_failover?: boolean;
   idle_auto_stop_min?: number;
+  // v1.2 Multi-Provider & Hybrid Cloud Failover controls
+  provider?: ProviderType;
+  gpu_count?: number;
+  gpu_indices?: number[];
+  max_price_usd_hr?: number;
+  allow_external_fallback?: boolean;
 }
 
 // ============================================================================
@@ -204,6 +211,9 @@ export interface AppInstance {
   account_label?: string;
   provider?: ProviderType;
   assigned_gpu?: AcceleratorType;
+  gpu_indices?: number[];
+  hourly_cost_usd?: number;
+  remote_gpu_name?: string;
   free_tier_active: boolean;
   remote_port: number;
   local_port?: number;
@@ -226,6 +236,9 @@ export interface AppInstance {
   launch_mode?: 'headless' | 'native_webui';
   error_message?: string;
   deploy_logs?: string[];
+  reused_session?: boolean;
+  launch_op_id?: string;
+  lease_id?: string;
   started_at: string;
   last_active_at: string;
 }
@@ -233,6 +246,8 @@ export interface AppInstance {
 export interface AppLaunchRequest {
   template_id: string;
   name?: string;
+  session_id?: string;
+  launch_op_id?: string;
   preferred_gpu?: AcceleratorType;
   account_id?: string;
   strategy?: RoutingStrategy;
@@ -248,6 +263,12 @@ export interface AppLaunchRequest {
   auto_fallback?: boolean;
   queue_retry_enabled?: boolean;
   queue_max_wait_sec?: number;
+  // v1.2 Multi-Provider & Hybrid Cloud Failover controls
+  provider?: ProviderType;
+  gpu_count?: number;
+  gpu_indices?: number[];
+  max_price_usd_hr?: number;
+  allow_external_fallback?: boolean;
 }
 
 // ============================================================================

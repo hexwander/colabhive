@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/colabhive/colabhive/internal/models"
+	"github.com/colabhive/colabhive/internal/runtime"
 )
 
 const maxGatewayRequestBodyBytes = 16 << 20 // 16 MiB cap on chat payloads
@@ -107,7 +108,9 @@ func (h *httpHandler) handleStop(w http.ResponseWriter, r *http.Request) {
 		writeControlError(w, http.StatusServiceUnavailable, "LLM gateway service is not initialized")
 		return
 	}
-	st, err := h.svc.Stop(r.Context())
+	releaseGPU := strings.EqualFold(r.URL.Query().Get("release_gpu"), "true")
+	expectedSessionID := strings.TrimSpace(r.URL.Query().Get("session_id"))
+	st, err := h.svc.StopWithExpectedSession(r.Context(), releaseGPU, expectedSessionID)
 	if err != nil {
 		writeControlError(w, classifyGatewayHTTPStatus(err), err.Error())
 		return
@@ -2045,6 +2048,14 @@ func classifyGatewayHTTPStatus(err error) int {
 		return http.StatusOK
 	}
 	if errors.Is(err, ErrModelMismatch) {
+		return http.StatusConflict
+	}
+	if errors.Is(err, models.ErrSessionNotFound) {
+		return http.StatusNotFound
+	}
+	var locked *runtime.SessionLockedError
+	if errors.As(err, &locked) || errors.Is(err, models.ErrSessionBusy) || errors.Is(err, models.ErrSessionNotReusable) ||
+		errors.Is(err, models.ErrSessionCleanupPending) || errors.Is(err, models.ErrSessionLeaseMismatch) {
 		return http.StatusConflict
 	}
 	if errors.Is(err, ErrNoAccountsAvailable) || errors.Is(err, ErrGatewayStopped) {

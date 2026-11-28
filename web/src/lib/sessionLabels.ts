@@ -48,7 +48,11 @@ const KNOWN_LLM_SLUG_LABELS: Record<string, FriendlyModelLabel> = {
   },
 };
 
-export function isLLMGatewaySession(sess: Pick<RuntimeSession, 'name'> | null | undefined): boolean {
+export function isLLMGatewaySession(
+  sess: (Pick<RuntimeSession, 'name'> & Partial<Pick<RuntimeSession, 'lease_holder'>>) | null | undefined,
+): boolean {
+  const holder = (sess?.lease_holder || '').trim().toLowerCase();
+  if (holder === 'llmgw') return true;
   const name = (sess?.name || '').trim().toLowerCase();
   return name.startsWith('llmgw-');
 }
@@ -84,7 +88,11 @@ export interface FriendlySessionDisplay {
 }
 
 export function getFriendlySessionDisplay(
-  sess: Pick<RuntimeSession, 'id' | 'name' | 'notebook_name'> | null | undefined,
+  sess:
+    | (Pick<RuntimeSession, 'id' | 'name' | 'notebook_name'> &
+        Partial<Pick<RuntimeSession, 'lease_holder'>>)
+    | null
+    | undefined,
   zh: boolean,
 ): FriendlySessionDisplay {
   const rawName = (sess?.name || sess?.id || '').trim();
@@ -99,9 +107,16 @@ export function getFriendlySessionDisplay(
     };
   }
 
+  const hasLlmgwPrefix = rawName.toLowerCase().startsWith('llmgw-');
   const slug = rawName.toLowerCase().replace(/^llmgw-/, '');
   const known = KNOWN_LLM_SLUG_LABELS[slug];
-  const modelTitle = known ? (zh ? known.zh : known.en) : prettifyModelSlug(slug);
+  const modelTitle = known
+    ? zh
+      ? known.zh
+      : known.en
+    : hasLlmgwPrefix
+      ? prettifyModelSlug(slug)
+      : rawName || 'Cloud LLM';
 
   return {
     isLLM: true,

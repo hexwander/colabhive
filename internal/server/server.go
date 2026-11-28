@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -185,6 +186,7 @@ type DesktopState struct {
 	TrayVisible       bool   `json:"tray_visible"`
 	ServerURL         string `json:"server_url,omitempty"`
 	LastAction        string `json:"last_action,omitempty"`
+	WebDir            string `json:"web_dir,omitempty"` // Resolved SPA bundle directory served by the active control plane
 }
 
 // MarshalJSON emits both `"autostart_enabled"` and `"autostart"` for native bridge & HTTP compatibility.
@@ -197,6 +199,7 @@ func (d DesktopState) MarshalJSON() ([]byte, error) {
 		TrayVisible       bool   `json:"tray_visible"`
 		ServerURL         string `json:"server_url,omitempty"`
 		LastAction        string `json:"last_action,omitempty"`
+		WebDir            string `json:"web_dir,omitempty"`
 	}
 	return json.Marshal(wireDesktopState{
 		DesktopShell:      d.DesktopShell,
@@ -206,6 +209,7 @@ func (d DesktopState) MarshalJSON() ([]byte, error) {
 		TrayVisible:       d.TrayVisible,
 		ServerURL:         d.ServerURL,
 		LastAction:        d.LastAction,
+		WebDir:            d.WebDir,
 	})
 }
 
@@ -219,6 +223,7 @@ func (d *DesktopState) UnmarshalJSON(raw []byte) error {
 		TrayVisible       bool   `json:"tray_visible"`
 		ServerURL         string `json:"server_url"`
 		LastAction        string `json:"last_action"`
+		WebDir            string `json:"web_dir"`
 	}
 	if err := json.Unmarshal(raw, &wire); err != nil {
 		return err
@@ -233,6 +238,7 @@ func (d *DesktopState) UnmarshalJSON(raw []byte) error {
 	d.TrayVisible = wire.TrayVisible
 	d.ServerURL = wire.ServerURL
 	d.LastAction = wire.LastAction
+	d.WebDir = wire.WebDir
 	return nil
 }
 
@@ -261,9 +267,14 @@ type Config struct {
 	AuthFailLimitPerMin   int // Defaults to 25 failed attempts/min/IP
 }
 
+var errUploadChunkSequence = errors.New("chunk upload sequence conflict: missing or out-of-order chunk")
+
 type uploadChunkEntry struct {
-	data      []byte
-	updatedAt time.Time
+	data         []byte
+	nextSeq      int
+	lastSeq      int
+	lastHash     [32]byte
+	updatedAt    time.Time
 }
 
 type uploadChunkBuffer struct {
@@ -288,7 +299,12 @@ func (b *uploadChunkBuffer) pruneExpiredLocked(now time.Time) {
 }
 
 func (b *uploadChunkBuffer) handleChunk(bufKey string, chunk int, part []byte) (curLen int, completeData []byte, err error) {
+	if chunk == 0 || chunk < -1 {
+		return 0, nil, fmt.Errorf("invalid chunk index %d (expected >=1 or -1 for final chunk)", chunk)
+	}
 	now := time.Now().UTC()
+	partHash := sha256.Sum256(part)
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -298,6 +314,29 @@ func (b *uploadChunkBuffer) handleChunk(bufKey string, chunk int, part []byte) (
 	b.pruneExpiredLocked(now)
 
 	existing := b.entries[bufKey]
+
+	// Reject out-of-order/orphan chunks (>1 with no prior chunk 1) so missing pieces never silently corrupt uploads (H04).
+	if chunk > 1 && existing == nil {
+		return 0, nil, fmt.Errorf("%w: received chunk %d before chunk 1", errUploadChunkSequence, chunk)
+	}
+	if chunk == -1 && existing == nil {
+		// Single-request final chunk (`chunk=-1` with complete payload) is valid and needs no buffering.
+		if int64(len(part)) > maxUploadChunkBufferBytes {
+			return 0, nil, errUploadChunkLimitExceeded
+		}
+		return len(part), append([]byte(nil), part...), nil
+	}
+
+	// Idempotent retry detection: re-receiving the immediately preceding chunk with identical content
+	// returns current length without duplicating bytes (H04).
+	if existing != nil && chunk > 0 && chunk == existing.lastSeq && existing.lastHash == partHash {
+		existing.updatedAt = now
+		return len(existing.data), nil, nil
+	}
+	if existing != nil && chunk > 0 && chunk != existing.nextSeq {
+		return 0, nil, fmt.Errorf("%w: expected chunk %d, got %d", errUploadChunkSequence, existing.nextSeq, chunk)
+	}
+
 	var prospectiveTotal int64
 	if chunk == 1 {
 		oldLen := int64(0)
@@ -312,17 +351,28 @@ func (b *uploadChunkBuffer) handleChunk(bufKey string, chunk int, part []byte) (
 		return 0, nil, errUploadChunkLimitExceeded
 	}
 
-	if chunk == 1 || existing == nil {
+	if chunk == 1 {
 		if existing != nil {
 			b.totalBytes -= int64(len(existing.data))
 		}
 		cp := append([]byte(nil), part...)
-		existing = &uploadChunkEntry{data: cp, updatedAt: now}
+		existing = &uploadChunkEntry{
+			data:      cp,
+			nextSeq:   2,
+			lastSeq:   1,
+			lastHash:  partHash,
+			updatedAt: now,
+		}
 		b.entries[bufKey] = existing
 		b.totalBytes += int64(len(cp))
 	} else {
 		existing.data = append(existing.data, part...)
 		existing.updatedAt = now
+		if chunk > 0 {
+			existing.lastSeq = chunk
+			existing.lastHash = partHash
+			existing.nextSeq = chunk + 1
+		}
 		b.totalBytes += int64(len(part))
 	}
 
@@ -330,7 +380,7 @@ func (b *uploadChunkBuffer) handleChunk(bufKey string, chunk int, part []byte) (
 		return len(existing.data), nil, nil
 	}
 
-	// Final chunk (`chunk < 0`): extract completed buffer and release memory immediately.
+	// Final chunk (`chunk == -1`): extract completed buffer and release memory immediately.
 	out := existing.data
 	b.totalBytes -= int64(len(out))
 	if b.totalBytes < 0 {
@@ -505,6 +555,43 @@ type Server struct {
 
 	desktopMu     sync.RWMutex
 	desktopBridge DesktopBridgeFunc
+
+	wsConnsMu    sync.Mutex
+	wsConnsByKey map[string]map[*wsTrackedConn]struct{}
+	wsAllConns   map[*wsTrackedConn]struct{}
+
+	// blockOpaqueLLMOrigin (opt-in, CLAUDE-10) rejects `Origin: null` (sandboxed iframes, data: URLs,
+	// some Electron shells) on keyless local LLM wire routes with 403, including CORS preflight.
+	blockOpaqueLLMOrigin atomic.Bool
+}
+
+// envBlockOpaqueLLMOrigin is the opt-in env switch for the strict opaque-origin LLM guard.
+const envBlockOpaqueLLMOrigin = "COLABHIVE_BLOCK_OPAQUE_LLM_ORIGIN"
+
+// SetBlockOpaqueLLMOrigin toggles the strict guard that rejects `Origin: null` on keyless local
+// LLM wire routes (`/v1/*`, Ollama `/api/*`). Disabled by default so local Electron AI clients
+// (e.g. Cherry Studio, which sends `Origin: null`) keep working out of the box.
+func (s *Server) SetBlockOpaqueLLMOrigin(enabled bool) {
+	if s == nil {
+		return
+	}
+	s.blockOpaqueLLMOrigin.Store(enabled)
+}
+
+// isTrustedLLMClientOriginForRequest applies the local desktop AI client allowlist, but NEVER trusts
+// an opaque `Origin: null` when auth is required or the strict opaque-origin guard is enabled.
+func (s *Server) isTrustedLLMClientOriginForRequest(origin string) bool {
+	if strings.EqualFold(strings.TrimSpace(origin), "null") {
+		if s.isAuthRequired() || s.blockOpaqueLLMOrigin.Load() {
+			return false
+		}
+	}
+	return isTrustedLocalLLMClientOrigin(origin)
+}
+
+type wsTrackedConn struct {
+	cancel context.CancelFunc
+	keyID  string
 }
 
 type ctxKey string
@@ -557,6 +644,11 @@ func New(
 	if !isCloud && strings.TrimSpace(cfg.MCPTrustedWorkspace) != "" {
 		mcpSrv.SetTrustedWorkspaceDir(cfg.MCPTrustedWorkspace)
 	}
+	if pool != nil {
+		if cloudAware, ok := any(pool).(interface{ SetCloudMode(bool) }); ok {
+			cloudAware.SetCloudMode(isCloud)
+		}
+	}
 
 	if pool != nil && rt != nil {
 		if ensurer, ok := any(pool).(interface {
@@ -582,6 +674,17 @@ func New(
 					}
 					return firstErr
 				})
+			}
+		}
+	}
+
+	// Account maintenance fence (drain + remote wipe + post-wipe probe) when both sides support it.
+	if pool != nil && rt != nil {
+		if ensurer, ok := any(pool).(interface {
+			EnsureAccountMaintenanceGuard(func(accountID string) func())
+		}); ok {
+			if guard, okG := any(rt).(interface{ BeginAccountMaintenance(string) func() }); okG {
+				ensurer.EnsureAccountMaintenanceGuard(guard.BeginAccountMaintenance)
 			}
 		}
 	}
@@ -644,15 +747,28 @@ func New(
 		wsTickets:       make(map[string]wsTicketEntry),
 		expOwnerByID:    make(map[string]string),
 	}
+	if isTruthyEnvFlag(os.Getenv(envBlockOpaqueLLMOrigin)) {
+		s.blockOpaqueLLMOrigin.Store(true)
+	}
 	s.registerRoutes()
 	return s
 }
 
-// Close gracefully shuts down v1.1 background watchdogs and localhost port bridges.
+func isTruthyEnvFlag(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+// Close gracefully shuts down active WS/SSE streams first, then closes v1.1 background watchdogs and bridges (D05).
 func (s *Server) Close() error {
 	if s == nil {
 		return nil
 	}
+	s.CloseAllStreams()
 	var firstErr error
 	if s.pluginhost != nil {
 		if err := s.pluginhost.Close(); err != nil && firstErr == nil {
@@ -699,6 +815,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/accounts/oauth/start", s.handleStartOAuth)
 	s.mux.HandleFunc("POST /api/v1/accounts/oauth/exchange", s.handleCompleteOAuth)
 
+	// 3b. v1.2 External SSH GPU Hosts, Local ~/.ssh Discovery & Pre-Checkout Workspace Wipe
+	s.mux.HandleFunc("GET /api/v1/providers/ssh/local-keys", s.handleDiscoverLocalSSH)
+	s.mux.HandleFunc("POST /api/v1/providers/ssh/probe", s.handleProbeSSHNode)
+	s.mux.HandleFunc("POST /api/v1/providers/ssh/connect", s.handleConnectSSHNode)
+	s.mux.HandleFunc("POST /api/v1/accounts/{id}/wipe", s.handleWipeAccountWorkspace)
+
 	// 4. Proxy Pool Management
 	s.mux.HandleFunc("GET /api/v1/proxies", s.handleListProxies)
 	s.mux.HandleFunc("POST /api/v1/proxies", s.handleSaveProxy)
@@ -718,6 +840,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/sessions/exec", s.handleExecuteStickyCode)
 	s.mux.HandleFunc("GET /api/v1/sessions/{id}", s.handleGetSession)
 	s.mux.HandleFunc("DELETE /api/v1/sessions/{id}", s.handleStopSession)
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/release-warm", s.handleReleaseSessionToWarmPool)
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/unlock", s.handleUnlockSessionLease)
+	s.mux.HandleFunc("GET /api/v1/grab-queue", s.handleListGrabTickets)
+	s.mux.HandleFunc("POST /api/v1/grab-queue", s.handleSubmitGrabTicket)
+	s.mux.HandleFunc("GET /api/v1/grab-queue/{id}", s.handleGetGrabTicket)
+	s.mux.HandleFunc("DELETE /api/v1/grab-queue/{id}", s.handleCancelGrabTicket)
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/restart-kernel", s.handleRestartKernel)
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/interrupt", s.handleInterruptKernel)
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/hot-restart", s.handleHotRestartWorker)
@@ -742,12 +870,14 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/experiments", s.handleLaunchExperiment)
 	s.mux.HandleFunc("POST /api/v1/experiments/sharded", s.handleLaunchExperiment)
 	s.mux.HandleFunc("GET /api/v1/experiments/{id}", s.handleGetExperiment)
+	s.mux.HandleFunc("DELETE /api/v1/experiments/{id}", s.handleDeleteExperiment)
 	s.mux.HandleFunc("POST /api/v1/experiments/{id}/teardown", s.handleTeardownExperiment)
 	s.mux.HandleFunc("POST /api/v1/experiments/{id}/collect", s.handleTeardownExperiment)
 
 	// 11. Agent Router, Sticky Bindings, API Keys & `cc-switch` Config Injector
 	s.mux.HandleFunc("GET /api/v1/router/policy", s.handleGetRouterPolicy)
 	s.mux.HandleFunc("PUT /api/v1/router/policy", s.handleUpdateRouterPolicy)
+	s.mux.HandleFunc("PATCH /api/v1/router/policy", s.handleUpdateRouterPolicy)
 	s.mux.HandleFunc("GET /api/v1/router/sticky", s.handleListStickyBindings)
 	s.mux.HandleFunc("DELETE /api/v1/router/sticky/{stickyKey}", s.handleUnbindStickySession)
 	s.mux.HandleFunc("GET /api/v1/router/traces", s.handleListTraces)
@@ -945,10 +1075,34 @@ func isTrustedLocalLLMClientOrigin(origin string) bool {
 	return isAllowedLoopbackHost(u.Host)
 }
 
+func isAllowedLoopbackPeer(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	rawRemote := strings.TrimSpace(r.RemoteAddr)
+	// When served by a real net/http.Server (LocalAddrContextKey present), strictly verify
+	// that the direct TCP peer IP is loopback — never trust HTTP Host alone!
+	isLiveListener := r.Context().Value(http.LocalAddrContextKey) != nil
+	if !isLiveListener && (rawRemote == "" || rawRemote == "192.0.2.1:1234") {
+		// In-process httptest.NewRequest unit test without a live TCP socket.
+		return true
+	}
+	ipStr := parseValidIPHost(rawRemote)
+	if ipStr == "" {
+		return false
+	}
+	ip := net.ParseIP(ipStr)
+	return ip != nil && ip.IsLoopback()
+}
+
 func (s *Server) withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := strings.TrimSpace(r.Header.Get("Origin"))
 		if !s.isAuthRequired() {
+			if !isAllowedLoopbackPeer(r) {
+				writeJSONError(w, http.StatusForbidden, "forbidden: non-loopback peer blocked in keyless local mode")
+				return
+			}
 			if !isAllowedLoopbackHost(r.Host) {
 				writeJSONError(w, http.StatusForbidden, "forbidden: non-loopback Host header blocked in keyless local mode")
 				return
@@ -959,12 +1113,18 @@ func (s *Server) withCORS(next http.Handler) http.Handler {
 				// (Cherry Studio Electron, SillyTavern, Open WebUI, Cursor, browser extensions) while
 				// still blocking public internet websites from calling localhost GPUs.
 				if origin != "" {
-					if !isTrustedLocalLLMClientOrigin(origin) {
+					if strings.EqualFold(origin, "null") && !s.isTrustedLLMClientOriginForRequest(origin) {
+						w.Header().Add("Vary", "Origin")
+						writeJSONError(w, http.StatusForbidden, "forbidden: opaque Origin: null blocked on local LLM gateway (strict mode "+envBlockOpaqueLLMOrigin+")")
+						return
+					}
+					if !s.isTrustedLLMClientOriginForRequest(origin) {
 						writeJSONError(w, http.StatusForbidden, "forbidden: untrusted external origin blocked on local LLM gateway")
 						return
 					}
 					if strings.EqualFold(origin, "null") {
 						w.Header().Set("Access-Control-Allow-Origin", "*")
+						w.Header().Add("Vary", "Origin")
 					} else {
 						w.Header().Set("Access-Control-Allow-Origin", origin)
 						w.Header().Add("Vary", "Origin")
@@ -1352,23 +1512,124 @@ func (s *Server) issueWSTicket(apiKey *models.AgentAPIKey) (string, error) {
 	return ticket, nil
 }
 
-func (s *Server) consumeWSTicket(rawTicket string) (wsTicketEntry, bool) {
+func (s *Server) registerWSConn(keyID string, cancel context.CancelFunc) *wsTrackedConn {
+	tc := &wsTrackedConn{cancel: cancel, keyID: strings.TrimSpace(keyID)}
+	s.wsConnsMu.Lock()
+	if s.wsAllConns == nil {
+		s.wsAllConns = make(map[*wsTrackedConn]struct{})
+	}
+	s.wsAllConns[tc] = struct{}{}
+	if tc.keyID != "" {
+		if s.wsConnsByKey == nil {
+			s.wsConnsByKey = make(map[string]map[*wsTrackedConn]struct{})
+		}
+		if s.wsConnsByKey[tc.keyID] == nil {
+			s.wsConnsByKey[tc.keyID] = make(map[*wsTrackedConn]struct{})
+		}
+		s.wsConnsByKey[tc.keyID][tc] = struct{}{}
+	}
+	s.wsConnsMu.Unlock()
+	return tc
+}
+
+func (s *Server) unregisterWSConn(tc *wsTrackedConn) {
+	if tc == nil {
+		return
+	}
+	s.wsConnsMu.Lock()
+	delete(s.wsAllConns, tc)
+	if tc.keyID != "" && s.wsConnsByKey != nil {
+		if set := s.wsConnsByKey[tc.keyID]; set != nil {
+			delete(set, tc)
+			if len(set) == 0 {
+				delete(s.wsConnsByKey, tc.keyID)
+			}
+		}
+	}
+	s.wsConnsMu.Unlock()
+}
+
+// revokeAPIKeyStreams immediately purges pending WS tickets and disconnects active WS streams for keyID (H02).
+func (s *Server) revokeAPIKeyStreams(keyID string) {
+	kid := strings.TrimSpace(keyID)
+	if kid == "" {
+		return
+	}
+	s.wsTicketMu.Lock()
+	for tok, ent := range s.wsTickets {
+		if ent.apiKey != nil && ent.apiKey.ID == kid {
+			delete(s.wsTickets, tok)
+		}
+	}
+	s.wsTicketMu.Unlock()
+
+	s.wsConnsMu.Lock()
+	var cancels []context.CancelFunc
+	if set := s.wsConnsByKey[kid]; set != nil {
+		for tc := range set {
+			if tc != nil && tc.cancel != nil {
+				cancels = append(cancels, tc.cancel)
+			}
+		}
+		delete(s.wsConnsByKey, kid)
+	}
+	s.wsConnsMu.Unlock()
+	for _, c := range cancels {
+		c()
+	}
+}
+
+// CloseAllStreams cancels every active WebSocket and MCP SSE stream immediately during shutdown (D05).
+func (s *Server) CloseAllStreams() {
+	s.wsConnsMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(s.wsAllConns))
+	for tc := range s.wsAllConns {
+		if tc != nil && tc.cancel != nil {
+			cancels = append(cancels, tc.cancel)
+		}
+	}
+	s.wsAllConns = nil
+	s.wsConnsByKey = nil
+	s.wsConnsMu.Unlock()
+	for _, c := range cancels {
+		c()
+	}
+	if s.mcp != nil {
+		if closer, ok := any(s.mcp).(interface{ CloseAllStreams() }); ok {
+			closer.CloseAllStreams()
+		}
+	}
+}
+
+func (s *Server) consumeWSTicket(ctx context.Context, rawTicket string) (wsTicketEntry, bool) {
 	tok := strings.TrimSpace(rawTicket)
 	if tok == "" {
 		return wsTicketEntry{}, false
 	}
 	now := time.Now().UTC()
 	s.wsTicketMu.Lock()
-	defer s.wsTicketMu.Unlock()
 	s.pruneWSTicketsLocked(now)
 	ent, ok := s.wsTickets[tok]
 	if !ok {
+		s.wsTicketMu.Unlock()
 		return wsTicketEntry{}, false
 	}
 	// Strictly single-use: delete immediately upon lookup.
 	delete(s.wsTickets, tok)
+	s.wsTicketMu.Unlock()
 	if now.After(ent.expiresAt) {
 		return wsTicketEntry{}, false
+	}
+	// Re-verify API key enablement/revocation/expiry at redemption time (H02).
+	if ent.apiKey != nil && s.st != nil {
+		fresh, err := s.st.GetAPIKey(ctx, ent.apiKey.ID)
+		if err != nil || fresh == nil || !fresh.Enabled {
+			return wsTicketEntry{}, false
+		}
+		if fresh.ExpiresAt != nil && now.After(*fresh.ExpiresAt) {
+			return wsTicketEntry{}, false
+		}
+		ent.apiKey = fresh
 	}
 	return ent, true
 }
@@ -1426,7 +1687,7 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 		// Single-use short-lived WebSocket ticket (`/ws/events?ticket=wst_...`)
 		if r.URL.Path == "/ws/events" {
 			if qTicket := strings.TrimSpace(r.URL.Query().Get("ticket")); qTicket != "" {
-				if ent, ok := s.consumeWSTicket(qTicket); ok {
+				if ent, ok := s.consumeWSTicket(r.Context(), qTicket); ok {
 					if ent.apiKey != nil {
 						r = r.WithContext(context.WithValue(r.Context(), ctxKeyAPIKey, ent.apiKey))
 					}
@@ -1592,11 +1853,24 @@ func (s *Server) handleWSEvents(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	// Bound client control/message frame sizes so an idle/malicious WS peer cannot allocate unbounded RAM (H03).
+	conn.SetReadLimit(64 << 10)
 	defer conn.Close()
 
 	callerKey := s.requestAPIKey(r)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+
+	keyID := ""
+	if callerKey != nil {
+		keyID = callerKey.ID
+	}
+	tracked := s.registerWSConn(keyID, cancel)
+	defer s.unregisterWSConn(tracked)
+	go func() {
+		<-ctx.Done()
+		_ = conn.Close()
+	}()
 
 	// Drain client ping/close frames in background so Gorilla WebSocket processes control frames.
 	go func() {

@@ -12,30 +12,41 @@ import (
 	"time"
 
 	"github.com/colabhive/colabhive/internal/models"
+	"github.com/colabhive/colabhive/internal/runtime"
 )
 
 type persistedAppInstance struct {
-	ID                 string                 `json:"id"`
-	TemplateID         string                 `json:"template_id"`
-	Name               string                 `json:"name,omitempty"`
-	NameZh             string                 `json:"name_zh,omitempty"`
-	SessionID          string                 `json:"session_id"`
-	RemotePort         int                    `json:"remote_port,omitempty"`
-	PreferredLocalPort int                    `json:"preferred_local_port,omitempty"`
-	IdleAutoStopMin    int                    `json:"idle_auto_stop_min,omitempty"`
-	AutoResumeEnabled  bool                   `json:"auto_resume_enabled"`
-	SelectedModelID    string                 `json:"selected_model_id,omitempty"`
-	SelectedModelName  string                 `json:"selected_model_name,omitempty"`
-	ModelDownloadURL   string                 `json:"model_download_url,omitempty"`
-	CheckpointDir      string                 `json:"checkpoint_dir,omitempty"`
-	CustomRepoURL      string                 `json:"custom_repo_url,omitempty"`
-	CustomCommand      string                 `json:"custom_command,omitempty"`
-	AccountSelector    string                 `json:"account_selector,omitempty"`
-	PreferredGPU       models.AcceleratorType `json:"preferred_gpu,omitempty"`
-	ExplicitGPU        bool                   `json:"explicit_gpu,omitempty"`
-	LaunchMode         string                 `json:"launch_mode,omitempty"`
-	Deploying          bool                   `json:"deploying,omitempty"`
-	StartedAt          time.Time              `json:"started_at"`
+	runtime.AttachSessionResult
+	ReusedSession         bool                   `json:"reused_session,omitempty"`
+	LaunchOpID            string                 `json:"launch_op_id,omitempty"`
+	BootID                string                 `json:"boot_id,omitempty"`
+	CleanupPending        bool                   `json:"cleanup_pending,omitempty"`
+	ID                    string                 `json:"id"`
+	TemplateID            string                 `json:"template_id"`
+	Name                  string                 `json:"name,omitempty"`
+	NameZh                string                 `json:"name_zh,omitempty"`
+	SessionID             string                 `json:"session_id"`
+	RemotePort            int                    `json:"remote_port,omitempty"`
+	PreferredLocalPort    int                    `json:"preferred_local_port,omitempty"`
+	IdleAutoStopMin       int                    `json:"idle_auto_stop_min,omitempty"`
+	AutoResumeEnabled     bool                   `json:"auto_resume_enabled"`
+	SelectedModelID       string                 `json:"selected_model_id,omitempty"`
+	SelectedModelName     string                 `json:"selected_model_name,omitempty"`
+	ModelDownloadURL      string                 `json:"model_download_url,omitempty"`
+	CheckpointDir         string                 `json:"checkpoint_dir,omitempty"`
+	CustomRepoURL         string                 `json:"custom_repo_url,omitempty"`
+	CustomCommand         string                 `json:"custom_command,omitempty"`
+	AccountSelector       string                 `json:"account_selector,omitempty"`
+	PreferredGPU          models.AcceleratorType `json:"preferred_gpu,omitempty"`
+	ExplicitGPU           bool                   `json:"explicit_gpu,omitempty"`
+	Provider              models.ProviderType    `json:"provider,omitempty"`
+	GPUCount              int                    `json:"gpu_count,omitempty"`
+	GPUIndices            []int                  `json:"gpu_indices,omitempty"`
+	MaxPriceUSDHr         float64                `json:"max_price_usd_hr,omitempty"`
+	AllowExternalFallback bool                   `json:"allow_external_fallback,omitempty"`
+	LaunchMode            string                 `json:"launch_mode,omitempty"`
+	Deploying             bool                   `json:"deploying,omitempty"`
+	StartedAt             time.Time              `json:"started_at"`
 }
 
 func (m *Manager) stateFilePath() string {
@@ -57,7 +68,7 @@ func (m *Manager) persistInstancesLocked() {
 			continue
 		}
 		switch mi.inst.State {
-		case models.AppStateRunning, models.AppStateStarting, models.AppStateFailover:
+		case models.AppStateRunning, models.AppStateStarting, models.AppStateFailover, models.AppStateError, models.AppStateStopping:
 		default:
 			continue
 		}
@@ -66,27 +77,37 @@ func (m *Manager) persistInstancesLocked() {
 			prefLocal = mi.tpl.DefaultLocalPort
 		}
 		records = append(records, persistedAppInstance{
-			ID:                 mi.inst.ID,
-			TemplateID:         mi.inst.TemplateID,
-			Name:               mi.inst.Name,
-			NameZh:             mi.inst.NameZh,
-			SessionID:          mi.inst.SessionID,
-			RemotePort:         mi.inst.RemotePort,
-			PreferredLocalPort: prefLocal,
-			IdleAutoStopMin:    mi.inst.IdleAutoStopMin,
-			AutoResumeEnabled:  mi.inst.AutoResumeEnabled,
-			SelectedModelID:    mi.inst.SelectedModelID,
-			SelectedModelName:  mi.inst.SelectedModelName,
-			ModelDownloadURL:   mi.inst.ModelDownloadURL,
-			CheckpointDir:      mi.inst.CheckpointDir,
-			CustomRepoURL:      mi.inst.CustomRepoURL,
-			CustomCommand:      mi.inst.CustomCommand,
-			AccountSelector:    mi.accountSelector,
-			PreferredGPU:       mi.preferredGPU,
-			ExplicitGPU:        mi.explicitGPU,
-			LaunchMode:         mi.inst.LaunchMode,
-			Deploying:          mi.inst.State == models.AppStateStarting || mi.inst.State == models.AppStateFailover,
-			StartedAt:          mi.inst.StartedAt,
+			AttachSessionResult:   mi.attachment,
+			ReusedSession:         mi.reusedSession,
+			LaunchOpID:            mi.inst.LaunchOpID,
+			BootID:                mi.bootID,
+			CleanupPending:        mi.inst.State == models.AppStateError || mi.inst.State == models.AppStateStopping,
+			ID:                    mi.inst.ID,
+			TemplateID:            mi.inst.TemplateID,
+			Name:                  mi.inst.Name,
+			NameZh:                mi.inst.NameZh,
+			SessionID:             mi.inst.SessionID,
+			RemotePort:            mi.inst.RemotePort,
+			PreferredLocalPort:    prefLocal,
+			IdleAutoStopMin:       mi.inst.IdleAutoStopMin,
+			AutoResumeEnabled:     mi.inst.AutoResumeEnabled,
+			SelectedModelID:       mi.inst.SelectedModelID,
+			SelectedModelName:     mi.inst.SelectedModelName,
+			ModelDownloadURL:      mi.inst.ModelDownloadURL,
+			CheckpointDir:         mi.inst.CheckpointDir,
+			CustomRepoURL:         mi.inst.CustomRepoURL,
+			CustomCommand:         mi.inst.CustomCommand,
+			AccountSelector:       mi.accountSelector,
+			PreferredGPU:          mi.preferredGPU,
+			ExplicitGPU:           mi.explicitGPU,
+			Provider:              mi.provider,
+			GPUCount:              mi.gpuCount,
+			GPUIndices:            append([]int(nil), mi.gpuIndices...),
+			MaxPriceUSDHr:         mi.maxPriceUSDHr,
+			AllowExternalFallback: mi.allowExternalFallback,
+			LaunchMode:            mi.inst.LaunchMode,
+			Deploying:             mi.inst.State == models.AppStateStarting || mi.inst.State == models.AppStateFailover,
+			StartedAt:             mi.inst.StartedAt,
 		})
 	}
 	if len(records) == 0 {
@@ -191,8 +212,9 @@ func (m *Manager) rehydrateActiveInstances() {
 
 	for i := range persisted {
 		rec := persisted[i]
+		matchedSessionIDs[rec.SessionID] = struct{}{}
 		sess, ok := liveByID[rec.SessionID]
-		if !ok {
+		if !ok || (rec.LeaseID != "" && sess.LeaseID != rec.LeaseID) {
 			dirtyPersisted = true
 			continue
 		}
@@ -233,6 +255,9 @@ func (m *Manager) rehydrateActiveInstances() {
 	})
 	for _, sess := range liveAppSessions {
 		if _, already := matchedSessionIDs[sess.ID]; already {
+			continue
+		}
+		if sess.LeaseHolder != "" && !strings.HasPrefix(strings.ToLower(sess.LeaseHolder), "appstore") {
 			continue
 		}
 		tplID, suffix, ok := extractTemplateIDFromSessionName(sess.Name)
@@ -354,6 +379,9 @@ func (m *Manager) rehydrateActiveInstances() {
 			AccountLabel:      accLabel,
 			Provider:          provider,
 			AssignedGPU:       tg.sess.Accelerator,
+			GPUIndices:        append([]int(nil), tg.sess.GPUIndices...),
+			HourlyCostUSD:     tg.sess.HourlyCostUSD,
+			RemoteGPUName:     tg.sess.RemoteGPUName,
 			FreeTierActive:    freeActive,
 			RemotePort:        tg.remotePort,
 			WebProxyURL:       webProxyURL,
@@ -372,24 +400,66 @@ func (m *Manager) rehydrateActiveInstances() {
 			StartedAt:         startedAt,
 			LastActiveAt:      now,
 		}
+		var savedProvider models.ProviderType
+		if provider != models.ProviderColab {
+			savedProvider = provider
+		}
+		savedGPUCount := len(tg.sess.GPUIndices)
+		savedGPUIndices := append([]int(nil), tg.sess.GPUIndices...)
+		savedMaxPrice := 0.0
+		savedAllowExtFB := false
+		if tg.rec != nil {
+			if strings.TrimSpace(string(tg.rec.Provider)) != "" {
+				savedProvider = models.NormalizeProviderType(string(tg.rec.Provider))
+			}
+			if tg.rec.GPUCount > 0 {
+				savedGPUCount = tg.rec.GPUCount
+			}
+			if len(tg.rec.GPUIndices) > 0 {
+				savedGPUIndices = append([]int(nil), tg.rec.GPUIndices...)
+			}
+			savedMaxPrice = tg.rec.MaxPriceUSDHr
+			savedAllowExtFB = tg.rec.AllowExternalFallback
+		}
 		mi := &managedInstance{
-			inst:               inst,
-			tpl:                tg.tpl,
-			cleanRepo:          cleanRepo,
-			cleanCmd:           cleanCmd,
-			checkpointDir:      ckptDir,
-			healthPath:         firstStr(tg.healthPath, "/"),
-			accountSelector:    accSelector,
-			preferredGPU:       prefGPU,
-			explicitGPU:        explicitGPU,
-			model:              modelCfg,
-			lastCheckpointSync: now,
+			inst:                  inst,
+			tpl:                   tg.tpl,
+			cleanRepo:             cleanRepo,
+			cleanCmd:              cleanCmd,
+			checkpointDir:         ckptDir,
+			healthPath:            firstStr(tg.healthPath, "/"),
+			accountSelector:       accSelector,
+			preferredGPU:          prefGPU,
+			explicitGPU:           explicitGPU,
+			provider:              savedProvider,
+			gpuCount:              savedGPUCount,
+			gpuIndices:            savedGPUIndices,
+			maxPriceUSDHr:         savedMaxPrice,
+			allowExternalFallback: savedAllowExtFB,
+			model:                 modelCfg,
+			lastCheckpointSync:    now,
+			attachment:            runtime.AttachSessionResult{LeaseID: tg.sess.LeaseID, LeaseHolder: tg.sess.LeaseHolder},
+		}
+		inst.LeaseID = tg.sess.LeaseID
+		if tg.rec != nil {
+			if tg.rec.LeaseID != "" {
+				mi.attachment = tg.rec.AttachSessionResult
+			}
+			mi.reusedSession, inst.ReusedSession = tg.rec.ReusedSession, tg.rec.ReusedSession
+			mi.bootID, inst.LaunchOpID = tg.rec.BootID, tg.rec.LaunchOpID
+			if tg.rec.CleanupPending {
+				inst.State = models.AppStateError
+				inst.StatusStep = "Previous cleanup incomplete — retry Stop"
+			}
 		}
 
 		// Register instance first so bridge handler can find it immediately.
 		m.mu.Lock()
 		m.instances[tg.instID] = mi
 		m.mu.Unlock()
+		if tg.rec != nil && tg.rec.CleanupPending {
+			continue
+		}
 
 		if tg.wasDeploy && !m.cfg.DemoMode {
 			m.mu.Lock()
@@ -429,7 +499,7 @@ func (m *Manager) rehydrateActiveInstances() {
 		if !m.cfg.DemoMode {
 			sessCopy := *tg.sess
 			m.wg.Add(1)
-			go m.reconcileRehydratedAppBootstrap(tg.instID, &sessCopy, tg.tpl, tg.prefLocal, tg.wasDeploy)
+			go m.reconcileRehydratedAppBootstrap(tg.instID, &sessCopy, tg.tpl, tg.prefLocal, tg.wasDeploy, mi.bootID)
 		}
 	}
 }
@@ -440,6 +510,7 @@ func (m *Manager) reconcileRehydratedAppBootstrap(
 	tpl models.AppTemplate,
 	prefLocalPort int,
 	wasDeploying bool,
+	bootID string,
 ) {
 	defer m.wg.Done()
 	defer func() { _ = recover() }()
@@ -447,16 +518,11 @@ func (m *Manager) reconcileRehydratedAppBootstrap(
 	if m.rt == nil || sess == nil || strings.TrimSpace(sess.ID) == "" {
 		return
 	}
-	safeID := strings.Map(func(r rune) rune {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
-			return r
-		}
-		return '_'
-	}, strings.TrimSpace(tpl.ID))
-	if safeID == "" {
-		safeID = "app"
-	}
+	safeID := firstStr(safeAppBootComponent(tpl.ID), "app")
 	statusPath := "/tmp/ch_app_boot_" + safeID + ".json"
+	if sess.RemoteWorkDir != "" && sess.Provider == models.ProviderSSH && bootID != "" {
+		statusPath = strings.TrimRight(sess.RemoteWorkDir, "/") + "/apps/" + safeID + "_" + safeAppBootSuffix(bootID) + "/boot.json"
+	}
 
 	probeScript := fmt.Sprintf(`import json, os, sys
 p = %s
@@ -475,7 +541,7 @@ else:
                 raw2 = fh2.read().strip()
             data = json.loads(raw2) if raw2 else data
             if data.get("state") == "running":
-                data = {"state": "error", "error": "background app bootstrap process exited unexpectedly"}
+                data.update(state="error", error="background app bootstrap process exited unexpectedly")
     sys.stdout.write("COLABHIVE_APP_REHYDRATE:" + json.dumps(data, ensure_ascii=False) + "\n")
 `, strconvQuote(statusPath))
 
@@ -500,10 +566,11 @@ else:
 		line = line[:nl]
 	}
 	var st struct {
-		State string `json:"state"`
-		Error string `json:"error"`
+		BootID string `json:"boot_id"`
+		State  string `json:"state"`
+		Error  string `json:"error"`
 	}
-	if json.Unmarshal([]byte(strings.TrimSpace(line)), &st) != nil {
+	if json.Unmarshal([]byte(strings.TrimSpace(line)), &st) != nil || (bootID != "" && st.BootID != bootID) {
 		return
 	}
 
@@ -514,6 +581,8 @@ else:
 		if mi == nil || mi.inst == nil {
 			return
 		}
+		mi.opMu.Lock()
+		defer mi.opMu.Unlock()
 		var bridge *localBridge
 		if !m.cfg.CloudMode && tpl.SupportsPortBridge {
 			m.mu.RLock()
@@ -526,7 +595,7 @@ else:
 			}
 		}
 		m.mu.Lock()
-		if m.closed || mi.inst.SessionID != sess.ID {
+		if m.closed || mi.inst.SessionID != sess.ID || mi.bootID != bootID || mi.inst.State != models.AppStateStarting {
 			m.mu.Unlock()
 			if bridge != nil {
 				_ = bridge.Close()
@@ -557,10 +626,23 @@ else:
 
 	handleFail := func(reason string) {
 		cleanMsg := sanitizeAppStoreError(errors.New(firstStr(reason, "remote app bootstrap failed")))
-		stopErr := m.stopSessionBounded(m.stopCtx, sess.ID)
-		m.mu.Lock()
+		m.mu.RLock()
 		mi := m.instances[instanceID]
-		if mi == nil || mi.inst == nil || mi.inst.SessionID != sess.ID {
+		m.mu.RUnlock()
+		if mi == nil {
+			return
+		}
+		mi.opMu.Lock()
+		defer mi.opMu.Unlock()
+		m.mu.RLock()
+		stillBound := mi.inst.SessionID == sess.ID && mi.attachment.LeaseID == sess.LeaseID && mi.bootID == bootID
+		m.mu.RUnlock()
+		if !stillBound {
+			return
+		}
+		stopErr := m.teardownAppSession(m.stopCtx, mi, sess.ID, false)
+		m.mu.Lock()
+		if mi == nil || mi.inst == nil || mi.inst.SessionID != sess.ID || mi.bootID != bootID || mi.inst.State == models.AppStateStopping || mi.inst.State == models.AppStateStopped || mi.inst.State == models.AppStateFailover {
 			m.mu.Unlock()
 			return
 		}
@@ -571,8 +653,8 @@ else:
 		mi.inst.State = models.AppStateError
 		mi.inst.ErrorMessage = cleanMsg
 		appendInstanceDeployLogLocked(mi.inst, "部署失败："+cleanMsg)
-		if stopErr == nil {
-			mi.inst.SessionID = ""
+		if stopErr == nil || errors.Is(stopErr, models.ErrSessionLeaseMismatch) || errors.Is(stopErr, models.ErrSessionNotFound) {
+			m.clearAppBindingLocked(mi)
 			mi.inst.StatusStep = "Bootstrap failed · cloud GPU automatically released (0 burn)"
 			mi.inst.StatusStepZh = "启动失败 · 已自动释放云端显卡（当前 0 消耗）"
 			appendInstanceDeployLogLocked(mi.inst, "已自动释放云端显卡会话，当前 0 额度消耗")
@@ -615,7 +697,7 @@ else:
 		defer func() {
 			opCancel()
 			m.mu.Lock()
-			if cur := m.instances[instanceID]; cur != nil {
+			if cur := m.instances[instanceID]; cur != nil && cur.bootID == bootID {
 				cur.launchCancel = nil
 			}
 			m.mu.Unlock()

@@ -204,8 +204,8 @@ export function LandingPage() {
         prompt: '$',
         cmd: 'docker compose -f docker-compose.cloud.yml --env-file .env.cloud --profile caddy up -d',
         hint: zh
-          ? '内置 Caddy 自动 HTTPS 证书、流式 MCP 反代 (flush_interval -1)、管理员口令门禁与好友共享页'
-          : 'Hardened cloud server with Caddy auto-HTTPS, zero-buffer MCP streaming, Admin Gate & Guest Share Portal',
+          ? '内置 Caddy 自动 HTTPS 证书、流式 MCP 反代 (flush_interval -1)、管理员口令门禁与本地加密凭证库'
+          : 'Hardened cloud server with Caddy auto-HTTPS, zero-buffer MCP streaming, Admin Gate & Encrypted Vault',
       },
       sdk: {
         label: 'Python SDK',
@@ -1798,7 +1798,7 @@ export function LandingPage() {
             </h2>
             <p className="text-[14.5px] text-fg-secondary leading-relaxed">
               {zh
-                ? '每一处细节都针对真实 Colab 痛点设计：临期额度防作废、僵尸进程防偷跑、好友共享防越权、多智能体并发免阻塞。'
+                ? '每一处细节都针对真实 Colab 痛点设计：临期额度防作废、僵尸进程防偷跑、凭据隔离防越权、多智能体并发免阻塞。'
                 : 'Every subsystem eliminates a real Colab failure mode: expiring CUs, zombie GPU leaks, credential exposure, and single-client MCP locks.'}
             </p>
           </div>

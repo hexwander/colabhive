@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -118,6 +119,10 @@ func (e *Engine) SyncRemoteAssignments(ctx context.Context) (*models.SessionSync
 		}
 	}
 
+	if e.syncExternalSessions(ctx) {
+		anyStateChanged = true
+	}
+
 	activeSessions, err := e.listActiveSessionsSnapshot(ctx)
 	if err != nil {
 		return nil, err
@@ -184,18 +189,30 @@ func (e *Engine) fetchAccountAssignments(
 	}
 
 	clean := stripXSSIPrefix(raw)
-	if len(strings.TrimSpace(string(clean))) == 0 {
-		return []parsedRemoteAssignment{}, nil
+	trimmedClean := strings.TrimSpace(string(clean))
+	if trimmedClean == "" {
+		// Never mistake a blank HTTP 200 body for an authoritative empty assignments list (R05).
+		return nil, errors.New("GET /tun/m/assignments returned empty body")
 	}
 
 	var env listedAssignmentsEnvelope
-	if err := json.Unmarshal(clean, &env); err != nil {
-		// Also tolerate bare array response if upstream ever returns `[...]` directly.
+	if strings.HasPrefix(trimmedClean, "[") {
 		var arr []listedAssignmentWire
 		if arrErr := json.Unmarshal(clean, &arr); arrErr != nil {
-			return nil, fmt.Errorf("decode /tun/m/assignments JSON: %w", err)
+			return nil, fmt.Errorf("decode /tun/m/assignments array JSON: %w", err)
 		}
 		env.Assignments = arr
+	} else {
+		var rawObj map[string]json.RawMessage
+		if err := json.Unmarshal(clean, &rawObj); err != nil {
+			return nil, fmt.Errorf("decode /tun/m/assignments JSON: %w", err)
+		}
+		if _, hasKey := rawObj["assignments"]; !hasKey {
+			return nil, errors.New("decode /tun/m/assignments JSON: missing required 'assignments' field")
+		}
+		if err := json.Unmarshal(clean, &env); err != nil {
+			return nil, fmt.Errorf("decode /tun/m/assignments envelope: %w", err)
+		}
 	}
 
 	out := make([]parsedRemoteAssignment, 0, len(env.Assignments))
@@ -352,7 +369,7 @@ func (e *Engine) reconcileAccountAssignments(
 				}
 				if cur.Status != models.SessionZombieAlert && cur.Status != models.SessionDraining {
 					// Do not downgrade an active managed ExecuteCode call that just entered BUSY!
-					if !(cur.Status == models.SessionBusy && !cur.AdoptedExternal && updatedNow.Sub(cur.UpdatedAt) < 10*time.Second) {
+					if !(cur.Status == models.SessionBusy && !cur.AdoptedExternal && (e.sessionHasActiveExecutions(cur.ID) || updatedNow.Sub(cur.UpdatedAt) < 10*time.Second)) {
 						cur.Status = probeCopy.Status
 					}
 				}
@@ -446,14 +463,19 @@ func (e *Engine) reconcileAccountAssignments(
 		_, _ = e.mutateSessionState(ctx, s, false, func(cur *models.RuntimeSession) bool {
 			if cur.AdoptedExternal {
 				cur.Status = models.SessionStopped
+				cur.TerminationReason = models.TerminationUserStopped
 				cur.StatusMessage = "External runtime unassigned upstream"
 			} else {
 				cur.Status = models.SessionLost
-				cur.StatusMessage = "VM idle-pruned or preempted upstream"
+				reason, msg := ClassifyUpstreamReclaim(cur, acc, stopNow)
+				cur.TerminationReason = reason
+				cur.StatusMessage = msg
 			}
+			cur.WarmPoolHeld = false
+			cur.WarmPoolUntil = nil
 			cur.StoppedAt = &stopNow
 			cur.UpdatedAt = stopNow
-			cur.UptimeSec = computeUptimeSec(cur)
+			PopulateSessionLifetime(cur, acc, stopNow)
 			transitioned = true
 			return true
 		})
@@ -527,7 +549,9 @@ func (e *Engine) introspectLiveRuntimeREST(
 	hasActiveManagedWorker := !sess.AdoptedExternal && sess.Worker != nil && sess.Worker.Alive && !sess.Worker.ZombieDetected
 	if strings.EqualFold(execState, "busy") || gpuUtilPct > 5.0 || hasActiveManagedWorker {
 		sess.Status = models.SessionBusy
-	} else if sess.Status != models.SessionZombieAlert && sess.Status != models.SessionDraining {
+	} else if execState != "" && sess.Status != models.SessionZombieAlert && sess.Status != models.SessionDraining {
+		// Only transition to IDLE when kernel introspection actually returned an explicit execution state;
+		// an unknown/failed probe (execState == "") must NOT falsely mark a BUSY managed VM as IDLE (R03).
 		sess.Status = models.SessionIdle
 	}
 

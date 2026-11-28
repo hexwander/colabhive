@@ -43,7 +43,7 @@ import (
 const maxStdioBridgeBytes = 64 << 20 // 64 MiB max JSON-RPC line / HTTP bridge response
 
 var (
-	version   = "1.1.0"
+	version   = "1.2.0"
 	commit    = "dev"
 	buildDate = "unknown"
 )
@@ -267,10 +267,10 @@ func runServe(ctx context.Context, args []string, errOut io.Writer) int {
 		autoMintedAdmin = true
 	}
 
-	// If `--mode local` binds a non-loopback address (`0.0.0.0`, LAN IP) without `AdminToken`,
-	// `--demo`, or `--allow-lan`, auto-generate a session `AdminToken` so LAN peers never get open vault access!
+	// Never expose keyless mode on a non-loopback listener (`0.0.0.0`, LAN IP, `::`):
+	// always auto-generate a session `AdminToken` if none was supplied so LAN peers never get open vault access!
 	if opts.Mode == "local" && !isStrictLoopbackBindHost(opts.Host) &&
-		strings.TrimSpace(opts.AdminToken) == "" && !opts.Demo && !opts.AllowLAN {
+		strings.TrimSpace(opts.AdminToken) == "" {
 		tok, genErr := generateRandomAdminToken()
 		if genErr != nil {
 			_, _ = fmt.Fprintf(errOut, "[colabhive] Failed to generate random admin token for non-loopback bind: %v\n", genErr)
@@ -300,19 +300,42 @@ func runServe(ctx context.Context, args []string, errOut io.Writer) int {
 		}
 	}
 
-	stack, cleanup, err := buildControlPlaneStack(ctx, opts)
-	if err != nil {
-		_, _ = fmt.Fprintf(errOut, "[colabhive] Startup failed: %v\n", err)
-		return 1
+	// Acquire the shared cross-process single-writer vault lock BEFORE binding or opening SQLite so a
+	// second daemon (or Desktop) can never run competing watchdogs/pollers on the same vault (M-P0-07).
+	// Released only after the control-plane stack (and SQLite) has fully shut down.
+	var vaultLock *vault.VaultLock
+	if !opts.Demo {
+		lock, lockErr := vault.AcquireVaultLockForDB(opts.DBPath)
+		if lockErr != nil {
+			_, _ = fmt.Fprintf(errOut,
+				"[colabhive] Refusing to start: %v\n"+
+					"            Another ColabHive control plane (Desktop or `colabhive serve`) is already serving %s.\n"+
+					"            Stop it first, or point clients at it (e.g. `colabhive mcp --server <url>`).\n",
+				lockErr, opts.DBPath)
+			return 1
+		}
+		if lock != nil {
+			vaultLock = lock
+			defer func() { _ = lock.Release() }()
+		}
 	}
-	defer cleanup()
 
+	// Bind TCP listener BEFORE initializing SQLite/watchdogs so port conflicts fail fast
+	// without spawning duplicate control-plane background workers on the same vault (D02).
 	addr := net.JoinHostPort(opts.Host, strconv.Itoa(opts.Port))
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		_, _ = fmt.Fprintf(errOut, "[colabhive] Failed to bind %s: %v\n", addr, err)
 		return 1
 	}
+
+	stack, cleanup, err := buildControlPlaneStack(ctx, opts)
+	if err != nil {
+		_ = ln.Close()
+		_, _ = fmt.Fprintf(errOut, "[colabhive] Startup failed: %v\n", err)
+		return 1
+	}
+	defer cleanup()
 
 	// Persist `~/.colabhive/daemon.json` in local mode so `colabhive mcp` (`stdio`), CLI, and Desktop Tray
 	// always discover the exact live loopback port and production SQLite path.
@@ -326,6 +349,9 @@ func runServe(ctx context.Context, args []string, errOut io.Writer) int {
 			loopbackHost = "127.0.0.1"
 		}
 		daemonURL := fmt.Sprintf("http://%s", net.JoinHostPort(loopbackHost, strconv.Itoa(actualPort)))
+		if vaultLock != nil {
+			_ = vaultLock.SetBaseURL(daemonURL)
+		}
 		_ = server.WriteDaemonInfo(server.DaemonInfo{
 			URL:       daemonURL,
 			PID:       os.Getpid(),
@@ -369,10 +395,27 @@ func runServe(ctx context.Context, args []string, errOut io.Writer) int {
 		bannerURL, bannerURL, bannerURL, opts.DBPath,
 	)
 	if autoMintedAdmin {
-		_, _ = fmt.Fprintf(errOut,
-			"   • Auto Admin Token  : %s  (save this token for Console sign-in!)\n",
-			opts.AdminToken,
-		)
+		// Avoid printing raw auto-generated admin tokens into non-interactive service logs (H08).
+		isTTY := false
+		if f, ok := errOut.(*os.File); ok {
+			if fi, stErr := f.Stat(); stErr == nil && (fi.Mode()&os.ModeCharDevice) != 0 {
+				isTTY = true
+			}
+		}
+		if isTTY || strings.TrimSpace(opts.DataDir) == "" {
+			_, _ = fmt.Fprintf(errOut,
+				"   • Auto Admin Token  : %s  (save this token for Console sign-in!)\n",
+				opts.AdminToken,
+			)
+		} else {
+			tokFile := filepath.Join(opts.DataDir, ".admin.token")
+			_ = os.MkdirAll(opts.DataDir, 0o700)
+			_ = os.WriteFile(tokFile, []byte(opts.AdminToken+"\n"), 0o600)
+			_, _ = fmt.Fprintf(errOut,
+				"   • Auto Admin Token  : saved to %s (0600, omitted from non-TTY service log)\n",
+				tokFile,
+			)
+		}
 	}
 	if opts.Mode != "cloud" && strings.TrimSpace(opts.MCPTrustedWorkspace) != "" {
 		_, _ = fmt.Fprintf(errOut,
@@ -392,9 +435,14 @@ func runServe(ctx context.Context, args []string, errOut io.Writer) int {
 
 	select {
 	case <-ctx.Done():
+		// Cancel active WebSocket/SSE streams FIRST so httpSrv.Shutdown drains cleanly instead of
+		// waiting out the full 8-second timeout before closing runtime/SQLite (D05).
+		stack.CloseAllStreams()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
-		_ = httpSrv.Shutdown(shutCtx)
+		if sErr := httpSrv.Shutdown(shutCtx); sErr != nil {
+			_ = httpSrv.Close()
+		}
 		return 0
 	case sErr := <-errCh:
 		if sErr != nil {
@@ -415,6 +463,23 @@ func wirePoolSessionDrainer(poolSvc any, rtEngine any) {
 	if dt, ok := poolSvc.(sessionDrainerTarget); ok {
 		if stopper, okS := rtEngine.(accountSessionStopper); okS {
 			dt.SetSessionDrainer(stopper.StopManagedSessionsForAccount)
+		}
+	}
+	wirePoolAccountMaintenanceGuard(poolSvc, rtEngine)
+}
+
+// wirePoolAccountMaintenanceGuard fences an account (no new allocation / reuse) for the whole
+// drain + remote wipe + post-wipe probe when the runtime exposes BeginAccountMaintenance.
+func wirePoolAccountMaintenanceGuard(poolSvc any, rtEngine any) {
+	type maintenanceGuardTarget interface {
+		SetAccountMaintenanceGuard(func(accountID string) func())
+	}
+	type accountMaintenanceBeginner interface {
+		BeginAccountMaintenance(string) func()
+	}
+	if target, ok := poolSvc.(maintenanceGuardTarget); ok {
+		if guard, okG := rtEngine.(accountMaintenanceBeginner); okG {
+			target.SetAccountMaintenanceGuard(guard.BeginAccountMaintenance)
 		}
 	}
 }
@@ -473,8 +538,10 @@ func buildControlPlaneStack(ctx context.Context, opts serveOptions) (*server.Ser
 	}
 
 	artifactsDir := filepath.Join(opts.DataDir, "artifacts")
-	if opts.DBPath == ":memory:" {
+	rtDataDir := opts.DataDir
+	if opts.DBPath == ":memory:" || opts.Demo {
 		artifactsDir = filepath.Join(os.TempDir(), "colabhive-demo-artifacts")
+		rtDataDir = ""
 	}
 
 	keepDur := time.Duration(opts.KeepaliveSec) * time.Second
@@ -493,6 +560,7 @@ func buildControlPlaneStack(ctx context.Context, opts serveOptions) (*server.Ser
 		KeepaliveInterval:     keepDur,
 		ResourcePollInterval:  10 * time.Second,
 		FallbackAssignTimeout: fallbackProbeDur,
+		DataDir:               rtDataDir,
 		ArtifactsDir:          artifactsDir,
 		HTTPClientFactory: func(proxyURL string) (*http.Client, *websocket.Dialer, error) {
 			hc, hErr := txFactory.HTTPClient(proxyURL, 15*time.Minute)
@@ -611,7 +679,8 @@ func runMCPStdio(ctx context.Context, args []string, in io.Reader, out io.Writer
 	}
 
 	// Probe running daemon first (unless `--embedded` or explicit `--db` / `--demo`).
-	if !embeddedOnly && strings.TrimSpace(dbPath) == "" && !demo {
+	implicitDiscovery := !embeddedOnly && strings.TrimSpace(dbPath) == "" && !demo
+	if implicitDiscovery {
 		if liveDaemon := discoverHealthyDaemonURL(ctx, "", daemonInfo); liveDaemon != "" {
 			if err := bridgeStdioToHTTPMCP(ctx, liveDaemon+"/mcp", bridgeKey, strategy, account, in, out); err != nil && err != context.Canceled {
 				_, _ = fmt.Fprintf(errOut, "[colabhive mcp] bridge error: %v\n", err)
@@ -624,6 +693,35 @@ func runMCPStdio(ctx context.Context, args []string, in io.Reader, out io.Writer
 	// Fallback: Standalone in-process embedded MCP server using `~/.colabhive/daemon.json`'s `db_path`
 	// (so `colabhive mcp` NEVER split-brains onto an empty `./data/colabhive.db` relative to IDE CWD!).
 	resolvedDB := resolveEmbeddedMCPDBPath(dbPath, demo, daemonInfo)
+
+	// Split-brain guard (M-P0-07): NEVER open a second engine against a vault that a live control plane
+	// (Desktop / `colabhive serve`) owns. During desktop restart windows, retry HTTP discovery with
+	// bounded backoff and bridge as soon as the daemon is reachable; otherwise fail closed.
+	if !demo {
+		if holder, live := detectLiveControlPlane(resolvedDB); live {
+			if implicitDiscovery {
+				if liveDaemon := waitForLiveDaemonURL(ctx, resolvedDB, mcpLiveDaemonWaitBudget()); liveDaemon != "" {
+					if err := bridgeStdioToHTTPMCP(ctx, liveDaemon+"/mcp", bridgeKey, strategy, account, in, out); err != nil && err != context.Canceled {
+						_, _ = fmt.Fprintf(errOut, "[colabhive mcp] bridge error: %v\n", err)
+						return 1
+					}
+					return 0
+				}
+				if ctx.Err() != nil {
+					return 0
+				}
+				holder, live = detectLiveControlPlane(resolvedDB)
+			}
+			if live {
+				_, _ = fmt.Fprintf(errOut,
+					"[colabhive mcp] refusing embedded fallback: a live ColabHive control plane (%s) owns %s but its HTTP endpoint is unreachable.\n"+
+						"[colabhive mcp] Running a second engine against the same vault would split-brain GPU leases and grab queues.\n"+
+						"[colabhive mcp] Wait for ColabHive Desktop / `colabhive serve` to finish starting and retry, or pass --server <url>.\n",
+					holder, resolvedDB)
+				return 1
+			}
+		}
+	}
 
 	masterSecret := envStr("COLABHIVE_MASTER_KEY", "")
 	if masterSecret == "" && !demo && resolvedDB != "" && resolvedDB != ":memory:" {
@@ -659,21 +757,19 @@ func runMCPStdio(ctx context.Context, args []string, in io.Reader, out io.Writer
 
 	poolSvc := pool.NewService(st, hub, poolCfg)
 	rtr := router.NewService(st, poolSvc, hub)
-	rtEngine := runtime.NewConcreteEngine(st, poolSvc, rtr, hub, runtime.Options{
-		TunnelBaseURL: tunnelURL,
-		ArtifactsDir:  filepath.Join(os.TempDir(), "colabhive-mcp-artifacts"),
-		HTTPClientFactory: func(proxyURL string) (*http.Client, *websocket.Dialer, error) {
-			hc, hErr := txFactory.HTTPClient(proxyURL, 15*time.Minute)
-			if hErr != nil {
-				return nil, nil, hErr
-			}
-			wd, wErr := txFactory.WebSocketDialer(proxyURL, 20*time.Second)
-			if wErr != nil {
-				return nil, nil, wErr
-			}
-			return hc, wd, nil
-		},
-	})
+	embeddedOpts := embeddedMCPRuntimeOptions(tunnelURL)
+	embeddedOpts.HTTPClientFactory = func(proxyURL string) (*http.Client, *websocket.Dialer, error) {
+		hc, hErr := txFactory.HTTPClient(proxyURL, 15*time.Minute)
+		if hErr != nil {
+			return nil, nil, hErr
+		}
+		wd, wErr := txFactory.WebSocketDialer(proxyURL, 20*time.Second)
+		if wErr != nil {
+			return nil, nil, wErr
+		}
+		return hc, wd, nil
+	}
+	rtEngine := runtime.NewConcreteEngine(st, poolSvc, rtr, hub, embeddedOpts)
 	defer rtEngine.Close()
 	wirePoolSessionDrainer(poolSvc, rtEngine)
 
@@ -693,12 +789,144 @@ func runMCPStdio(ctx context.Context, args []string, in io.Reader, out io.Writer
 	if adminTok := strings.TrimSpace(os.Getenv("COLABHIVE_ADMIN_TOKEN")); adminTok != "" {
 		mcpSrv.SetAdminToken(adminTok)
 	}
+	if !demo && vault.VaultLockDirForDB(resolvedDB) != "" {
+		mcpSrv.SetVaultWriteGuard(func(toolName string) error {
+			if holder, live := detectLiveControlPlane(resolvedDB); live {
+				return fmt.Errorf("vault takeover detected: a live ColabHive control plane (%s) now owns %s; restart this MCP client session to bridge over HTTP instead of writing concurrently (%s blocked)", holder, resolvedDB, toolName)
+			}
+			return nil
+		})
+	}
 
 	if err := mcpSrv.ServeStdio(ctx, in, out); err != nil && err != context.Canceled {
 		_, _ = fmt.Fprintf(errOut, "[colabhive mcp] stdio error: %v\n", err)
 		return 1
 	}
 	return 0
+}
+
+// embeddedMCPRuntimeOptions returns the runtime options for the standalone embedded `colabhive mcp`
+// engine. It is a short-lived, tool-call-only engine: background loops (keepalive / watchdogs /
+// grab-queue pollers) stay disabled and DataDir stays empty so it never resumes `grab_queue.json`,
+// never competes with a control plane's watchdogs, and never takes `.colabhive.lock` (so ColabHive
+// Desktop can still start afterwards and become the single writer).
+func embeddedMCPRuntimeOptions(tunnelURL string) runtime.Options {
+	return runtime.Options{
+		TunnelBaseURL:          tunnelURL,
+		DataDir:                "",
+		ArtifactsDir:           filepath.Join(os.TempDir(), "colabhive-mcp-artifacts"),
+		DisableBackgroundLoops: true,
+	}
+}
+
+// mcpLiveDaemonWaitOverride lets tests shrink the bounded live-daemon rediscovery window.
+var mcpLiveDaemonWaitOverride time.Duration
+
+// mcpLiveDaemonWaitBudget bounds how long `colabhive mcp` keeps rediscovering a live control plane's
+// HTTP endpoint (desktop restart window) before failing closed. Override: COLABHIVE_MCP_DAEMON_WAIT_SEC.
+func mcpLiveDaemonWaitBudget() time.Duration {
+	if mcpLiveDaemonWaitOverride > 0 {
+		return mcpLiveDaemonWaitOverride
+	}
+	if sec := envInt("COLABHIVE_MCP_DAEMON_WAIT_SEC", 0); sec > 0 {
+		if sec > 120 {
+			sec = 120
+		}
+		return time.Duration(sec) * time.Second
+	}
+	return 12 * time.Second
+}
+
+// detectLiveControlPlane reports whether a live ColabHive control plane owns resolvedDB, either via the
+// shared single-writer `.colabhive.lock` in the DB's directory or via `daemon.json` recording a live
+// PID for the same DB. In-memory / URI databases are never shared.
+func detectLiveControlPlane(resolvedDB string) (holder string, live bool) {
+	lockDir := vault.VaultLockDirForDB(resolvedDB)
+	if lockDir == "" {
+		return "", false
+	}
+	if info, alive := vault.InspectVaultLockInfo(lockDir); alive {
+		pid := 0
+		if info != nil {
+			pid = info.PID
+		}
+		return fmt.Sprintf("pid=%d holding %s", pid, vault.VaultLockPath(lockDir)), true
+	}
+	// `colabhive mcp` never writes daemon.json itself, so a record naming THIS process (e.g. an in-process
+	// test harness, or WriteDaemonInfo's PID auto-fill) is not evidence of a second control plane.
+	if fresh, err := server.ReadDaemonInfo(); err == nil && fresh != nil && fresh.PID > 0 && fresh.PID != os.Getpid() &&
+		sameDBPath(fresh.DBPath, resolvedDB) && vault.IsProcessAliveSince(fresh.PID, fresh.StartedAt) {
+		return fmt.Sprintf("pid=%d recorded in daemon.json", fresh.PID), true
+	}
+	return "", false
+}
+
+func sameDBPath(a, b string) bool {
+	ca := strings.TrimSpace(a)
+	cb := strings.TrimSpace(b)
+	if ca == "" || cb == "" {
+		return false
+	}
+	if absA, err := filepath.Abs(ca); err == nil {
+		ca = absA
+	}
+	if absB, err := filepath.Abs(cb); err == nil {
+		cb = absB
+	}
+	ca = filepath.Clean(ca)
+	cb = filepath.Clean(cb)
+	if ca == cb || (os.PathSeparator == '\\' && strings.EqualFold(ca, cb)) {
+		return true
+	}
+	if fa, errA := os.Stat(ca); errA == nil {
+		if fb, errB := os.Stat(cb); errB == nil {
+			return os.SameFile(fa, fb)
+		}
+	}
+	return false
+}
+
+// waitForLiveDaemonURL re-runs daemon HTTP discovery (fresh `daemon.json`, `:7860` fallback, and the
+// base URL advertised inside `.colabhive.lock`) with bounded exponential backoff until budget expires.
+func waitForLiveDaemonURL(ctx context.Context, resolvedDB string, budget time.Duration) string {
+	if budget <= 0 {
+		return ""
+	}
+	deadline := time.Now().Add(budget)
+	delay := 200 * time.Millisecond
+	lockDir := vault.VaultLockDirForDB(resolvedDB)
+	for {
+		fresh, _ := server.ReadDaemonInfo()
+		if liveURL := discoverHealthyDaemonURL(ctx, "", fresh); liveURL != "" {
+			return liveURL
+		}
+		if lockDir != "" {
+			if info, alive := vault.InspectVaultLockInfo(lockDir); alive && info != nil && strings.TrimSpace(info.BaseURL) != "" {
+				lockURL := strings.TrimRight(strings.TrimSpace(info.BaseURL), "/")
+				if isDaemonHealthy(ctx, lockURL) {
+					return lockURL
+				}
+			}
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 || ctx.Err() != nil {
+			return ""
+		}
+		wait := delay
+		if wait > remaining {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ""
+		case <-timer.C:
+		}
+		if delay < 1600*time.Millisecond {
+			delay *= 2
+		}
+	}
 }
 
 func discoverHealthyDaemonURL(ctx context.Context, explicitURL string, info *server.DaemonInfo) string {
@@ -1026,7 +1254,14 @@ func bridgeStdioToHTTPMCP(
 			stickySessionID = srvSid
 			sessMu.Unlock()
 		}
-		rawResp, _ := io.ReadAll(io.LimitReader(resp.Body, maxStdioBridgeBytes+1))
+		rawResp, readErr := io.ReadAll(io.LimitReader(resp.Body, maxStdioBridgeBytes+1))
+		if readErr != nil {
+			_ = resp.Body.Close()
+			if reqID, reply := extractJSONRPCErrorTarget(rawLine); reply {
+				return writeLine(buildJSONRPCBridgeError(reqID, -32603, "ColabHive MCP response read error: "+readErr.Error()))
+			}
+			return nil
+		}
 		if len(rawResp) > maxStdioBridgeBytes {
 			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
@@ -1038,6 +1273,9 @@ func bridgeStdioToHTTPMCP(
 		_ = resp.Body.Close()
 
 		if resp.StatusCode == http.StatusAccepted {
+			if reqID, reply := extractJSONRPCErrorTarget(rawLine); reply {
+				return writeLine(buildJSONRPCBridgeError(reqID, -32603, "ColabHive MCP server returned HTTP 202 Accepted without JSON-RPC response for request with id"))
+			}
 			return nil
 		}
 
@@ -1068,7 +1306,16 @@ func bridgeStdioToHTTPMCP(
 		}
 
 		if len(trimmedResp) > 0 {
-			return writeLine(trimmedResp)
+			if isValidJSONRPCEnvelope(trimmedResp) {
+				return writeLine(trimmedResp)
+			}
+			if reqID, reply := extractJSONRPCErrorTarget(rawLine); reply {
+				return writeLine(buildJSONRPCBridgeError(reqID, -32603, "ColabHive MCP server returned invalid JSON-RPC envelope"))
+			}
+			return nil
+		}
+		if reqID, reply := extractJSONRPCErrorTarget(rawLine); reply {
+			return writeLine(buildJSONRPCBridgeError(reqID, -32603, "ColabHive MCP server returned empty HTTP 200 body for request with id"))
 		}
 		return nil
 	}

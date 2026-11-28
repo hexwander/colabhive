@@ -9,6 +9,14 @@ import (
 // definitively does not exist (never for database I/O outages or account lookup failures).
 var ErrSessionNotFound = errors.New("runtime session not found")
 
+// Canonical runtime session reuse & ownership fencing sentinels (shared across runtime, appstore, llmgw, server).
+var (
+	ErrSessionNotReusable    = errors.New("runtime session cannot be reused")
+	ErrSessionBusy           = errors.New("runtime session is actively computing")
+	ErrSessionLeaseMismatch  = errors.New("runtime session lease ownership changed")
+	ErrSessionCleanupPending = errors.New("runtime session cleanup is still pending")
+)
+
 // SessionStatus represents the lifecycle state of a Colab RuntimeSession.
 type SessionStatus string
 
@@ -23,6 +31,119 @@ const (
 	SessionZombieAlert  SessionStatus = "ZOMBIE_ALERT"
 	SessionError        SessionStatus = "ERROR"
 )
+
+// LifetimeStage classifies how close a running VM is to Google Colab's hard runtime ceiling
+// (12h on Free/PayG/Pro, 24h on Pro+/AI Ultra) or an SSH node's rental expiry.
+type LifetimeStage string
+
+const (
+	LifetimeStageHealthy      LifetimeStage = "HEALTHY"
+	LifetimeStageExpiringSoon LifetimeStage = "EXPIRING_SOON"
+	LifetimeStageCritical     LifetimeStage = "CRITICAL"
+)
+
+// TerminationReason classifies why a RuntimeSession stopped or disappeared upstream.
+type TerminationReason string
+
+const (
+	TerminationUserStopped          TerminationReason = "USER_STOPPED"
+	TerminationWarmPoolTTL          TerminationReason = "WARM_POOL_TTL"
+	TerminationGuardrailPreempted   TerminationReason = "GUARDRAIL_PREEMPTED"
+	TerminationIdleAutoKill         TerminationReason = "IDLE_AUTO_KILL"
+	TerminationMaxLifetimeReached   TerminationReason = "MAX_LIFETIME_REACHED"
+	TerminationIdleTimeoutReclaimed TerminationReason = "IDLE_TIMEOUT_RECLAIMED"
+	TerminationUpstreamPreempted    TerminationReason = "UPSTREAM_PREEMPTED"
+)
+
+// LeaseState represents exclusive multi-agent ownership of a live RuntimeSession.
+type LeaseState string
+
+const (
+	LeaseStateFree          LeaseState = "FREE"
+	LeaseStateLocked        LeaseState = "LOCKED"
+	LeaseStateWarmAvailable LeaseState = "WARM_AVAILABLE"
+)
+
+// GrabTicketStatus represents the lifecycle of an asynchronous background GPU grab ticket.
+type GrabTicketStatus string
+
+const (
+	GrabTicketQueued    GrabTicketStatus = "QUEUED"
+	GrabTicketProbing   GrabTicketStatus = "PROBING"
+	GrabTicketReady     GrabTicketStatus = "READY"
+	GrabTicketExpired   GrabTicketStatus = "EXPIRED"
+	GrabTicketCancelled GrabTicketStatus = "CANCELLED"
+	GrabTicketFailed    GrabTicketStatus = "FAILED"
+)
+
+// GPUGrabRequest submits an asynchronous, anti-ban, deduplicated background GPU grab ticket.
+type GPUGrabRequest struct {
+	Name                  string          `json:"name,omitempty"`
+	Accelerator           AcceleratorType `json:"accelerator"`
+	HighMem               bool            `json:"high_mem,omitempty"`
+	StrictGPU             bool            `json:"strict_gpu,omitempty"`
+	AutoFallback          bool            `json:"auto_fallback,omitempty"`
+	Strategy              RoutingStrategy `json:"strategy,omitempty"`
+	AccountSelector       string          `json:"account_selector,omitempty"`
+	AllowedGroups         []string        `json:"allowed_groups,omitempty"`
+	Provider              ProviderType    `json:"provider,omitempty"`
+	GPUCount              int             `json:"gpu_count,omitempty"`
+	GPUIndices            []int           `json:"gpu_indices,omitempty"`
+	MaxPriceUSDHr         float64         `json:"max_price_usd_hr,omitempty"`
+	AllowExternalFallback bool            `json:"allow_external_fallback,omitempty"`
+	MaxWaitMin            int             `json:"max_wait_min,omitempty"`
+	HoldWarmMin           int             `json:"hold_warm_min,omitempty"`
+	Priority              string          `json:"priority,omitempty"`      // "high" | "normal" | "low"
+	CallerGroup           string          `json:"caller_group,omitempty"`  // e.g. "antigravity", "orca", "codex"
+	LeaseHolder           string          `json:"lease_holder,omitempty"`
+	LeaseTask             string          `json:"lease_task,omitempty"`
+	LeaseTTLMin           int             `json:"lease_ttl_min,omitempty"`
+	StickyKey             string          `json:"sticky_key,omitempty"`
+	APIKeyID              string          `json:"api_key_id,omitempty"`
+	CallerName            string          `json:"caller_name,omitempty"`
+	IdempotencyKey        string          `json:"idempotency_key,omitempty"`
+}
+
+// GPUGrabTicket tracks a single queued background GPU reservation in ColabHive's centralized poller.
+type GPUGrabTicket struct {
+	ID                      string           `json:"id"`
+	Name                    string           `json:"name,omitempty"`
+	Accelerator             AcceleratorType  `json:"accelerator"`
+	Provider                ProviderType     `json:"provider,omitempty"`
+	Strategy                RoutingStrategy  `json:"strategy,omitempty"`
+	AccountSelector         string           `json:"account_selector,omitempty"`
+	AllowExternalFallback   bool             `json:"allow_external_fallback,omitempty"`
+	MaxPriceUSDHr           float64          `json:"max_price_usd_hr,omitempty"`
+	StrictGPU               bool             `json:"strict_gpu,omitempty"`
+	AutoFallback            bool             `json:"auto_fallback,omitempty"`
+	Priority                string           `json:"priority,omitempty"`
+	CallerGroup             string           `json:"caller_group,omitempty"`
+	LeaseHolder             string           `json:"lease_holder,omitempty"`
+	LeaseTask               string           `json:"lease_task,omitempty"`
+	Status                  GrabTicketStatus `json:"status"`
+	StatusMessage           string           `json:"status_message,omitempty"`
+	LastError               string           `json:"last_error,omitempty"`
+	Attempts                int              `json:"attempts"`
+	QueuePosition           int              `json:"queue_position,omitempty"`
+	NextProbeAt             *time.Time       `json:"next_probe_at,omitempty"`
+	NextProbeInSec          int64            `json:"next_probe_in_sec,omitempty"`
+	RecommendedPollAfterSec int              `json:"recommended_poll_after_sec,omitempty"`
+	SessionID               string           `json:"session_id,omitempty"`
+	AssignedGPU             AcceleratorType  `json:"assigned_gpu,omitempty"`
+	AssignedProvider        ProviderType     `json:"assigned_provider,omitempty"`
+	WarmPoolHeld            bool             `json:"warm_pool_held,omitempty"`
+	WarmPoolUntil           *time.Time       `json:"warm_pool_until,omitempty"`
+	HoldWarmMin             int              `json:"hold_warm_min,omitempty"`
+	MaxWaitMin              int              `json:"max_wait_min"`
+	StickyKey               string           `json:"sticky_key,omitempty"`
+	APIKeyID                string           `json:"api_key_id,omitempty"`
+	CallerName              string           `json:"caller_name,omitempty"`
+	IdempotencyKey          string           `json:"idempotency_key,omitempty"`
+	CreatedAt               time.Time        `json:"created_at"`
+	UpdatedAt               time.Time        `json:"updated_at"`
+	ExpiresAt               time.Time        `json:"expires_at"`
+	CompletedAt             *time.Time       `json:"completed_at,omitempty"`
+}
 
 // BackendAPIType identifies which Google Colab backend provisioned a runtime.
 type BackendAPIType string
@@ -44,14 +165,19 @@ type VMGPUTelemetry struct {
 	EverUsed          bool    `json:"ever_used"`
 }
 
-// VMResourceTelemetry matches Colab's Tornado `/api/colab/resources` out-of-band monitor.
+// VMResourceTelemetry matches Colab's Tornado `/api/colab/resources` out-of-band monitor
+// and live SSH host telemetry (CPU, RAM, Disk, and GPUs).
 type VMResourceTelemetry struct {
 	MemoryTotalBytes int64            `json:"memory_total_bytes"`
 	MemoryFreeBytes  int64            `json:"memory_free_bytes"`
 	MemoryUsedBytes  int64            `json:"memory_used_bytes"`
 	DiskTotalBytes   int64            `json:"disk_total_bytes"`
 	DiskUsedBytes    int64            `json:"disk_used_bytes"`
+	DiskFreeBytes    int64            `json:"disk_free_bytes,omitempty"`
 	HFCacheBytes     int64            `json:"hf_cache_bytes,omitempty"`
+	CPUCores         int              `json:"cpu_cores,omitempty"`
+	CPUModel         string           `json:"cpu_model,omitempty"`
+	LoadAvg1m        float64          `json:"load_avg_1m,omitempty"`
 	GPUs             []VMGPUTelemetry `json:"gpus"`
 	SampledAt        time.Time        `json:"sampled_at"`
 }
@@ -202,27 +328,75 @@ type RuntimeSession struct {
 	CreatedAt            time.Time            `json:"created_at"`
 	UpdatedAt            time.Time            `json:"updated_at"`
 	StoppedAt            *time.Time           `json:"stopped_at,omitempty"`
+
+	// v1.2 Multi-provider / SSH & Cloud GPU session metadata (backward-compatible omitempty)
+	Provider           ProviderType `json:"provider,omitempty"`
+	ExternalInstanceID string       `json:"external_instance_id,omitempty"`
+	GPUIndices         []int        `json:"gpu_indices,omitempty"`
+	SSHHost            string       `json:"ssh_host,omitempty"`
+	SSHPort            int          `json:"ssh_port,omitempty"`
+	RemoteWorkDir      string       `json:"remote_work_dir,omitempty"`
+	HourlyCostUSD      float64      `json:"hourly_cost_usd,omitempty"`
+	HourlyCostNative   float64      `json:"hourly_cost_native,omitempty"`
+	HourlyCostCurrency string       `json:"hourly_cost_currency,omitempty"`
+	RemoteGPUName      string       `json:"remote_gpu_name,omitempty"`
+
+	// v1.2 Scarce Flagship GPU Warm Pool (backward-compatible omitempty)
+	WarmPoolHeld        bool       `json:"warm_pool_held,omitempty"`
+	WarmPoolUntil       *time.Time `json:"warm_pool_until,omitempty"`
+	WarmPoolReusedCount int        `json:"warm_pool_reused_count,omitempty"`
+
+	// v1.2 Google Colab VM lifetime awareness & upstream reclaim attribution (backward-compatible omitempty)
+	MaxLifetimeSec       int64             `json:"max_lifetime_sec,omitempty"`
+	RemainingLifetimeSec int64             `json:"remaining_lifetime_sec,omitempty"`
+	IdleSec              int64             `json:"idle_sec,omitempty"`
+	LifetimeStage        LifetimeStage     `json:"lifetime_stage,omitempty"`
+	TerminationReason    TerminationReason `json:"termination_reason,omitempty"`
+
+	// v1.2 Exclusive Multi-Agent Lease Lock (Antigravity Swarm / Orca conflict prevention)
+	LeaseID          string     `json:"lease_id,omitempty"`
+	LeaseHolder      string     `json:"lease_holder,omitempty"`
+	LeaseTask        string     `json:"lease_task,omitempty"`
+	LeaseAcquiredAt  *time.Time `json:"lease_acquired_at,omitempty"`
+	LeaseExpiresAt   *time.Time `json:"lease_expires_at,omitempty"`
+	LeaseState       LeaseState `json:"lease_state,omitempty"`
+	ReuseEligible    *bool      `json:"reuse_eligible,omitempty"`
+	ReuseBlockReason string     `json:"reuse_block_reason,omitempty"`
 }
 
-// SessionAllocRequest specifies parameters for allocating a new Colab runtime via the pool router.
+// SessionAllocRequest specifies parameters for allocating a new runtime via the pool router.
 type SessionAllocRequest struct {
-	Name                 string            `json:"name,omitempty"`
-	Accelerator          AcceleratorType   `json:"accelerator"`
-	HighMem              bool              `json:"high_mem"`
-	RequireLargeVRAM     bool              `json:"require_large_vram,omitempty"`
-	Strategy             RoutingStrategy   `json:"strategy,omitempty"`
-	AccountSelector      string            `json:"account_selector,omitempty"` // ID, email, or tag:<name>
-	AllowedGroups        []string          `json:"allowed_groups,omitempty"`
-	ExcludedAccountIDs   []string          `json:"excluded_account_ids,omitempty"`
-	ExcludedAccountTiers []string          `json:"excluded_account_tiers,omitempty"`
-	AutoFallback         bool              `json:"auto_fallback"`
-	FallbackChain        []AcceleratorType `json:"fallback_chain,omitempty"`
-	StickyKey            string            `json:"sticky_key,omitempty"`
-	APIKeyID             string            `json:"api_key_id,omitempty"`
-	CallerName           string            `json:"caller_name,omitempty"`
-	ExperimentID         string                        `json:"experiment_id,omitempty"`
-	ShardIndex           *int                          `json:"shard_index,omitempty"`
-	OnProgress           func(stepEn, stepZh string)   `json:"-"`
+	Name                 string                      `json:"name,omitempty"`
+	Accelerator          AcceleratorType             `json:"accelerator"`
+	HighMem              bool                        `json:"high_mem"`
+	RequireLargeVRAM     bool                        `json:"require_large_vram,omitempty"`
+	Strategy             RoutingStrategy             `json:"strategy,omitempty"`
+	AccountSelector      string                      `json:"account_selector,omitempty"` // ID, email, or tag:<name>
+	AllowedGroups        []string                    `json:"allowed_groups,omitempty"`
+	ExcludedAccountIDs   []string                    `json:"excluded_account_ids,omitempty"`
+	ExcludedAccountTiers []string                    `json:"excluded_account_tiers,omitempty"`
+	AutoFallback         bool                        `json:"auto_fallback"`
+	FallbackChain        []AcceleratorType           `json:"fallback_chain,omitempty"`
+	StickyKey            string                      `json:"sticky_key,omitempty"`
+	APIKeyID             string                      `json:"api_key_id,omitempty"`
+	CallerName           string                      `json:"caller_name,omitempty"`
+	ExperimentID         string                      `json:"experiment_id,omitempty"`
+	ShardIndex           *int                        `json:"shard_index,omitempty"`
+	OnProgress           func(stepEn, stepZh string) `json:"-"`
+
+	// v1.2 Multi-provider & multi-GPU allocation controls (backward-compatible omitempty)
+	Provider              ProviderType `json:"provider,omitempty"`
+	GPUCount              int          `json:"gpu_count,omitempty"`
+	GPUIndices            []int        `json:"gpu_indices,omitempty"`
+	MaxPriceUSDHr         float64      `json:"max_price_usd_hr,omitempty"`
+	AllowExternalFallback bool         `json:"allow_external_fallback,omitempty"`
+
+	// v1.2 Exclusive Multi-Agent Lease Lock controls (backward-compatible omitempty)
+	LeaseHolder           string `json:"lease_holder,omitempty"`
+	LeaseTask             string `json:"lease_task,omitempty"`
+	LeaseTTLMin           int    `json:"lease_ttl_min,omitempty"`
+	FromGrabQueue         bool   `json:"-"`
+	MaxSlowAttempts       int    `json:"-"` // When >0 (used by grab_queue), stop after N slow (503/timeout) account probes instead of serially stalling across all accounts.
 }
 
 // SessionFilter filters active/historical RuntimeSessions.
@@ -231,6 +405,8 @@ type SessionFilter struct {
 	ExperimentID string `json:"experiment_id,omitempty"`
 	ActiveOnly   bool   `json:"active_only,omitempty"`
 	SyncBackend  bool   `json:"sync_backend,omitempty"`
+	// HistoryLimit bounds how many STOPPED/LOST historical rows are loaded alongside all active sessions (0 = unlimited).
+	HistoryLimit int `json:"history_limit,omitempty"`
 }
 
 // SessionSyncResult is returned by POST /api/v1/sessions/sync and SyncRemoteAssignments.

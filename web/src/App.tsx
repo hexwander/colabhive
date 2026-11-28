@@ -1,4 +1,4 @@
-import { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   DEFAULT_HARDWARE_CATALOG,
   type Account,
@@ -18,13 +18,13 @@ import {
   useColabHiveEvents,
 } from './lib/api';
 import { WS_V11_EVENT } from './lib/apiV11';
+import { usePolling } from './lib/usePolling';
 import { useI18n } from './i18n';
 import { AppShell } from './components/layout/AppShell';
 import { useRouter } from './components/layout/navigation';
 import {
-  DEMO_ACCOUNTS,
-  DEMO_DAEMON_HEALTH,
-  DEMO_QUOTA_SUMMARY,
+  EMPTY_DAEMON_HEALTH,
+  EMPTY_QUOTA_SUMMARY,
 } from './components/layout/telemetryUi';
 import { AgentConnectDrawer } from './components/connect/AgentConnectDrawer';
 import {
@@ -38,16 +38,18 @@ import { ObservatoryPage } from './pages/ObservatoryPage';
 import { TrayPopoverPage } from './pages/TrayPopoverPage';
 import { LandingPage } from './pages/LandingPage';
 import { getDemoSnapshot, isDemoSiteMode } from './lib/demoSiteAdapter';
-import { AppErrorBoundary, lazyWithRetry } from './components/ui/ErrorBoundary';
-
-const AccountPoolPage = lazyWithRetry(() => import('./pages/AccountPoolPage'));
-const SettingsPage = lazyWithRetry(() => import('./pages/SettingsPage'));
-const WorkbenchPage = lazyWithRetry(() => import('./pages/WorkbenchPage'));
-const AgentRouterPage = lazyWithRetry(() => import('./pages/AgentRouterPage'));
-const LLMDeployPage = lazyWithRetry(() => import('./pages/LLMDeployPage'));
-const MediaStudioPage = lazyWithRetry(() => import('./pages/MediaStudioPage'));
-const AppStorePage = lazyWithRetry(() => import('./pages/AppStorePage'));
-const SavingsPage = lazyWithRetry(() => import('./pages/SavingsPage'));
+import { AppErrorBoundary } from './components/ui/ErrorBoundary';
+import {
+  AccountPoolPage,
+  AgentRouterPage,
+  AppStorePage,
+  LLMDeployPage,
+  MediaStudioPage,
+  SavingsPage,
+  scheduleIdleRoutePreload,
+  SettingsPage,
+  WorkbenchPage,
+} from './lib/routePreload';
 
 /** Calm layered placeholder shown while a lazy route chunk loads. */
 function RouteSkeleton() {
@@ -88,12 +90,22 @@ export default function App() {
   const isLandingPage = route.section === 'landing';
 
   const [summary, setSummary] = useState<QuotaSummary>(() =>
-    isDemoSiteMode() ? getDemoSnapshot().summary : DEMO_QUOTA_SUMMARY,
+    isDemoSiteMode() ? getDemoSnapshot().summary : EMPTY_QUOTA_SUMMARY,
   );
   const [accounts, setAccounts] = useState<Account[]>(() =>
-    isDemoSiteMode() ? getDemoSnapshot().accounts : DEMO_ACCOUNTS,
+    isDemoSiteMode() ? getDemoSnapshot().accounts : [],
   );
-  const [health, setHealth] = useState<DaemonHealthStatus>(DEMO_DAEMON_HEALTH);
+  const [health, setHealth] = useState<DaemonHealthStatus>(() =>
+    isDemoSiteMode()
+      ? {
+          ...EMPTY_DAEMON_HEALTH,
+          healthy: true,
+          version: '1.2.0-demo',
+          anti_zombie_armed: true,
+          contributor_firewall_on: true,
+        }
+      : EMPTY_DAEMON_HEALTH,
+  );
   const [experiments, setExperiments] = useState<Experiment[]>(() =>
     isDemoSiteMode() ? getDemoSnapshot().experiments : [],
   );
@@ -118,7 +130,11 @@ export default function App() {
     setConnectDrawerOpen(true);
   }, []);
 
+  const syncInFlightRef = useRef<boolean>(false);
+
   const syncTelemetry = useCallback(async (forceQuotaRefresh = false) => {
+    if (syncInFlightRef.current && !forceQuotaRefresh) return;
+    syncInFlightRef.current = true;
     setRefreshing(true);
     try {
       const h = await api.getHealth();
@@ -136,7 +152,7 @@ export default function App() {
           api.listAccounts(),
           api.getHardwareCatalog().catch(() => DEFAULT_HARDWARE_CATALOG),
           api.listExperiments().catch(() => [] as Experiment[]),
-          api.listSessions().catch(() => [] as RuntimeSession[]),
+          api.listSessions({ active_only: true }).catch(() => [] as RuntimeSession[]),
         ]);
         if (s && typeof s === 'object') {
           setSummary(s);
@@ -151,12 +167,15 @@ export default function App() {
       } catch (innerErr) {
         if (innerErr instanceof APIError && (innerErr.status === 401 || innerErr.status === 403)) {
           setAuthLocked(true);
+        } else {
+          setOfflineSnapshot(true);
         }
       }
     } catch {
       // Backend daemon not running yet — retain crisp reference telemetry snapshot
       setOfflineSnapshot(true);
     } finally {
+      syncInFlightRef.current = false;
       setRefreshing(false);
       setTelemetryReady(true);
     }
@@ -168,7 +187,7 @@ export default function App() {
       const detail = (e as CustomEvent<{ hasToken?: boolean }>).detail;
       if (detail?.hasToken) {
         setAuthLocked(false);
-        void syncTelemetry(false);
+        void syncTelemetry(true);
       } else {
         setAuthLocked(true);
       }
@@ -181,14 +200,24 @@ export default function App() {
     };
   }, [syncTelemetry]);
 
+  // Initial public health + telemetry discovery (runs once on entering console routes)
   useEffect(() => {
     if (route.isPublicPortal || isTrayPopover || isLandingPage) return;
-    syncTelemetry(false);
-    const interval = window.setInterval(() => {
-      syncTelemetry(false);
-    }, 30_000);
-    return () => window.clearInterval(interval);
+    void syncTelemetry(false);
+    scheduleIdleRoutePreload();
   }, [isLandingPage, isTrayPopover, route.isPublicPortal, syncTelemetry]);
+
+  // AGY-20: Visibility-aware, in-flight & authLocked-gated 30s background telemetry poll
+  usePolling(
+    () => syncTelemetry(false),
+    {
+      intervalMs: 30_000,
+      enabled: !route.isPublicPortal && !isTrayPopover && !isLandingPage && !authLocked,
+      visibleOnly: true,
+      immediate: false,
+      refreshOnVisible: true,
+    },
+  );
 
   const handleRefreshOneAccount = useCallback(async (accountId: string) => {
     try {
@@ -200,6 +229,49 @@ export default function App() {
       // Ignore in offline snapshot mode
     }
   }, []);
+
+  // Pause all CSS animations immediately when minimized/hidden to slash WebView2 GPU process CPU.
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const syncHiddenAttr = () => {
+      document.documentElement.dataset.pageHidden =
+        document.visibilityState === 'hidden' ? 'true' : 'false';
+    };
+    syncHiddenAttr();
+    document.addEventListener('visibilitychange', syncHiddenAttr);
+    return () => {
+      document.removeEventListener('visibilitychange', syncHiddenAttr);
+      delete document.documentElement.dataset.pageHidden;
+    };
+  }, []);
+
+  // Coalesce bursty WS session/experiment updates into a single debounced `/pool/summary` fetch (P2-7).
+  const summaryDebounceRef = useRef<number | null>(null);
+  const scheduleSummaryRefresh = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (summaryDebounceRef.current !== null) return;
+    summaryDebounceRef.current = window.setTimeout(() => {
+      summaryDebounceRef.current = null;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      api
+        .getQuotaSummary(false)
+        .then((s) => {
+          if (s && typeof s === 'object') setSummary(s);
+        })
+        .catch(() => {});
+    }, 2000);
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (summaryDebounceRef.current !== null) {
+        window.clearTimeout(summaryDebounceRef.current);
+        summaryDebounceRef.current = null;
+      }
+    },
+    [],
+  );
 
   // Real-time WebSocket updates (`/ws/events`)
   const handleWsEvent = useCallback((evt: WSEvent) => {
@@ -227,12 +299,7 @@ export default function App() {
           ? prev.map((s) => (s.id === updated.id ? updated : s))
           : [updated, ...prev];
       });
-      api
-        .getQuotaSummary(false)
-        .then((s) => {
-          if (s && typeof s === 'object') setSummary(s);
-        })
-        .catch(() => {});
+      scheduleSummaryRefresh();
     } else if (
       evt.type === 'experiment_updated' ||
       evt.type === 'guardrail_preempt' ||
@@ -249,12 +316,7 @@ export default function App() {
           });
         }
       }
-      api
-        .getQuotaSummary(false)
-        .then((s) => {
-          if (s && typeof s === 'object') setSummary(s);
-        })
-        .catch(() => {});
+      scheduleSummaryRefresh();
     } else if (
       evt.type === 'llm_gateway_updated' ||
       evt.type === 'app_instance_updated' ||
@@ -265,7 +327,7 @@ export default function App() {
         window.dispatchEvent(new CustomEvent<WSEvent>(WS_V11_EVENT, { detail: evt }));
       }
     }
-  }, []);
+  }, [scheduleSummaryRefresh]);
 
   const wsAllowed =
     !route.isPublicPortal &&
@@ -336,6 +398,7 @@ export default function App() {
             <MediaStudioPage
               accounts={accounts}
               summary={summary}
+              deploymentMode={health.deployment_mode}
               onNavigate={(path) => route.navigate(path)}
             />
           )}
@@ -376,13 +439,17 @@ export default function App() {
             <AccountPoolPage
               accounts={accounts}
               deploymentMode={health.deployment_mode}
-              onAccountsChanged={() => syncTelemetry(true)}
+              onAccountsChanged={() => syncTelemetry(false)}
             />
           )}
 
           {route.section === 'workbench' && (
             <WorkbenchPage
               experimentId={route.experimentId}
+              initialSessions={sessions}
+              initialAccounts={accounts}
+              initialExperiments={experiments}
+              initialHardwareCatalog={hardwareCatalog}
               onOpenConnect={() => openConnectDrawer()}
               onNavigate={(path) => route.navigate(path)}
               onSessionsSynced={() => void syncTelemetry(false)}
@@ -391,6 +458,8 @@ export default function App() {
 
           {route.section === 'router' && (
             <AgentRouterPage
+              initialSessions={sessions}
+              initialAccounts={accounts}
               deploymentMode={health.deployment_mode}
               publicUrl={health.public_url}
               onOpenConnect={() => openConnectDrawer()}

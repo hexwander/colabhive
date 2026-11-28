@@ -331,7 +331,7 @@ func (e *Engine) reconcileAllAssignmentsBestEffort(ctx context.Context) {
 			continue
 		}
 		acc := e.lookupAccountBestEffort(ctx, s.AccountID)
-		if e.isDemoSession(acc, s) {
+		if e.isDemoSession(acc, s) || isExternalProvider(effectiveSessionProvider(s, acc)) {
 			continue
 		}
 		accessTok, proxyURL, cErr := e.acquireCredentials(ctx, acc)
@@ -444,11 +444,11 @@ func isTransientWSCloseError(err error) bool {
 }
 
 type jupyterWireMsg struct {
-	Channel      string                 `json:"channel,omitempty"`
-	Header       map[string]any         `json:"header"`
-	ParentHeader map[string]any         `json:"parent_header"`
-	Metadata     map[string]any         `json:"metadata"`
-	Content      map[string]any         `json:"content"`
+	Channel      string         `json:"channel,omitempty"`
+	Header       map[string]any `json:"header"`
+	ParentHeader map[string]any `json:"parent_header"`
+	Metadata     map[string]any `json:"metadata"`
+	Content      map[string]any `json:"content"`
 }
 
 func (e *Engine) runSilentPrelude(
@@ -589,25 +589,93 @@ func (e *Engine) executeOnSession(
 	code string,
 	execFileLabel string,
 ) (*models.KernelExecResult, error) {
+	return e.executeOnSessionInternal(ctx, sess, req, code, execFileLabel, sessionExecOptions{})
+}
+
+type sessionExecOptions struct {
+	allowDraining   bool
+	serviceCleanup  bool
+	expectedLeaseID string
+}
+
+func (e *Engine) executeOnSessionInternal(
+	ctx context.Context, sess *models.RuntimeSession, req models.KernelExecRequest, code, execFileLabel string, opts sessionExecOptions,
+) (*models.KernelExecResult, error) {
 	acc := e.lookupAccountBestEffort(ctx, sess.AccountID)
 	mem := e.getOrCreateMemState(sess.ID, sess.ProxyToken)
 
 	now := time.Now().UTC()
-	if !req.Silent {
-		_, _ = e.mutateSessionState(ctx, sess, false, func(cur *models.RuntimeSession) bool {
-			if cur.Status != models.SessionZombieAlert {
-				cur.Status = models.SessionBusy
-				cur.UpdatedAt = now
-				return true
-			}
+	var admitted bool
+	var busyRejectErr error
+	expectedLeaseID := sess.LeaseID
+	if opts.serviceCleanup {
+		expectedLeaseID = opts.expectedLeaseID
+	}
+	caller := DeriveLeaseHolder("", req.CallerName, req.StickyKey)
+	_, mErr := e.mutateSessionState(ctx, sess, true, func(cur *models.RuntimeSession) bool {
+		busyRejectErr = nil
+		if (cur.Status == models.SessionDraining && !opts.allowDraining) || cur.Status == models.SessionStopped || cur.Status == models.SessionLost {
+			busyRejectErr = fmt.Errorf("runtime: session %s is %s and cannot accept new execution", cur.ID, cur.Status)
 			return false
-		})
+		}
+		if cur.LeaseID != expectedLeaseID {
+			busyRejectErr = models.ErrSessionLeaseMismatch
+			return false
+		}
+		if callerKey := strings.TrimSpace(req.APIKeyID); callerKey != "" && (cur.AdoptedExternal || cur.APIKeyID != callerKey) {
+			busyRejectErr = fmt.Errorf("permission denied: session %q does not belong to caller API key", cur.ID)
+			return false
+		}
+		if cur.WarmPoolHeld {
+			if holder := strings.TrimSpace(cur.LeaseHolder); holder != "" && !strings.EqualFold(holder, caller) &&
+				(cur.LeaseExpiresAt == nil || now.Before(*cur.LeaseExpiresAt)) {
+				busyRejectErr = &SessionLockedError{SessionID: cur.ID, Holder: holder, Task: cur.LeaseTask, ExpiresAt: cur.LeaseExpiresAt}
+				return false
+			}
+			cur.WarmPoolHeld, cur.WarmPoolUntil = false, nil
+			cur.WarmPoolReusedCount++
+			cur.StatusMessage = "Claimed from warm pool for execution"
+		}
+		if !admitted {
+			mem.mu.Lock()
+			mem.activeExecs++
+			mem.mu.Unlock()
+			admitted = true
+		}
+		if !opts.serviceCleanup && !opts.allowDraining && !cur.AdoptedExternal && caller != "" && e.CheckSessionLeaseAccess(cur, caller, false) == nil && (cur.LeaseHolder != "" || strings.TrimSpace(req.StickyKey) != "") {
+			holder := firstNonEmpty(cur.LeaseHolder, caller)
+			ttl := serviceAwareLeaseTTL(holder, 0)
+			if cur.LeaseID == "" {
+				setNewSessionLease(cur, holder, cur.LeaseTask, ttl, now)
+			} else if exp := now.Add(ttl); cur.LeaseExpiresAt == nil || cur.LeaseExpiresAt.Before(exp) {
+				cur.LeaseExpiresAt = &exp
+			}
+		}
+		if cur.Status != models.SessionZombieAlert && cur.Status != models.SessionDraining {
+			cur.Status = models.SessionBusy
+			cur.UpdatedAt = now
+			PopulateSessionLeaseState(cur, now)
+			return true
+		}
+		return false
+	})
+	if admitted {
+		defer e.finishSessionExecution(ctx, sess, mem)
+	}
+	if busyRejectErr != nil {
+		return nil, busyRejectErr
+	}
+	if mErr != nil {
+		return nil, mErr
 	}
 
 	var res *models.KernelExecResult
 	var err error
+	isExternal := isExternalProvider(effectiveSessionProvider(sess, acc))
 	if e.isDemoSession(acc, sess) {
 		res, err = e.executeDemoCode(ctx, acc, sess, mem, req, code)
+	} else if isExternal {
+		res, err = e.executeExternalCode(ctx, acc, sess, mem, req, code)
 	} else {
 		proxyTok, httpClient, wsDialer, pErr := e.prepareSessionProxyClient(ctx, acc, sess, mem)
 		if pErr != nil {
@@ -655,7 +723,7 @@ func (e *Engine) executeOnSession(
 			// On Jupyter WS handshake 404 (kernel restarted/culled or still registering on a live VM),
 			// attempt ONE idempotent kernel re-bootstrap before declaring SessionLost!
 			var st404 *httpStatusError
-			if err != nil && ctx.Err() == nil && !isPostWriteExecError(err) &&
+			if !opts.serviceCleanup && !opts.allowDraining && err != nil && ctx.Err() == nil && !isPostWriteExecError(err) &&
 				errors.As(err, &st404) && st404.StatusCode == http.StatusNotFound &&
 				!strings.Contains(strings.ToLower(err.Error()), "no longer present") &&
 				httpClient != nil && sess.ProxyURL != "" {
@@ -687,16 +755,16 @@ func (e *Engine) executeOnSession(
 			}
 		}
 	}
+	if opts.serviceCleanup || opts.allowDraining {
+		return res, err
+	}
 
 	doneAt := time.Now().UTC()
-	if err != nil && ctx.Err() == nil && (isPostWriteExecError(err) || isPreAcceptWSDropError(err)) {
+	if err != nil && ctx.Err() == nil && !isExternal && (isPostWriteExecError(err) || isPreAcceptWSDropError(err)) {
 		// Transient WS drop: only mark LOST if the VM actually disappeared upstream!
 		if !e.confirmEndpointGoneBestEffort(ctx, acc, sess) {
 			_, _ = e.mutateSessionState(ctx, sess, false, func(cur *models.RuntimeSession) bool {
 				cur.ZMQReconnectCount++
-				if !req.Silent && cur.Status != models.SessionZombieAlert {
-					cur.Status = models.SessionIdle
-				}
 				cur.UpdatedAt = doneAt
 				return true
 			})
@@ -707,11 +775,14 @@ func (e *Engine) executeOnSession(
 		}
 	}
 
-	if err != nil && ctx.Err() == nil && isDeadVMOrAuthExecError(err) {
+	if err != nil && ctx.Err() == nil && !isExternal && isDeadVMOrAuthExecError(err) {
 		// Dead/preempted VM or upstream Google OAuth failure:
 		// NEVER overwrite Status=SessionIdle or KeepaliveHealthy=true!
 		transitioned := false
 		_, _ = e.mutateSessionState(ctx, sess, false, func(cur *models.RuntimeSession) bool {
+			if cur.Status == models.SessionDraining || cur.Status == models.SessionZombieAlert {
+				return false
+			}
 			cur.Status = models.SessionLost
 			cur.KeepaliveHealthy = false
 			cur.StatusMessage = fmt.Sprintf("Runtime lost mid-execution: %v", err)
@@ -742,8 +813,8 @@ func (e *Engine) executeOnSession(
 
 	if !req.Silent {
 		updated, _ := e.mutateSessionState(ctx, sess, false, func(cur *models.RuntimeSession) bool {
-			if cur.Status != models.SessionZombieAlert {
-				cur.Status = models.SessionIdle
+			if cur.Status == models.SessionDraining || cur.Status == models.SessionZombieAlert {
+				return false
 			}
 			if err == nil {
 				cur.LastExecutionAt = &doneAt
@@ -764,6 +835,36 @@ func (e *Engine) executeOnSession(
 	}
 
 	return res, err
+}
+
+func (e *Engine) finishSessionExecution(ctx context.Context, sess *models.RuntimeSession, mem *sessionMemState) {
+	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	var decremented bool
+	var becameIdle bool
+	updated, err := e.mutateSessionState(finishCtx, sess, true, func(cur *models.RuntimeSession) bool {
+		mem.mu.Lock()
+		defer mem.mu.Unlock()
+		if !decremented {
+			mem.activeExecs--
+			decremented = true
+		}
+		becameIdle = mem.activeExecs == 0 && cur.Status == models.SessionBusy
+		if becameIdle {
+			cur.Status = models.SessionIdle
+			cur.UpdatedAt = warmPoolNow()
+			PopulateSessionLeaseState(cur, cur.UpdatedAt)
+		}
+		return becameIdle
+	})
+	if !decremented {
+		mem.mu.Lock()
+		mem.activeExecs--
+		mem.mu.Unlock()
+	}
+	if err == nil && becameIdle {
+		e.publishEvent(models.WSEventSessionUpdated, updated)
+	}
 }
 
 func isDeadVMOrAuthExecError(err error) bool {
@@ -814,7 +915,7 @@ func (e *Engine) resolveOrProvisionExecSessionWithFlag(ctx context.Context, req 
 			if callerKey != "" && (sess.AdoptedExternal || sess.APIKeyID != callerKey) {
 				return nil, false, fmt.Errorf("permission denied: session %q does not belong to caller API key", req.SessionID)
 			}
-			if sess.Status != models.SessionStopped && sess.Status != models.SessionLost {
+			if sess.Status != models.SessionStopped && sess.Status != models.SessionLost && sess.Status != models.SessionDraining {
 				return sess, false, nil
 			}
 		}
@@ -1572,6 +1673,9 @@ func (e *Engine) ListFiles(ctx context.Context, sessionID string, remotePath str
 	if e.isDemoSession(acc, sess) {
 		return e.listDemoFiles(mem, remotePath), nil
 	}
+	if isExternalProvider(effectiveSessionProvider(sess, acc)) {
+		return e.listExternalFiles(ctx, acc, sess, remotePath)
+	}
 
 	proxyTok, httpClient, _, pErr := e.prepareSessionProxyClient(ctx, acc, sess, mem)
 	if pErr != nil {
@@ -1648,6 +1752,9 @@ func (e *Engine) UploadFile(ctx context.Context, sessionID string, remotePath st
 	if e.isDemoSession(acc, sess) {
 		e.writeDemoFile(mem, remotePath, data)
 		return nil
+	}
+	if isExternalProvider(effectiveSessionProvider(sess, acc)) {
+		return e.uploadExternalFile(ctx, acc, sess, remotePath, data)
 	}
 
 	proxyTok, httpClient, _, pErr := e.prepareSessionProxyClient(ctx, acc, sess, mem)
@@ -1737,6 +1844,9 @@ func (e *Engine) DownloadFile(ctx context.Context, sessionID string, remotePath 
 	if e.isDemoSession(acc, sess) {
 		return e.readDemoFile(mem, remotePath)
 	}
+	if isExternalProvider(effectiveSessionProvider(sess, acc)) {
+		return e.downloadExternalFile(ctx, acc, sess, remotePath)
+	}
 
 	proxyTok, httpClient, _, pErr := e.prepareSessionProxyClient(ctx, acc, sess, mem)
 	if pErr != nil {
@@ -1803,6 +1913,9 @@ func (e *Engine) DeleteFile(ctx context.Context, sessionID string, remotePath st
 		e.deleteDemoFile(mem, remotePath)
 		return nil
 	}
+	if isExternalProvider(effectiveSessionProvider(sess, acc)) {
+		return e.deleteExternalFile(ctx, acc, sess, remotePath)
+	}
 
 	proxyTok, httpClient, _, pErr := e.prepareSessionProxyClient(ctx, acc, sess, mem)
 	if pErr != nil {
@@ -1851,6 +1964,12 @@ func (e *Engine) InstallPackages(
 		}
 	}
 
+	acc := e.lookupAccountBestEffort(ctx, sess.AccountID)
+	mem := e.getOrCreateMemState(sess.ID, sess.ProxyToken)
+	if !e.isDemoSession(acc, sess) && isExternalProvider(effectiveSessionProvider(sess, acc)) {
+		return e.installExternalPackages(ctx, acc, sess, mem, cleanPkgs, requirementsTxt)
+	}
+
 	var argsList []string
 	if strings.TrimSpace(requirementsTxt) != "" {
 		// Support either inline requirements content or an already-uploaded `/content/...` path.
@@ -1870,8 +1989,6 @@ func (e *Engine) InstallPackages(
 		return nil, errors.New("at least one package or requirements_txt must be supplied")
 	}
 
-	acc := e.lookupAccountBestEffort(ctx, sess.AccountID)
-	mem := e.getOrCreateMemState(sess.ID, sess.ProxyToken)
 	if e.isDemoSession(acc, sess) {
 		mem.mu.Lock()
 		mem.installedPkgs = append(mem.installedPkgs, cleanPkgs...)

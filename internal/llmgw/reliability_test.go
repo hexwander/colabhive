@@ -12,11 +12,61 @@ import (
 	"time"
 
 	"github.com/colabhive/colabhive/internal/models"
+	"github.com/colabhive/colabhive/internal/runtime"
 )
 
 type stubLLMExecRuntime struct {
 	models.RuntimeEngine
 	execFn func(ctx context.Context, req models.KernelExecRequest) (*models.KernelExecResult, error)
+}
+
+type gatewayFailoverRuntime struct {
+	*stubLLMExecRuntime
+	current      *models.RuntimeSession
+	lookupErr    error
+	stoppedID    string
+	stoppedLease string
+}
+
+func (rt *gatewayFailoverRuntime) GetSession(_ context.Context, _ string) (*models.RuntimeSession, error) {
+	return rt.current, rt.lookupErr
+}
+
+func (rt *gatewayFailoverRuntime) StopSessionIfLease(_ context.Context, sessionID, leaseID string) error {
+	rt.stoppedID, rt.stoppedLease = sessionID, leaseID
+	return nil
+}
+
+func (rt *gatewayFailoverRuntime) CreateSession(_ context.Context, _ models.SessionAllocRequest) (*models.RuntimeSession, error) {
+	return &models.RuntimeSession{ID: "sess_owned_replacement", LeaseID: "lease_new", LeaseHolder: "llmgw", Status: models.SessionIdle, Accelerator: models.AcceleratorT4}, nil
+}
+
+func TestFailoverChecksCurrentReplacementAndClearsOldProvenance(t *testing.T) {
+	transient := errors.New("temporary storage error")
+	rt := &gatewayFailoverRuntime{
+		stubLLMExecRuntime: &stubLLMExecRuntime{execFn: func(context.Context, models.KernelExecRequest) (*models.KernelExecResult, error) {
+			return &models.KernelExecResult{Status: "ok"}, nil
+		}},
+		current:   &models.RuntimeSession{ID: "sess_current_replacement", LeaseID: "lease_current", Status: models.SessionError},
+		lookupErr: transient,
+	}
+	svc := &Service{rt: rt, cfg: Config{DemoMode: true}, status: models.LLMGatewayStatus{
+		SessionID: rt.current.ID, LeaseID: rt.current.LeaseID, State: models.LLMStateReady, Running: true,
+	}, attachment: runtime.AttachSessionResult{LeaseID: rt.current.LeaseID, PriorLeaseHolder: "old-workbench"}, bootID: "old-boot"}
+	dead := activeRuntimeSnap{sessionID: "sess_previously_dead"}
+	if _, err := svc.failoverFromDeadSession(context.Background(), dead); !errors.Is(err, transient) || rt.stoppedID != "" {
+		t.Fatalf("transient lookup triggered destructive failover: %v, stopped %q", err, rt.stoppedID)
+	}
+	rt.lookupErr = nil
+	if _, err := svc.failoverFromDeadSession(context.Background(), dead); err != nil {
+		t.Fatal(err)
+	}
+	if rt.stoppedID != rt.current.ID || rt.stoppedLease != rt.current.LeaseID {
+		t.Fatalf("failover targeted stale binding: %q %q", rt.stoppedID, rt.stoppedLease)
+	}
+	if status := svc.Status(); status.SessionID != "sess_owned_replacement" || status.ReusedSession || status.LeaseID != "lease_new" || svc.attachment.PriorLeaseHolder != "" || svc.bootID != "" {
+		t.Fatalf("new owned allocation retained stale provenance: %+v %+v", status, svc.attachment)
+	}
 }
 
 func (s *stubLLMExecRuntime) ExecuteCode(ctx context.Context, req models.KernelExecRequest) (*models.KernelExecResult, error) {

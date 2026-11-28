@@ -64,9 +64,12 @@ type desktopApp struct {
 
 	wmTaskbarCreated uint32
 
-	wvMgr       *webviewManager
-	mainSurface *webviewSurface
-	traySurface *webviewSurface
+	wvMgr            *webviewManager
+	wvInitTried      bool
+	mainSurface      *webviewSurface
+	traySurface      *webviewSurface
+	mainSuspendTimer *time.Timer
+	traySuspendTimer *time.Timer
 
 	quitting         atomic.Bool
 	minimizeHintSent atomic.Bool
@@ -194,75 +197,13 @@ func Run(ctx context.Context, cfg Config) error {
 	app.addOrRestoreTrayIcon(true)
 	defer app.deleteTrayIcon()
 
-	// 6. Initialize Shared Edge WebView2 Environment & Both Surfaces (`/` + `/tray?native=1`)
-	if mgr, wvErr := newWebviewManager(); wvErr == nil {
-		app.wvMgr = mgr
-
-		if app.hwndMain != 0 {
-			var mainSurf *webviewSurface
-			mainSurf = newWebviewSurface(
-				app.hwndMain,
-				cp.BaseURL+"/",
-				false,
-				!cfg.StartMinimized,
-				app.autoStartEnabled,
-				func(raw string) {
-					app.dispatch(func() { app.handleWebViewRawMessage(mainSurf, raw) })
-				},
-				nil,
-				func() {
-					app.dispatch(func() { app.onMainWebViewFailed() })
-				},
-				func(delay time.Duration) {
-					time.AfterFunc(delay, func() {
-						app.dispatch(func() {
-							if app.mainSurface != nil {
-								app.mainSurface.retryInitialNavigation()
-							}
-						})
-					})
-				},
-			)
-			app.mainSurface = mainSurf
-			mgr.attachSurface(app.mainSurface)
-		}
-
-		if app.hwndTrayFlyout != 0 {
-			// Keep initialVisible=true while HWND is SW_HIDE so `/tray` pre-renders DOM & telemetry
-			// in background for instant 0ms first left-click pop-up!
-			var traySurf *webviewSurface
-			traySurf = newWebviewSurface(
-				app.hwndTrayFlyout,
-				cp.BaseURL+"/tray?native=1",
-				true,
-				true,
-				app.autoStartEnabled,
-				func(raw string) {
-					app.dispatch(func() { app.handleWebViewRawMessage(traySurf, raw) })
-				},
-				func() {
-					app.dispatch(func() { app.hideTrayFlyout() })
-				},
-				func() {
-					app.dispatch(func() { app.onTrayWebViewFailed() })
-				},
-				func(delay time.Duration) {
-					time.AfterFunc(delay, func() {
-						app.dispatch(func() {
-							if app.traySurface != nil {
-								app.traySurface.retryInitialNavigation()
-							}
-						})
-					})
-				},
-			)
-			app.traySurface = traySurf
-			mgr.attachSurface(app.traySurface)
-		}
-	}
-
-	// 7. Show Main Window on startup unless `--minimized` / `--tray-only` was requested
+	// 6. Lazy WebView2 Initialization for Low Idle RAM & CPU:
+	//    - When started with `--minimized` / `--tray-only` (e.g. Windows autostart), do NOT spawn
+	//      any Edge WebView2 process until the user actually opens the main window or tray flyout!
+	//    - Even when opening normally, NEVER pre-spawn the hidden `/tray` WebView2 renderer process
+	//      until the user clicks the tray icon (saves ~100 MB RAM and a full Chromium renderer).
 	if !cfg.StartMinimized {
+		app.ensureMainSurface()
 		app.showMainWindow("/")
 	}
 
@@ -457,6 +398,8 @@ func (a *desktopApp) initWin32ResourcesAndWindows() error {
 }
 
 func (a *desktopApp) cleanupWin32Resources() {
+	a.cancelSuspendTimer(&a.mainSuspendTimer)
+	a.cancelSuspendTimer(&a.traySuspendTimer)
 	if a.wvMgr != nil {
 		a.wvMgr.closeAll()
 		a.wvMgr = nil
@@ -509,18 +452,20 @@ func (a *desktopApp) getTrayHostHWND() uintptr {
 	return hwnd
 }
 
-func (a *desktopApp) dispatch(fn func()) {
+func (a *desktopApp) dispatch(fn func()) bool {
 	if fn == nil || a.quitting.Load() {
-		return
+		return false
 	}
 	a.dispatchMu.Lock()
 	a.dispatchQ = append(a.dispatchQ, fn)
 	hwnd := a.hwndTrayHost
 	a.dispatchMu.Unlock()
 
-	if hwnd != 0 {
-		_, _, _ = procPostMessageW.Call(hwnd, wmAppDispatchQueue, 0, 0)
+	if hwnd == 0 {
+		return false
 	}
+	r1, _, _ := procPostMessageW.Call(hwnd, wmAppDispatchQueue, 0, 0)
+	return r1 != 0
 }
 
 func (a *desktopApp) drainDispatchQueue() {
@@ -575,10 +520,20 @@ func (a *desktopApp) handleDesktopBridge(ctx context.Context, req server.Desktop
 
 	done := make(chan struct{})
 	var execErr error
-	a.dispatch(func() {
+	var aborted atomic.Bool
+	posted := a.dispatch(func() {
+		// Do not execute a queued UI mutation if the HTTP caller already timed out or cancelled (D04).
+		if aborted.Load() || ctx.Err() != nil {
+			close(done)
+			return
+		}
 		execErr = a.executeActionOnUIThread(act, route, req.Enabled)
 		close(done)
 	})
+	if !posted {
+		aborted.Store(true)
+		return a.snapshotState(), errors.New("desktop UI message queue unavailable (PostMessageW failed)")
+	}
 
 	timer := time.NewTimer(2 * time.Second)
 	defer timer.Stop()
@@ -587,10 +542,13 @@ func (a *desktopApp) handleDesktopBridge(ctx context.Context, req server.Desktop
 	case <-done:
 		return a.snapshotState(), execErr
 	case <-ctx.Done():
+		aborted.Store(true)
 		return a.snapshotState(), ctx.Err()
 	case <-a.quitDoneCh:
+		aborted.Store(true)
 		return a.snapshotState(), nil
 	case <-timer.C:
+		aborted.Store(true)
 		return a.snapshotState(), errors.New("desktop UI thread dispatch timed out")
 	}
 }
@@ -735,8 +693,139 @@ func (a *desktopApp) setAutoStartState(enabled bool) {
 }
 
 // ============================================================================
-// Main Window & Magpie Tray Flyout Window Actions
+// Main Window & Magpie Tray Flyout Window Actions (Lazy WebView2 + TrySuspend)
 // ============================================================================
+
+const (
+	mainHiddenSuspendDelay = 10 * time.Second
+	trayHiddenSuspendDelay = 3 * time.Second
+)
+
+func (a *desktopApp) cancelSuspendTimer(slot **time.Timer) {
+	if slot == nil || *slot == nil {
+		return
+	}
+	(*slot).Stop()
+	*slot = nil
+}
+
+func (a *desktopApp) scheduleSurfaceSuspend(slot **time.Timer, surf *webviewSurface, delay time.Duration) {
+	a.cancelSuspendTimer(slot)
+	if surf == nil || delay <= 0 {
+		return
+	}
+	*slot = time.AfterFunc(delay, func() {
+		a.dispatch(func() {
+			if surf != nil && !surf.visible {
+				surf.trySuspend()
+			}
+		})
+	})
+}
+
+func (a *desktopApp) ensureWebviewManager() *webviewManager {
+	if a.wvMgr != nil {
+		return a.wvMgr
+	}
+	if a.wvInitTried {
+		return nil
+	}
+	a.wvInitTried = true
+	if mgr, err := newWebviewManager(); err == nil {
+		a.wvMgr = mgr
+	}
+	return a.wvMgr
+}
+
+func (a *desktopApp) ensureMainSurface() *webviewSurface {
+	if a.mainSurface != nil {
+		return a.mainSurface
+	}
+	if a.hwndMain == 0 {
+		return nil
+	}
+	cp := a.getCP()
+	if cp == nil || cp.BaseURL == "" {
+		return nil
+	}
+	mgr := a.ensureWebviewManager()
+	if mgr == nil || mgr.isFailed() {
+		return nil
+	}
+	var mainSurf *webviewSurface
+	mainSurf = newWebviewSurface(
+		a.hwndMain,
+		cp.BaseURL+"/",
+		false,
+		true,
+		a.autoStartEnabled,
+		func(raw string) {
+			a.dispatch(func() { a.handleWebViewRawMessage(mainSurf, raw) })
+		},
+		nil,
+		func() {
+			a.dispatch(func() { a.onMainWebViewFailed() })
+		},
+		func(delay time.Duration) {
+			time.AfterFunc(delay, func() {
+				a.dispatch(func() {
+					if a.mainSurface != nil {
+						a.mainSurface.retryInitialNavigation()
+					}
+				})
+			})
+		},
+	)
+	a.mainSurface = mainSurf
+	mgr.attachSurface(a.mainSurface)
+	return a.mainSurface
+}
+
+func (a *desktopApp) ensureTraySurface() *webviewSurface {
+	if a.traySurface != nil {
+		return a.traySurface
+	}
+	if a.hwndTrayFlyout == 0 {
+		return nil
+	}
+	cp := a.getCP()
+	if cp == nil || cp.BaseURL == "" {
+		return nil
+	}
+	mgr := a.ensureWebviewManager()
+	if mgr == nil || mgr.isFailed() {
+		return nil
+	}
+	var traySurf *webviewSurface
+	traySurf = newWebviewSurface(
+		a.hwndTrayFlyout,
+		cp.BaseURL+"/tray?native=1",
+		true,
+		true,
+		a.autoStartEnabled,
+		func(raw string) {
+			a.dispatch(func() { a.handleWebViewRawMessage(traySurf, raw) })
+		},
+		func() {
+			a.dispatch(func() { a.hideTrayFlyout() })
+		},
+		func() {
+			a.dispatch(func() { a.onTrayWebViewFailed() })
+		},
+		func(delay time.Duration) {
+			time.AfterFunc(delay, func() {
+				a.dispatch(func() {
+					if a.traySurface != nil {
+						a.traySurface.retryInitialNavigation()
+					}
+				})
+			})
+		},
+	)
+	a.traySurface = traySurf
+	mgr.attachSurface(a.traySurface)
+	return a.traySurface
+}
 
 func (a *desktopApp) onMainWebViewFailed() {
 	a.stateMu.RLock()
@@ -775,6 +864,11 @@ func (a *desktopApp) onTrayWebViewFailed() {
 
 func (a *desktopApp) showMainWindow(route string) {
 	cleanRoute := NormalizeRoute(route)
+	a.cancelSuspendTimer(&a.mainSuspendTimer)
+
+	if a.mainSurface == nil && a.hwndMain != 0 && (a.wvMgr == nil || !a.wvMgr.isFailed()) {
+		a.ensureMainSurface()
+	}
 
 	// If WebView2 Evergreen Runtime is absent or failed asynchronously on this Windows host,
 	// hide any blank HWND and fall back cleanly to Edge/Chrome `--app=`.
@@ -828,6 +922,7 @@ func (a *desktopApp) minimizeMainWindowToTray() {
 	_, _, _ = procShowWindow.Call(a.hwndMain, swHide)
 	if a.mainSurface != nil {
 		a.mainSurface.setVisible(false)
+		a.scheduleSurfaceSuspend(&a.mainSuspendTimer, a.mainSurface, mainHiddenSuspendDelay)
 	}
 
 	a.stateMu.Lock()
@@ -867,6 +962,10 @@ func (a *desktopApp) queryTrayIconRect() (*Rect, Point) {
 }
 
 func (a *desktopApp) showTrayFlyout() {
+	a.cancelSuspendTimer(&a.traySuspendTimer)
+	if a.traySurface == nil && a.hwndTrayFlyout != 0 && (a.wvMgr == nil || !a.wvMgr.isFailed()) {
+		a.ensureTraySurface()
+	}
 	if a.wvMgr == nil || a.wvMgr.isFailed() || a.hwndTrayFlyout == 0 || a.traySurface == nil || a.traySurface.isFailed() {
 		// If WebView2 is absent or failed asynchronously, hide any blank HWND and open `/tray` in `--app=` fallback.
 		if a.hwndTrayFlyout != 0 {
@@ -884,10 +983,19 @@ func (a *desktopApp) showTrayFlyout() {
 }
 
 func (a *desktopApp) showTrayContextMenuFlyout() {
+	a.cancelSuspendTimer(&a.traySuspendTimer)
+	if a.traySurface == nil && a.hwndTrayFlyout != 0 && (a.wvMgr == nil || !a.wvMgr.isFailed()) {
+		a.ensureTraySurface()
+	}
+	if a.wvMgr == nil || a.wvMgr.isFailed() || a.hwndTrayFlyout == 0 || a.traySurface == nil || a.traySurface.isFailed() {
+		a.invokeBrowserFallback("/tray")
+		return
+	}
 	a.showTrayFlyoutSized("menu", DefaultMenuLogicalWidth, DefaultMenuLogicalHeight)
 }
 
 func (a *desktopApp) showTrayFlyoutSized(mode string, logicalW, logicalH int) {
+	a.cancelSuspendTimer(&a.traySuspendTimer)
 	anchorRect, cursorPt := a.queryTrayIconRect()
 	probePt := cursorPt
 	if anchorRect != nil && !anchorRect.Empty() {
@@ -947,6 +1055,12 @@ func (a *desktopApp) hideTrayFlyout() {
 	if vis != 0 {
 		_, _, _ = procShowWindow.Call(a.hwndTrayFlyout, swHide)
 	}
+	if a.traySurface != nil {
+		// Immediately mark WebView2 invisible so TrayPopoverPage pauses polling & animations,
+		// then TrySuspend() shortly after to freeze JS/GPU memory while hidden.
+		a.traySurface.setVisible(false)
+		a.scheduleSurfaceSuspend(&a.traySuspendTimer, a.traySurface, trayHiddenSuspendDelay)
+	}
 	a.stateMu.Lock()
 	a.trayVisible = false
 	a.trayMode = ""
@@ -970,6 +1084,8 @@ func (a *desktopApp) quitApplication() {
 	if !a.quitting.CompareAndSwap(false, true) {
 		return
 	}
+	a.cancelSuspendTimer(&a.mainSuspendTimer)
+	a.cancelSuspendTimer(&a.traySuspendTimer)
 	a.deleteTrayIcon()
 	if a.wvMgr != nil {
 		a.wvMgr.closeAll()

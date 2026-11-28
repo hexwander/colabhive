@@ -47,6 +47,7 @@ const (
 	atRestHKDFInfo              = "colabhive-at-rest-aes-256-gcm"
 	bundleHKDFInfo              = "colabhive-chvault-bundle-aes-256-gcm"
 	cipherPrefixV1              = "v1:"
+	cipherPrefixV2              = "v2:"
 )
 
 var (
@@ -65,6 +66,7 @@ func persistSecretFileAtomic(dir string, keyPath string, secret string) (string,
 	if raw, err := os.ReadFile(keyPath); err == nil {
 		if existing := strings.TrimSpace(string(raw)); len(existing) >= 16 {
 			_ = os.Chmod(keyPath, 0o600)
+			_ = restrictSecretFileACL(keyPath)
 			return existing, nil
 		}
 		return "", fmt.Errorf("vault: existing master key file %s is invalid or truncated", keyPath)
@@ -90,11 +92,13 @@ func persistSecretFileAtomic(dir string, keyPath string, secret string) (string,
 	// an existing `.master.key` and without ever creating a 0-byte destination file!
 	if pubErr := publishSyncedTempFileNoOverwrite(tmpPath, keyPath); pubErr == nil {
 		_ = os.Chmod(keyPath, 0o600)
+		_ = restrictSecretFileACL(keyPath)
 		return secret, nil
 	} else {
 		if raw, rErr := os.ReadFile(keyPath); rErr == nil {
 			if existing := strings.TrimSpace(string(raw)); len(existing) >= 16 {
 				_ = os.Chmod(keyPath, 0o600)
+				_ = restrictSecretFileACL(keyPath)
 				return existing, nil
 			}
 			return "", fmt.Errorf("vault: existing master key file %s is invalid or truncated", keyPath)
@@ -257,27 +261,38 @@ func NewStrictCipher(masterSecret string) *Cipher {
 
 // EncryptBytes seals plaintext with a fresh 96-bit cryptographic random nonce using the primary key.
 func (c *Cipher) EncryptBytes(plaintext []byte) ([]byte, error) {
+	return c.EncryptBytesWithAAD(plaintext, nil)
+}
+
+// EncryptBytesWithAAD seals plaintext with AES-256-GCM authenticating optional additionalData (AAD),
+// preventing ciphertext transplantation across account rows or SSH target hosts.
+func (c *Cipher) EncryptBytesWithAAD(plaintext, aad []byte) ([]byte, error) {
 	nonce := make([]byte, c.aead.NonceSize())
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return nil, fmt.Errorf("vault: generate nonce: %w", err)
 	}
-	return c.aead.Seal(nonce, nonce, plaintext, nil), nil
+	return c.aead.Seal(nonce, nonce, plaintext, aad), nil
 }
 
 // DecryptBytes opens a nonce-prefixed AES-256-GCM payload, falling back to legacyAEAD when configured.
 func (c *Cipher) DecryptBytes(sealed []byte) ([]byte, error) {
+	return c.DecryptBytesWithAAD(sealed, nil)
+}
+
+// DecryptBytesWithAAD opens a nonce-prefixed AES-256-GCM payload authenticated against aad.
+func (c *Cipher) DecryptBytesWithAAD(sealed, aad []byte) ([]byte, error) {
 	ns := c.aead.NonceSize()
 	if len(sealed) < ns {
 		return nil, ErrDecryptionFailed
 	}
 	nonce, ct := sealed[:ns], sealed[ns:]
-	pt, err := c.aead.Open(nil, nonce, ct, nil)
+	pt, err := c.aead.Open(nil, nonce, ct, aad)
 	if err == nil {
 		return pt, nil
 	}
 	if c.legacyAEAD != nil && len(sealed) >= c.legacyAEAD.NonceSize() {
 		lns := c.legacyAEAD.NonceSize()
-		if legacyPT, lErr := c.legacyAEAD.Open(nil, sealed[:lns], sealed[lns:], nil); lErr == nil {
+		if legacyPT, lErr := c.legacyAEAD.Open(nil, sealed[:lns], sealed[lns:], aad); lErr == nil {
 			return legacyPT, nil
 		}
 	}
@@ -297,13 +312,40 @@ func (c *Cipher) EncryptString(plaintext string) (string, error) {
 	return cipherPrefixV1 + base64.RawStdEncoding.EncodeToString(sealed), nil
 }
 
+// EncryptStringWithAAD encrypts a non-empty string bound to context aad (`v2:<b64>`).
+func (c *Cipher) EncryptStringWithAAD(plaintext, aad string) (string, error) {
+	if plaintext == "" {
+		return "", nil
+	}
+	if aad == "" {
+		return c.EncryptString(plaintext)
+	}
+	sealed, err := c.EncryptBytesWithAAD([]byte(plaintext), []byte(aad))
+	if err != nil {
+		return "", err
+	}
+	return cipherPrefixV2 + base64.RawStdEncoding.EncodeToString(sealed), nil
+}
+
 // DecryptString decrypts a string previously produced by EncryptString.
 // An empty input string returns an empty string without error.
 func (c *Cipher) DecryptString(encoded string) (string, error) {
+	return c.DecryptStringWithAAD(encoded, "")
+}
+
+// DecryptStringWithAAD decrypts `v2:<b64>` strictly verifying aad, and transparently decrypts
+// legacy `v1:<b64>` ciphertexts (sealed with nil AAD) for seamless zero-downtime migration.
+func (c *Cipher) DecryptStringWithAAD(encoded, aad string) (string, error) {
 	if encoded == "" {
 		return "", nil
 	}
-	rawB64 := strings.TrimPrefix(encoded, cipherPrefixV1)
+	isV2 := strings.HasPrefix(encoded, cipherPrefixV2)
+	rawB64 := encoded
+	if isV2 {
+		rawB64 = strings.TrimPrefix(encoded, cipherPrefixV2)
+	} else {
+		rawB64 = strings.TrimPrefix(encoded, cipherPrefixV1)
+	}
 	sealed, err := base64.RawStdEncoding.DecodeString(rawB64)
 	if err != nil {
 		// Tolerate padded standard base64 if supplied externally.
@@ -312,7 +354,14 @@ func (c *Cipher) DecryptString(encoded string) (string, error) {
 			return "", fmt.Errorf("vault: invalid base64 ciphertext: %w", err)
 		}
 	}
-	pt, err := c.DecryptBytes(sealed)
+	var aadBytes []byte
+	if isV2 {
+		if aad == "" {
+			return "", ErrDecryptionFailed
+		}
+		aadBytes = []byte(aad)
+	}
+	pt, err := c.DecryptBytesWithAAD(sealed, aadBytes)
 	if err != nil {
 		return "", err
 	}

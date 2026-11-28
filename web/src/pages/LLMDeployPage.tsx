@@ -7,29 +7,55 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Cloud,
   Copy,
   Cpu,
   ExternalLink,
   Flame,
   Loader2,
+  Lock,
   Play,
   RefreshCw,
   Send,
+  Server,
   ShieldCheck,
   Sparkles,
   Square,
   Terminal,
+  X,
   Zap,
 } from 'lucide-react';
 import { ReasoningOutputBox } from '../components/llm/ReasoningOutputBox';
 import type {
   AcceleratorType,
   Account,
+  AppInstance,
   LLMGatewayStatus,
   LLMModelSpec,
   QuotaSummary,
+  RuntimeSession,
   WSEvent,
 } from '../types';
+import { api, useColabHiveEvents } from '../lib/api';
+import {
+  clearRequestedReuseSessionIdFromUrl,
+  describeSessionReuseBlockReason,
+  getReusableSessionTag,
+  partitionLiveSessionsForReuse,
+  readRequestedReuseSessionId,
+  setPendingReuseSessionId,
+} from '../lib/reusableSessions';
+import {
+  formatSSHGpuSummaryPill,
+  getAccountPrimaryTitle,
+  getAccountProvider,
+  getProviderShortLabel,
+  getSSHSlotCounts,
+  isExecutableAccount,
+  isExternalProviderAccount,
+  isSSHAccount,
+  shortenGPUModelName,
+} from '../lib/providers';
 import {
   normalizeCustomModelInput,
   resolveLLMModelSpec,
@@ -40,6 +66,8 @@ import {
 } from '../lib/apiV11';
 import { isDemoSiteMode } from '../lib/demoSiteAdapter';
 import { formatFriendlyAppError } from '../lib/friendlyErrors';
+import { usePolling } from '../lib/usePolling';
+import { SSHSlotPicker } from '../components/providers/SSHSlotPicker';
 import { useI18n } from '../i18n';
 import {
   ActionButton,
@@ -49,6 +77,7 @@ import {
   PageHeader,
   SegmentedTabs,
   StatusPill,
+  Switch,
 } from '../components/ui/primitives';
 
 export interface LLMDeployPageProps {
@@ -77,12 +106,6 @@ const GPU_CHOICES: Array<{
 ];
 
 const IDLE_MINUTES_OPTIONS = [15, 30, 60, 120] as const;
-
-function isExecutableColabAccount(acc: Account): boolean {
-  if (!acc.enabled) return false;
-  if (acc.provider && acc.provider !== 'colab') return false;
-  return acc.health !== 'AUTH_EXPIRED' && acc.health !== 'REVOKED_BY_USER';
-}
 
 function formatContextK(ctx: number): string {
   if (!ctx || ctx <= 0) return '32K';
@@ -199,6 +222,24 @@ export function LLMDeployPage({
   const [customModelInput, setCustomModelInput] = useState<string>('');
   const [selectedGpu, setSelectedGpu] = useState<'' | AcceleratorType>('');
   const [selectedAccountId, setSelectedAccountId] = useState<string>('');
+  const [initialReusePin] = useState<string | null>(() => readRequestedReuseSessionId());
+  const [allocationMode, setAllocationMode] = useState<'reuse' | 'new'>(() =>
+    initialReusePin ? 'reuse' : 'new',
+  );
+  const [requestedReuseSessionId, setRequestedReuseSessionId] = useState<string | null>(
+    () => initialReusePin,
+  );
+  const [liveSessions, setLiveSessions] = useState<RuntimeSession[]>([]);
+  const [appInstances, setAppInstances] = useState<AppInstance[]>([]);
+  const [sessionsLoading, setSessionsLoading] = useState<boolean>(true);
+  const [sessionsLoadError, setSessionsLoadError] = useState<string | null>(null);
+  const [reuseCapabilityState, setReuseCapabilityState] = useState<
+    'loading' | 'supported' | 'unsupported' | 'error'
+  >(() => (isDemoSiteMode() ? 'supported' : 'loading'));
+  const [sshSlotMode, setSshSlotMode] = useState<'auto' | 'manual'>('auto');
+  const [selectedGpuIndices, setSelectedGpuIndices] = useState<number[]>([]);
+  const [allowExternalFallback, setAllowExternalFallback] = useState<boolean>(false);
+  const [maxPriceUsdHr, setMaxPriceUsdHr] = useState<string>('1.50');
   const [idleMinutes, setIdleMinutes] = useState<number>(30);
 
   const [busyAction, setBusyAction] = useState<'start' | 'stop' | null>(null);
@@ -248,14 +289,27 @@ export function LLMDeployPage({
     };
   }, []);
 
-  const colabAccounts = useMemo(
-    () => accounts.filter(isExecutableColabAccount),
+  const executableAccounts = useMemo(
+    () => accounts.filter(isExecutableAccount),
     [accounts],
+  );
+  const externalReadyCount = useMemo(
+    () => executableAccounts.filter(isExternalProviderAccount).length,
+    [executableAccounts],
+  );
+  const selectedAccount = useMemo(
+    () => executableAccounts.find((a) => a.id === selectedAccountId) ?? null,
+    [executableAccounts, selectedAccountId],
+  );
+  const selectedSshSlots = useMemo(
+    () => (selectedAccount && isSSHAccount(selectedAccount) ? getSSHSlotCounts(selectedAccount) : null),
+    [selectedAccount],
   );
   const allAccountsConcurrencyFull = useMemo(
     () =>
-      colabAccounts.length > 0 &&
-      colabAccounts.every((acc) => {
+      executableAccounts.length > 0 &&
+      externalReadyCount === 0 &&
+      executableAccounts.every((acc) => {
         if (acc.health !== 'MAX_CONCURRENCY') return false;
         if (acc.cooldown_until) {
           const untilMs = Date.parse(acc.cooldown_until);
@@ -263,26 +317,192 @@ export function LLMDeployPage({
         }
         return true;
       }),
-    [colabAccounts, nowTickMs],
+    [executableAccounts, externalReadyCount, nowTickMs],
   );
   const totalPoolActiveGPUs = useMemo(
-    () => colabAccounts.reduce((sum, acc) => sum + Math.max(0, acc.active_assignments || 0), 0),
-    [colabAccounts],
+    () => executableAccounts.reduce((sum, acc) => sum + Math.max(0, acc.active_assignments || 0), 0),
+    [executableAccounts],
   );
 
+  const zhRef = useRef(zh);
+  zhRef.current = zh;
+  const userTouchedGpuRef = useRef(false);
+  const statusSeqRef = useRef<number>(0);
+  const sessionsSeqRef = useRef<number>(0);
+  const healthSeqRef = useRef<number>(0);
+
+  const applyStatusIfFresh = useCallback((nextSt: LLMGatewayStatus | null, reqSeq?: number) => {
+    if (!nextSt) return;
+    if (reqSeq !== undefined && reqSeq < statusSeqRef.current) {
+      return;
+    }
+    if (reqSeq === undefined) {
+      statusSeqRef.current += 1;
+    }
+    setStatus(nextSt);
+  }, []);
+
+  const busySessionIdSet = useMemo(() => {
+    const ids = new Set<string>();
+    for (const inst of appInstances) {
+      if (
+        inst.session_id &&
+        (inst.state === 'running' ||
+          inst.state === 'starting' ||
+          inst.state === 'failover' ||
+          inst.state === 'stopping' ||
+          inst.state === 'error')
+      ) {
+        ids.add(inst.session_id);
+      }
+    }
+    if (
+      status?.session_id &&
+      (status.running ||
+        status.state === 'starting' ||
+        status.state === 'pulling' ||
+        status.state === 'ready' ||
+        status.state === 'failover')
+    ) {
+      ids.add(status.session_id);
+    }
+    return ids;
+  }, [appInstances, status]);
+
+  const { reusable: reusableSessions, agentLockedCount } = useMemo(
+    () => partitionLiveSessionsForReuse(liveSessions, busySessionIdSet),
+    [liveSessions, busySessionIdSet],
+  );
+
+  const isReuseMode = allocationMode === 'reuse';
+  const matchedLiveReuseSession = useMemo(
+    () =>
+      isReuseMode && requestedReuseSessionId
+        ? liveSessions.find((s) => s.id === requestedReuseSessionId) ?? null
+        : null,
+    [isReuseMode, liveSessions, requestedReuseSessionId],
+  );
+  const selectedReusableSession = useMemo(
+    () =>
+      isReuseMode && requestedReuseSessionId
+        ? reusableSessions.find((s) => s.id === requestedReuseSessionId) ?? null
+        : null,
+    [isReuseMode, reusableSessions, requestedReuseSessionId],
+  );
+
+  const supportsSessionReuse = isDemoSiteMode()
+    ? true
+    : reuseCapabilityState === 'supported'
+      ? true
+      : reuseCapabilityState === 'unsupported'
+        ? false
+        : null;
+  const reuseBlockedByCapability = isReuseMode && supportsSessionReuse !== true;
+  const reuseBlockedByUnresolvedSession = isReuseMode && !selectedReusableSession;
+
+  const switchToNewAllocation = useCallback(() => {
+    userTouchedGpuRef.current = true;
+    clearRequestedReuseSessionIdFromUrl();
+    setPendingReuseSessionId(null);
+    setAllocationMode('new');
+    setRequestedReuseSessionId(null);
+  }, []);
+
+  const refreshLiveSessions = useCallback(async (markLoading = false) => {
+    const seq = ++sessionsSeqRef.current;
+    if (markLoading) {
+      setSessionsLoading(true);
+      setSessionsLoadError(null);
+    }
+    const [sessRes, instRes] = await Promise.allSettled([
+      api.listSessions(),
+      v11Api.getAppInstances(),
+    ]);
+    if (!mountedRef.current || seq !== sessionsSeqRef.current) return;
+    if (sessRes.status === 'fulfilled') {
+      const safeSessions = Array.isArray(sessRes.value) ? sessRes.value : [];
+      setLiveSessions(safeSessions);
+      setSessionsLoadError(null);
+    } else {
+      const errMsg =
+        sessRes.reason instanceof Error ? sessRes.reason.message : String(sessRes.reason || 'Failed to load sessions');
+      setSessionsLoadError(errMsg);
+    }
+    if (instRes.status === 'fulfilled' && Array.isArray(instRes.value)) {
+      setAppInstances(instRes.value);
+    }
+    if (markLoading) {
+      setSessionsLoading(false);
+    }
+  }, []);
+
   const refreshState = useCallback(async () => {
+    const statusSeq = ++statusSeqRef.current;
+    const sessSeq = ++sessionsSeqRef.current;
+    const healthSeq = ++healthSeqRef.current;
+    setSessionsLoading(true);
+    setSessionsLoadError(null);
+    if (!isDemoSiteMode()) {
+      setReuseCapabilityState('loading');
+    }
     try {
-      const [cat, st] = await Promise.all([
+      const [catRes, stRes, sessRes, healthRes, instRes] = await Promise.allSettled([
         v11Api.getLLMCatalog(),
         v11Api.getLLMStatus(),
+        api.listSessions(),
+        api.getHealth(),
+        v11Api.getAppInstances(),
       ]);
       if (!mountedRef.current) return;
-      setCatalog(cat);
-      setStatus(st);
-      if (st.idle_auto_stop_min && st.idle_auto_stop_min >= 5) {
+
+      if (catRes.status === 'rejected' && stRes.status === 'rejected') {
+        throw stRes.reason ?? catRes.reason;
+      }
+
+      const cat = catRes.status === 'fulfilled' ? catRes.value : [];
+      const st = stRes.status === 'fulfilled' ? stRes.value : null;
+
+      if (catRes.status === 'fulfilled') {
+        setCatalog(cat);
+      }
+      if (st) {
+        applyStatusIfFresh(st, statusSeq);
+      }
+
+      if (sessSeq === sessionsSeqRef.current) {
+        if (sessRes.status === 'fulfilled') {
+          const safeSessions = Array.isArray(sessRes.value) ? sessRes.value : [];
+          setLiveSessions(safeSessions);
+          setSessionsLoadError(null);
+        } else {
+          const errMsg =
+            sessRes.reason instanceof Error
+              ? sessRes.reason.message
+              : String(sessRes.reason || 'Failed to load sessions');
+          setSessionsLoadError(errMsg);
+        }
+        if (instRes.status === 'fulfilled' && Array.isArray(instRes.value)) {
+          setAppInstances(instRes.value);
+        }
+        setSessionsLoading(false);
+      }
+
+      if (healthSeq === healthSeqRef.current) {
+        if (isDemoSiteMode()) {
+          setReuseCapabilityState('supported');
+        } else if (healthRes.status === 'fulfilled' && healthRes.value) {
+          setReuseCapabilityState(
+            healthRes.value.supports_app_session_reuse === true ? 'supported' : 'unsupported',
+          );
+        } else {
+          setReuseCapabilityState('error');
+        }
+      }
+
+      if (st && st.idle_auto_stop_min && st.idle_auto_stop_min >= 5) {
         setIdleMinutes(st.idle_auto_stop_min);
       }
-      if (st.running && st.active_model_id) {
+      if (st && st.running && st.active_model_id) {
         if (!userPickedModelRef.current) {
           const inCatalog = cat.some((m) => m.id === st.active_model_id);
           if (inCatalog) {
@@ -297,45 +517,81 @@ export function LLMDeployPage({
       }
     } catch (err) {
       if (!mountedRef.current) return;
+      setSessionsLoading(false);
       setFeedback({
         tone: 'coral',
-        text: err instanceof Error ? err.message : zh ? '读取部署状态失败' : 'Failed to load status',
+        text: err instanceof Error ? err.message : zhRef.current ? '读取部署状态失败' : 'Failed to load status',
       });
     } finally {
       if (mountedRef.current) setLoading(false);
     }
-  }, [zh]);
+  }, [applyStatusIfFresh]);
+
+  // Single-consume incoming `?session_id=` handoffs on navigation events (never on locale/refresh!)
+  useEffect(() => {
+    const syncIncomingReusePin = () => {
+      const reqId = readRequestedReuseSessionId();
+      if (reqId) {
+        userTouchedGpuRef.current = false;
+        setAllocationMode('reuse');
+        setRequestedReuseSessionId(reqId);
+        void refreshLiveSessions(false);
+      }
+    };
+    window.addEventListener('popstate', syncIncomingReusePin);
+    window.addEventListener('colabhive:navigate', syncIncomingReusePin);
+    return () => {
+      window.removeEventListener('popstate', syncIncomingReusePin);
+      window.removeEventListener('colabhive:navigate', syncIncomingReusePin);
+    };
+  }, [refreshLiveSessions]);
+
+  // Sync GPU indicator when a pinned session resolves cleanly (without overwriting manual edits)
+  useEffect(() => {
+    if (selectedReusableSession?.accelerator && !userTouchedGpuRef.current) {
+      setSelectedGpu(selectedReusableSession.accelerator);
+    }
+  }, [selectedReusableSession?.id, selectedReusableSession?.accelerator]);
 
   useEffect(() => {
     void refreshState();
     const onDemoChange = () => void refreshState();
     const onWsV11 = (e: Event) => {
       const detail = (e as CustomEvent<WSEvent>).detail;
+      // Only react to llm_gateway_updated events; never refetch catalog on unrelated app/checkpoint events (P2-6).
       if (detail?.type === 'llm_gateway_updated' && detail.payload) {
         const nextSt = detail.payload as LLMGatewayStatus;
-        setStatus(nextSt);
+        applyStatusIfFresh(nextSt);
         if (nextSt.running && nextSt.active_model_id && !userPickedModelRef.current) {
           setSelectedModelId(nextSt.active_model_id);
         }
-        return;
+      } else if (detail?.type === 'app_instance_updated') {
+        void refreshLiveSessions(false);
       }
-      void refreshState();
     };
     window.addEventListener(V11_DEMO_EVENT, onDemoChange);
     window.addEventListener(WS_V11_EVENT, onWsV11);
-    const poll = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        void v11Api.getLLMStatus().then((st) => {
-          if (mountedRef.current) setStatus(st);
-        }).catch(() => undefined);
-      }
-    }, 8000);
     return () => {
       window.removeEventListener(V11_DEMO_EVENT, onDemoChange);
       window.removeEventListener(WS_V11_EVENT, onWsV11);
-      window.clearInterval(poll);
     };
-  }, [refreshState]);
+  }, [refreshState, applyStatusIfFresh, refreshLiveSessions]);
+
+  // AGY-11: Keep liveSessions updated on WS session_updated events
+  useColabHiveEvents((evt) => {
+    if (evt.type === 'session_updated' || evt.type === 'app_instance_updated') {
+      void refreshLiveSessions(false);
+    }
+  }, true);
+
+  usePolling(
+    async () => {
+      const mySeq = ++statusSeqRef.current;
+      const st = await v11Api.getLLMStatus();
+      if (mountedRef.current) applyStatusIfFresh(st, mySeq);
+    },
+    { intervalMs: 8000, enabled: true, visibleOnly: true },
+  );
 
   const customParsed = useMemo(() => {
     if (!customModelInput.trim()) return null;
@@ -392,19 +648,21 @@ export function LLMDeployPage({
     return () => window.clearInterval(id);
   }, [status?.running, status?.session_id, isDeployingNow]);
 
-  // Fast 1.5s status poll during deployment so every GPU probe & GGUF download % updates smoothly
+  // Fast 1.5s visibility-aware, in-flight guarded poll during deployment (P2-6)
   useEffect(() => {
-    if (!isDeployingNow) return;
-    if (deployStartedAtMs === null) {
+    if (isDeployingNow && deployStartedAtMs === null) {
       setDeployStartedAtMs(Date.now());
     }
-    const fastPoll = window.setInterval(() => {
-      void v11Api.getLLMStatus().then((st) => {
-        if (mountedRef.current) setStatus(st);
-      }).catch(() => undefined);
-    }, 1500);
-    return () => window.clearInterval(fastPoll);
   }, [isDeployingNow, deployStartedAtMs]);
+
+  usePolling(
+    async () => {
+      const mySeq = ++statusSeqRef.current;
+      const st = await v11Api.getLLMStatus();
+      if (mountedRef.current) applyStatusIfFresh(st, mySeq);
+    },
+    { intervalMs: 1500, enabled: isDeployingNow, visibleOnly: true },
+  );
 
   useEffect(() => {
     if (!isDeployingNow && deployStartedAtMs !== null) {
@@ -439,6 +697,17 @@ export function LLMDeployPage({
   }, []);
 
   const handleDeploy = async () => {
+    // Fail-closed guard (AGY-01 & XCODEX-01): reuse mode NEVER silently falls back to fresh allocation!
+    if (isReuseMode && (!selectedReusableSession || supportsSessionReuse !== true)) {
+      setFeedback({
+        tone: 'amber',
+        text: zh
+          ? '当前处于复用锁定模式，但目标显卡或后端复用能力尚未验证通过，已阻止误开新卡。'
+          : 'Reuse mode is locked until the target GPU and daemon reuse capability are confirmed.',
+      });
+      return;
+    }
+
     if (filterTab === 'custom') {
       if (!customModelInput.trim()) {
         setFeedback({
@@ -465,18 +734,41 @@ export function LLMDeployPage({
       topCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     });
     try {
+      const pickedProvider = selectedAccount ? getAccountProvider(selectedAccount) : undefined;
+      const useManualIndices =
+        pickedProvider === 'ssh' && sshSlotMode === 'manual' && selectedGpuIndices.length > 0;
+      const parsedCap = Number(maxPriceUsdHr);
+      const effectiveCap =
+        allowExternalFallback &&
+        Number.isFinite(parsedCap) &&
+        parsedCap > 0
+          ? parsedCap
+          : undefined;
+      const startSeq = ++statusSeqRef.current;
       const next = await v11Api.startLLM({
         model_id: effectiveModelId,
-        preferred_gpu: selectedGpu || undefined,
-        account_id: selectedAccountId || undefined,
+        session_id: isReuseMode ? selectedReusableSession!.id : undefined,
+        preferred_gpu: isReuseMode ? selectedReusableSession!.accelerator : selectedGpu || undefined,
+        account_id: isReuseMode ? undefined : (selectedAccountId || undefined),
+        provider: isReuseMode ? undefined : pickedProvider,
+        gpu_count: !isReuseMode && useManualIndices ? selectedGpuIndices.length : undefined,
+        gpu_indices: !isReuseMode && useManualIndices ? selectedGpuIndices : undefined,
+        max_price_usd_hr: isReuseMode ? undefined : effectiveCap,
+        allow_external_fallback: !isReuseMode && allowExternalFallback ? true : undefined,
         strategy: selectedSpec?.free_tier_ready && (!selectedGpu || selectedGpu === 'T4')
           ? 'free-first'
           : 'waste-zero',
         idle_auto_stop_min: idleMinutes,
         auto_failover: true,
       });
-      if (!mountedRef.current) return;
-      setStatus(next);
+      if (!mountedRef.current || stopRequestedRef.current) return;
+      applyStatusIfFresh(next, startSeq);
+      // AGY-10 & AGY-11: Clear reuse pin immediately after successful deploy so subsequent model switches don't re-send stale session_id!
+      clearRequestedReuseSessionIdFromUrl();
+      setPendingReuseSessionId(null);
+      setAllocationMode('new');
+      setRequestedReuseSessionId(null);
+      void refreshLiveSessions(false);
       setFeedback({
         tone: 'emerald',
         text: zh
@@ -486,6 +778,7 @@ export function LLMDeployPage({
     } catch (err) {
       if (!mountedRef.current) return;
       if (stopRequestedRef.current) return;
+      void refreshLiveSessions(false);
       setFeedback({
         tone: 'coral',
         text: err instanceof Error ? err.message : zh ? '部署失败' : 'Deployment failed',
@@ -495,22 +788,42 @@ export function LLMDeployPage({
     }
   };
 
-  const handleStop = async () => {
+  const handleStop = async (releaseGpu?: boolean) => {
     stopRequestedRef.current = true;
+    const isBorrowed = Boolean(status?.reused_session);
+    const keepBorrowedGpu = isBorrowed && releaseGpu !== true;
+    const prevStoppedSessionId = status?.session_id;
+    // XCODEX-04: Invalidate any in-flight status polls immediately before stop mutation!
+    statusSeqRef.current += 1;
     setBusyAction('stop');
     setFeedback(null);
     try {
-      const next = await v11Api.stopLLM();
+      const next = await v11Api.stopLLM(
+        isBorrowed ? { releaseGpu: Boolean(releaseGpu) } : undefined,
+      );
       if (!mountedRef.current) return;
-      setStatus(next);
+      applyStatusIfFresh(next);
+      // AGY-11: Clear stale/invalid reuse pin and immediately refresh liveSessions after stop
+      if (requestedReuseSessionId && requestedReuseSessionId === prevStoppedSessionId) {
+        clearRequestedReuseSessionIdFromUrl();
+        setPendingReuseSessionId(null);
+        setAllocationMode('new');
+        setRequestedReuseSessionId(null);
+      }
+      void refreshLiveSessions(false);
       setFeedback({
         tone: 'emerald',
-        text: zh
-          ? '已停止模型服务并释放云端显卡，当前 0 额度消耗。'
-          : 'Stopped model deployment and released cloud GPU (0 burn).',
+        text: keepBorrowedGpu
+          ? zh
+            ? '已停止模型推理服务，复用的云端显卡已保留（可继续在工作台使用）。'
+            : 'Stopped model service while keeping your reused GPU session alive.'
+          : zh
+            ? '已停止模型服务并释放云端显卡，当前 0 额度消耗。'
+            : 'Stopped model deployment and released cloud GPU (0 burn).',
       });
     } catch (err) {
       if (!mountedRef.current) return;
+      void refreshLiveSessions(false);
       setFeedback({
         tone: 'coral',
         text: err instanceof Error ? err.message : zh ? '停止失败' : 'Stop failed',
@@ -895,22 +1208,52 @@ export function LLMDeployPage({
                 </button>
 
                 {(isRunning || isBusyState || status?.session_id) && (
-                  <ActionButton
-                    size="sm"
-                    variant="danger"
-                    icon={<Square />}
-                    loading={busyAction === 'stop'}
-                    disabled={busyAction === 'stop'}
-                    onClick={() => void handleStop()}
-                  >
-                    {isBusyState && !isRunning
-                      ? zh
-                        ? '取消部署并释放显卡'
-                        : 'Cancel & Release GPU'
-                      : zh
-                        ? '立即停止并回收显卡'
-                        : 'Stop & Reclaim GPU'}
-                  </ActionButton>
+                  status?.reused_session ? (
+                    <>
+                      <ActionButton
+                        size="sm"
+                        variant="secondary"
+                        icon={<Square />}
+                        loading={busyAction === 'stop'}
+                        disabled={busyAction === 'stop'}
+                        onClick={() => void handleStop(false)}
+                      >
+                        {isBusyState && !isRunning
+                          ? zh
+                            ? '取消部署（保留显卡）'
+                            : 'Cancel Deploy (Keep GPU)'
+                          : zh
+                            ? '停止模型（保留显卡）'
+                            : 'Stop Model (Keep GPU)'}
+                      </ActionButton>
+                      <ActionButton
+                        size="sm"
+                        variant="danger"
+                        loading={busyAction === 'stop'}
+                        disabled={busyAction === 'stop'}
+                        onClick={() => void handleStop(true)}
+                      >
+                        {zh ? '停机并释放显卡' : 'Stop & Release GPU'}
+                      </ActionButton>
+                    </>
+                  ) : (
+                    <ActionButton
+                      size="sm"
+                      variant="danger"
+                      icon={<Square />}
+                      loading={busyAction === 'stop'}
+                      disabled={busyAction === 'stop'}
+                      onClick={() => void handleStop()}
+                    >
+                      {isBusyState && !isRunning
+                        ? zh
+                          ? '取消部署并释放显卡'
+                          : 'Cancel & Release GPU'
+                        : zh
+                          ? '立即停止并回收显卡'
+                          : 'Stop & Reclaim GPU'}
+                    </ActionButton>
+                  )
                 )}
               </div>
             </div>
@@ -1499,7 +1842,200 @@ export function LLMDeployPage({
 
           {/* Hardware & Account Deployment Bar */}
         <InsetWell padding="md" className="space-y-3">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          {(reusableSessions.length > 0 || agentLockedCount > 0 || isReuseMode) && (
+            <div
+              className="rounded-xl border p-3 space-y-2"
+              style={{
+                backgroundColor: selectedReusableSession
+                  ? 'var(--emerald-soft)'
+                  : isReuseMode
+                    ? 'var(--amber-soft)'
+                    : 'var(--surface-2)',
+                borderColor: selectedReusableSession
+                  ? 'var(--emerald-border)'
+                  : isReuseMode
+                    ? 'var(--amber-border)'
+                    : 'var(--border-subtle)',
+              }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[12px] font-semibold text-fg">
+                  <Zap className="w-3.5 h-3.5 text-[var(--emerald-text)] shrink-0" />
+                  <span>
+                    {zh
+                      ? '复用已就绪 / 刚抢到的 GPU 实例（0 秒直连部署，不重新抢卡）'
+                      : 'Reuse Ready / Grabbed GPU Session (0s Direct Attach)'}
+                  </span>
+                </div>
+                {isReuseMode ? (
+                  <button
+                    type="button"
+                    onClick={switchToNewAllocation}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-surface-2 border border-line hover:border-line-strong text-fg-secondary hover:text-fg cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                    <span>{zh ? '改用新卡重新分配' : 'Switch to new GPU'}</span>
+                  </button>
+                ) : (
+                  <StatusPill size="xs" tone={reusableSessions.length > 0 ? 'emerald' : 'neutral'} mono>
+                    {zh ? `${reusableSessions.length} 台可复用` : `${reusableSessions.length} ready`}
+                  </StatusPill>
+                )}
+              </div>
+
+              {reusableSessions.length > 0 ? (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                  {reusableSessions.map((sess) => {
+                    const picked = selectedReusableSession?.id === sess.id;
+                    const tag = getReusableSessionTag(sess, zh);
+                    return (
+                      <button
+                        key={sess.id}
+                        type="button"
+                        onClick={() => {
+                          userTouchedGpuRef.current = true;
+                          if (picked) {
+                            switchToNewAllocation();
+                          } else {
+                            setAllocationMode('reuse');
+                            setRequestedReuseSessionId(sess.id);
+                            setSelectedGpu(sess.accelerator);
+                            setSelectedAccountId('');
+                          }
+                        }}
+                        className={cn(
+                          'rounded-xl border px-3 py-2 text-left transition-all cursor-pointer flex items-center justify-between gap-2',
+                          picked
+                            ? 'bg-surface-2 border-[var(--emerald)] shadow-[var(--shadow-control)]'
+                            : 'bg-surface-1/75 border-line-faint hover:border-line-strong hover:bg-surface-2',
+                        )}
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[12px] font-semibold text-fg truncate">{sess.name}</span>
+                            <StatusPill size="xs" tone="accent" mono>{sess.accelerator}</StatusPill>
+                            <StatusPill size="xs" tone={tag.tone}>{tag.label}</StatusPill>
+                          </div>
+                          <div className="ch-num text-[10.5px] text-fg-muted truncate">
+                            {displayEmail(sess.account_email)} · {sess.id}
+                          </div>
+                        </div>
+                        <span
+                          className={cn(
+                            'w-4 h-4 rounded-full border flex items-center justify-center shrink-0',
+                            picked
+                              ? 'border-[var(--emerald)] bg-[var(--emerald)] text-white'
+                              : 'border-line-strong bg-surface-2',
+                          )}
+                        >
+                          {picked && <Check className="w-2.5 h-2.5" />}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="flex items-center gap-1.5 text-[11.5px] text-fg-muted">
+                  <Lock className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    {sessionsLoading
+                      ? zh
+                        ? '正在加载在线显卡会话列表…'
+                        : 'Loading live GPU sessions...'
+                      : zh
+                        ? `暂无可复用的空闲/工作台显卡${agentLockedCount > 0 ? `（另有 ${agentLockedCount} 台正被 AI Agent 独占运行中，已自动保护）` : ''}。`
+                        : `No idle/workbench GPU ready to reuse${agentLockedCount > 0 ? ` (${agentLockedCount} agent-locked session(s) protected)` : ''}.`}
+                  </span>
+                </div>
+              )}
+
+              {reuseBlockedByCapability && (
+                <div
+                  className="rounded-lg border px-2.5 py-2 text-[11.5px] leading-relaxed space-y-1.5"
+                  style={{
+                    backgroundColor: 'var(--amber-soft)',
+                    borderColor: 'var(--amber-border)',
+                    color: 'var(--amber-text)',
+                  }}
+                >
+                  <div>
+                    {reuseCapabilityState === 'loading'
+                      ? zh
+                        ? '正在核验桌面端是否支持「复用已有实例」接口，核验完成前已锁定提交以防误开新卡…'
+                        : 'Verifying daemon session-reuse capability; submit is locked until confirmed...'
+                      : reuseCapabilityState === 'error'
+                        ? zh
+                          ? '无法连接 /api/v1/health 核验复用能力。为防止旧版后端忽略 session_id 误开新卡，已锁定提交。'
+                          : 'Could not verify session-reuse capability via /api/v1/health. Submit is blocked to prevent allocating a new GPU.'
+                        : zh
+                          ? '当前运行中的桌面端进程尚未重启更新，暂未加载后端「复用已有实例」接口。为防止误开新卡已锁定提交，请等现有任务空闲后重启一次新版桌面端，或手动切换为新申请显卡。'
+                          : 'Running desktop daemon has not restarted onto the updated backend yet. Restart ColabHive when idle, or switch to allocating a new GPU explicitly.'}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {reuseCapabilityState === 'error' && (
+                      <button
+                        type="button"
+                        onClick={() => void refreshState()}
+                        className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-surface-2 border border-line text-fg cursor-pointer"
+                      >
+                        {zh ? '重试核验' : 'Retry check'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={switchToNewAllocation}
+                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-surface-2 border border-line text-fg cursor-pointer"
+                    >
+                      {zh ? '改用新卡重新分配' : 'Switch to new GPU'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {reuseBlockedByUnresolvedSession && (
+                <div
+                  className="rounded-lg border px-2.5 py-2 text-[11.5px] leading-relaxed space-y-1.5"
+                  style={{
+                    backgroundColor: 'var(--amber-soft)',
+                    borderColor: 'var(--amber-border)',
+                    color: 'var(--amber-text)',
+                  }}
+                >
+                  <div>
+                    {sessionsLoading
+                      ? zh
+                        ? `正在校验指定的显卡会话（${requestedReuseSessionId ?? ''}），完成前不会自动新申请显卡…`
+                        : `Verifying pinned GPU session (${requestedReuseSessionId ?? ''}); will not allocate a new GPU...`
+                      : sessionsLoadError
+                        ? zh
+                          ? `无法获取在线显卡状态（${sessionsLoadError}）。为防误开新卡已锁定提交，可重试或改用新卡重新分配。`
+                          : `Failed to load live sessions (${sessionsLoadError}). Blocked to avoid allocating a new GPU.`
+                        : describeSessionReuseBlockReason(matchedLiveReuseSession, busySessionIdSet, zh)}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!sessionsLoading && (
+                      <button
+                        type="button"
+                        onClick={() => void refreshLiveSessions(true)}
+                        className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-surface-2 border border-line text-fg cursor-pointer"
+                      >
+                        {zh ? '刷新显卡列表' : 'Refresh sessions'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={switchToNewAllocation}
+                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-surface-2 border border-line text-fg cursor-pointer"
+                    >
+                      {zh ? '改用新卡重新分配' : 'Switch to new GPU'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className={cn('grid grid-cols-1 sm:grid-cols-3 gap-3 transition-opacity', isReuseMode && 'opacity-55')}>
             <label className="space-y-1 block">
               <span className="text-[11.5px] font-semibold text-fg-secondary flex items-center gap-1">
                 <Cpu className="w-3.5 h-3.5" />
@@ -1507,7 +2043,10 @@ export function LLMDeployPage({
               </span>
               <select
                 value={selectedGpu}
-                onChange={(e) => setSelectedGpu(e.target.value as '' | AcceleratorType)}
+                onChange={(e) => {
+                  switchToNewAllocation();
+                  setSelectedGpu(e.target.value as '' | AcceleratorType);
+                }}
                 className="w-full h-9 px-2.5 rounded-xl border bg-surface-2 text-[12.5px] text-fg focus:outline-none focus:border-[var(--accent)]"
                 style={{ borderColor: 'var(--border-subtle)' }}
               >
@@ -1522,18 +2061,34 @@ export function LLMDeployPage({
             <label className="space-y-1 block">
               <span className="text-[11.5px] font-semibold text-fg-secondary flex items-center gap-1">
                 <ShieldCheck className="w-3.5 h-3.5" />
-                <span>{zh ? '3. 选择算力池账号' : '3. Account Routing'}</span>
+                <span>{zh ? '3. 选择算力池节点' : '3. Compute Target'}</span>
               </span>
               <select
                 value={selectedAccountId}
-                onChange={(e) => setSelectedAccountId(e.target.value)}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  switchToNewAllocation();
+                  setSelectedAccountId(nextId);
+                  setSshSlotMode('auto');
+                  setSelectedGpuIndices([]);
+                }}
                 className="w-full h-9 px-2.5 rounded-xl border bg-surface-2 text-[12.5px] text-fg focus:outline-none focus:border-[var(--accent)]"
                 style={{ borderColor: 'var(--border-subtle)' }}
               >
                 <option value="">
                   {zh ? '智能选号（优先免费卡 / 临期额度）' : 'Smart Auto-Route (Free / Expiring First)'}
                 </option>
-                {colabAccounts.map((acc) => {
+                {executableAccounts.map((acc) => {
+                  const prov = getAccountProvider(acc);
+                  const provTag = getProviderShortLabel(prov, zh);
+                  const title = getAccountPrimaryTitle(acc, displayEmail);
+                  if (prov === 'ssh') {
+                    return (
+                      <option key={acc.id} value={acc.id}>
+                        {`[${provTag}] ${title} · ${formatSSHGpuSummaryPill(acc, zh)}`}
+                      </option>
+                    );
+                  }
                   const full = acc.health === 'MAX_CONCURRENCY';
                   const active = acc.active_assignments || 0;
                   const suffix = full
@@ -1547,7 +2102,7 @@ export function LLMDeployPage({
                       : '';
                   return (
                     <option key={acc.id} value={acc.id}>
-                      {acc.alias || displayEmail(acc.email)} · {Math.round(acc.schedulable_cu)} CU{suffix}
+                      {`[Colab] ${title} · ${Math.round(acc.schedulable_cu)} CU${suffix}`}
                     </option>
                   );
                 })}
@@ -1574,6 +2129,76 @@ export function LLMDeployPage({
             </label>
           </div>
 
+          {/* Shared SSH Multi-GPU Slot Picker when an SSH node is chosen (P2-13) */}
+          {selectedAccount && selectedSshSlots && (
+            <SSHSlotPicker
+              slots={selectedSshSlots.slots}
+              mode={sshSlotMode}
+              selectedIndices={selectedGpuIndices}
+              onModeChange={(nextMode) => {
+                setSshSlotMode(nextMode);
+                if (nextMode === 'auto') setSelectedGpuIndices([]);
+              }}
+              onToggleIndex={(idx) =>
+                setSelectedGpuIndices((prev) =>
+                  prev.includes(idx) ? prev.filter((x) => x !== idx) : [...prev, idx].sort((a, b) => a - b),
+                )
+              }
+              zh={zh}
+            />
+          )}
+
+          {/* Hybrid Cloud Fallback Toggle Row */}
+          <div className="rounded-xl border border-line-faint bg-surface-2/50 px-3 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <Cloud className="w-4 h-4 shrink-0 mt-0.5 text-[var(--sky-text)]" />
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex flex-wrap items-center gap-1.5 text-[12px] font-semibold text-fg">
+                  <span>{zh ? '混合云缺卡兜底 (Hybrid Cloud Fallback)' : 'Hybrid Cloud Fallback'}</span>
+                  <StatusPill size="xs" tone={externalReadyCount > 0 ? 'sky' : 'neutral'}>
+                    {zh
+                      ? externalReadyCount > 0
+                        ? `${externalReadyCount} 个 SSH/云节点可用`
+                        : '暂无外部节点'
+                      : externalReadyCount > 0
+                        ? `${externalReadyCount} SSH ready`
+                        : 'No SSH node'}
+                  </StatusPill>
+                </div>
+                <div className="text-[11.5px] text-fg-muted">
+                  {zh
+                    ? 'Colab 缺卡（503/412）时自动溢流至已接入的 SSH 显卡机器，严格遵守最高限价。'
+                    : 'On Colab 503/412 shortage, burst to connected SSH GPU machines within your Max $/hr cap.'}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2.5 shrink-0">
+              {allowExternalFallback && (
+                <div className="inline-flex items-center gap-1.5 text-[11.5px] ch-num">
+                  <span className="text-fg-muted">{zh ? '上限' : 'Cap'}</span>
+                  <span className="text-fg-muted">$</span>
+                  <input
+                    type="number"
+                    min={0.05}
+                    max={50}
+                    step="0.05"
+                    value={maxPriceUsdHr}
+                    onChange={(e) => setMaxPriceUsdHr(e.target.value)}
+                    aria-label={zh ? '混合云最高单价' : 'Hybrid max $/hr'}
+                    className="ui-input ch-num w-20 h-7 text-[11.5px]"
+                  />
+                  <span className="text-fg-muted">/h</span>
+                </div>
+              )}
+              <Switch
+                checked={allowExternalFallback}
+                onChange={setAllowExternalFallback}
+                label={zh ? '开启 SSH 缺卡兜底' : 'Enable SSH Fallback'}
+              />
+            </div>
+          </div>
+
           {allAccountsConcurrencyFull && !isRunning && !isBusyState && (
             <div
               className="rounded-xl border px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-[12px] leading-relaxed"
@@ -1587,8 +2212,8 @@ export function LLMDeployPage({
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>
                   {zh
-                    ? `当前全部 ${colabAccounts.length} 个 Colab 账号均已达 Google 并发上限（共 ${totalPoolActiveGPUs} 张显卡在跑，触发 HTTP 412 冷却），并非 T4/显卡缺货。在【实验工作台】停止任意 1 台空闲或已完成的显卡后，将立即解锁该账号冷却。`
-                    : `All ${colabAccounts.length} Colab accounts are currently at Google's concurrency limit (${totalPoolActiveGPUs} active GPUs, HTTP 412 cooldown) — not a T4/GPU stockout. Stopping any 1 idle or finished GPU in the Workbench immediately lifts cooldown.`}
+                    ? `当前全部 ${executableAccounts.length} 个 Colab 账号均已达 Google 并发上限（共 ${totalPoolActiveGPUs} 张显卡在跑，触发 HTTP 412 冷却），并非 T4/显卡缺货。在【实验工作台】停止任意 1 台空闲或已完成的显卡，或在账号池接入 SSH 显卡机器即可立即调度。`
+                    : `All ${executableAccounts.length} Colab accounts are currently at Google's concurrency limit (${totalPoolActiveGPUs} active GPUs, HTTP 412 cooldown). Stop an idle GPU in the Workbench or connect an SSH GPU machine in Account Pool.`}
                 </span>
               </div>
               <button
@@ -1637,30 +2262,46 @@ export function LLMDeployPage({
                   icon={<Square />}
                   loading={busyAction === 'stop'}
                   disabled={busyAction === 'stop'}
-                  onClick={() => void handleStop()}
+                  onClick={() => void handleStop(false)}
                 >
-                  {zh ? '取消部署' : 'Cancel'}
+                  {status?.reused_session
+                    ? zh
+                      ? '取消部署（保留显卡）'
+                      : 'Cancel (Keep GPU)'
+                    : zh
+                      ? '取消部署'
+                      : 'Cancel'}
                 </ActionButton>
               )}
               <ActionButton
                 size="md"
                 variant="primary"
-                icon={isRunning ? <Zap /> : <Play />}
+                icon={isRunning || selectedReusableSession ? <Zap /> : <Play />}
                 loading={isBusyState}
-                disabled={busyAction !== null || isBusyState || !effectiveModelId}
+                disabled={
+                  busyAction !== null ||
+                  isBusyState ||
+                  !effectiveModelId ||
+                  reuseBlockedByCapability ||
+                  reuseBlockedByUnresolvedSession
+                }
                 onClick={() => void handleDeploy()}
               >
                 {isBusyState
                   ? zh
                     ? `部署中 (${formatClockMMSS(deployElapsedSec)})`
                     : `Deploying (${formatClockMMSS(deployElapsedSec)})`
-                  : isRunning
+                  : selectedReusableSession
                     ? zh
-                      ? '切换并重新部署模型'
-                      : 'Switch & Redeploy'
-                    : zh
-                      ? '一键部署并暴露 /v1 接口'
-                      : 'Deploy & Expose /v1 API'}
+                      ? `⚡ 0 秒复用 ${selectedReusableSession.accelerator} 并部署`
+                      : `⚡ Reuse ${selectedReusableSession.accelerator} & Deploy`
+                    : isRunning
+                      ? zh
+                        ? '切换并重新部署模型'
+                        : 'Switch & Redeploy'
+                      : zh
+                        ? '一键部署并暴露 /v1 接口'
+                        : 'Deploy & Expose /v1 API'}
               </ActionButton>
             </div>
           </div>

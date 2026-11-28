@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AppWindow,
@@ -8,11 +8,13 @@ import {
   CheckCircle2,
   ChevronRight,
   Cloud,
+  Clock,
   Copy,
   Cpu,
   ExternalLink,
   Eye,
   EyeOff,
+  Flame,
   Loader2,
   Lock,
   LogOut,
@@ -48,6 +50,24 @@ import {
 } from '../lib/api';
 import { isDemoSiteMode } from '../lib/demoSiteAdapter';
 import {
+  filterSupportedPoolAccounts,
+  formatHourlyRate,
+  formatSessionLifetimeLabel,
+  formatSSHHostSpecsCompact,
+  formatTerminationReasonLabel,
+  formatWarmPoolPillLabel,
+  getAccountPrimaryTitle,
+  getAccountProvider,
+  getSSHRentalExpiryStatus,
+  getSSHSlotCounts,
+  isAccountHealthCritical,
+  isScarceColabWarmPoolEligible,
+  isSSHAccount,
+  shortenGPUModelName,
+} from '../lib/providers';
+import { getSSHNodeDisplayState } from '../lib/sshNodeState';
+import { usePolling } from '../lib/usePolling';
+import {
   buildSmartColabWebUrl,
   canOpenColabWebForSession,
   findSessionAccount,
@@ -59,6 +79,7 @@ import {
   buildFallbackClientConfigs,
   DEMO_ACCOUNTS,
   DEMO_QUOTA_SUMMARY,
+  EMPTY_QUOTA_SUMMARY,
   formatRelativeCountdown,
   HardwareTierBadge,
 } from '../components/layout/telemetryUi';
@@ -340,12 +361,7 @@ function shortAccountTag(acc: Account, maskedEmail: string): string {
 }
 
 function deriveRingTone(acc: Account, pct: number): QuotaRingTone {
-  if (
-    acc.health === 'AUTH_EXPIRED' ||
-    acc.health === 'PROXY_ERROR' ||
-    acc.health === 'QUARANTINED_DENYLIST' ||
-    pct <= 15
-  ) {
+  if (isAccountHealthCritical(acc.health) || pct <= 15) {
     return 'coral';
   }
   if (pct <= 35) return 'amber';
@@ -454,6 +470,7 @@ export function TrayPopoverPage({
   summary: propSummary,
   accounts: propAccounts,
   sessions: propSessions,
+  offlineSnapshot: propOfflineSnapshot = false,
   onRefreshParent,
 }: TrayPopoverPageProps = {}) {
   const { locale, displayEmail } = useI18n();
@@ -471,9 +488,14 @@ export function TrayPopoverPage({
     [onTabChange],
   );
 
-  const [summary, setSummary] = useState<QuotaSummary>(propSummary ?? DEMO_QUOTA_SUMMARY);
-  const [accounts, setAccounts] = useState<Account[]>(propAccounts ?? DEMO_ACCOUNTS);
+  const [summary, setSummary] = useState<QuotaSummary>(() =>
+    propSummary ?? (isDemoSiteMode() ? DEMO_QUOTA_SUMMARY : EMPTY_QUOTA_SUMMARY),
+  );
+  const [accounts, setAccounts] = useState<Account[]>(() =>
+    propAccounts ?? (isDemoSiteMode() ? DEMO_ACCOUNTS : []),
+  );
   const [sessions, setSessions] = useState<RuntimeSession[]>(propSessions ?? []);
+  const [localOffline, setLocalOffline] = useState<boolean>(false);
   const [traces, setTraces] = useState<ToolTraceEvent[]>([]);
   const [clients, setClients] = useState<AgentClientConfigStatus[]>(() =>
     buildFallbackClientConfigs(
@@ -487,6 +509,7 @@ export function TrayPopoverPage({
   const [syncingAccountId, setSyncingAccountId] = useState<string | null>(null);
   const [togglingClientId, setTogglingClientId] = useState<AgentClientID | null>(null);
   const [stoppingSessionId, setStoppingSessionId] = useState<string | null>(null);
+  const [parkingSessionId, setParkingSessionId] = useState<string | null>(null);
   const [confirmExternalStopId, setConfirmExternalStopId] = useState<string | null>(null);
   const [openingColabId, setOpeningColabId] = useState<string | null>(null);
 
@@ -598,11 +621,14 @@ export function TrayPopoverPage({
     if (propSessions && propSessions.length > 0) setSessions(propSessions);
   }, [propSessions]);
 
+  const syncSeqRef = useRef(0);
   const syncAll = useCallback(
     async (deepRefresh = false) => {
+      const mySeq = ++syncSeqRef.current;
       setSyncing(true);
       try {
         const h = await api.getHealth();
+        if (mySeq !== syncSeqRef.current) return;
         setHealth(h);
         if (h.auth_required && !getStoredAdminToken()) {
           setAuthGateLocked(true);
@@ -627,8 +653,10 @@ export function TrayPopoverPage({
               .catch(() => buildFallbackClientConfigs(origin, '', 'http')),
             api.getDesktopState().catch(() => null),
           ]);
+        if (mySeq !== syncSeqRef.current) return;
 
         setAuthGateLocked(false);
+        setLocalOffline(false);
         setSummary(nextSummary);
         setAccounts(nextAccounts);
         setSessions(Array.isArray(nextSessions) ? nextSessions : []);
@@ -663,11 +691,14 @@ export function TrayPopoverPage({
           setAuthGateLocked(true);
           return;
         }
-        // Offline preview snapshot fallback
-        setSummary((prev) => prev ?? DEMO_QUOTA_SUMMARY);
-        setAccounts((prev) => (prev.length > 0 ? prev : DEMO_ACCOUNTS));
-        setSessions((prev) => (prev.length > 0 ? prev : DEMO_SESSIONS));
-        setTraces((prev) => (prev.length > 0 ? prev : DEMO_TRACES));
+        if (isDemoSiteMode()) {
+          setSummary((prev) => prev ?? DEMO_QUOTA_SUMMARY);
+          setAccounts((prev) => (prev.length > 0 ? prev : DEMO_ACCOUNTS));
+          setSessions((prev) => (prev.length > 0 ? prev : DEMO_SESSIONS));
+          setTraces((prev) => (prev.length > 0 ? prev : DEMO_TRACES));
+        } else {
+          setLocalOffline(true);
+        }
         setLastUpdatedAt(Date.now());
       } finally {
         setSyncing(false);
@@ -729,13 +760,13 @@ export function TrayPopoverPage({
     }
   };
 
-  useEffect(() => {
-    void syncAll(false);
-    const interval = window.setInterval(() => {
-      void syncAll(false);
-    }, 20_000);
-    return () => window.clearInterval(interval);
-  }, [syncAll]);
+  usePolling(() => syncAll(false), {
+    intervalMs: 20_000,
+    enabled: !authGateLocked,
+    visibleOnly: true,
+    immediate: true,
+    refreshOnVisible: true,
+  });
 
   // Live WebSocket stream updates (`/ws/events`)
   const handleWsEvent = useCallback((evt: WSEvent) => {
@@ -794,6 +825,26 @@ export function TrayPopoverPage({
     if ((summary.active_burn_rate_cu_hr ?? 0) > 0) return summary.active_burn_rate_cu_hr;
     return activeSessions.reduce((acc, s) => acc + (s.burn_rate_cu_hr || 0), 0);
   }, [activeSessions, summary.active_burn_rate_cu_hr]);
+
+  const supportedTrayAccounts = useMemo(
+    () => filterSupportedPoolAccounts(accounts),
+    [accounts],
+  );
+
+  const externalTrayStats = useMemo(() => {
+    let sshTotal = 0;
+    let sshFree = 0;
+    for (const a of supportedTrayAccounts) {
+      if (isSSHAccount(a)) {
+        const st = getSSHNodeDisplayState(a, false);
+        sshTotal += st.totalSlots;
+        if (st.schedulable) {
+          sshFree += st.freeSlots;
+        }
+      }
+    }
+    return { sshTotal, sshFree };
+  }, [supportedTrayAccounts]);
 
   // Handlers
   const handleToggleAgent = useCallback(
@@ -887,21 +938,37 @@ export function TrayPopoverPage({
   );
 
   const handleReleaseSession = useCallback(
-    async (sess: RuntimeSession) => {
-      if (sess.adopted_external && confirmExternalStopId !== sess.id) {
+    async (sess: RuntimeSession, opts?: { force?: boolean }) => {
+      if (sess.adopted_external && !opts?.force && confirmExternalStopId !== sess.id) {
         setConfirmExternalStopId(sess.id);
         return;
       }
       setConfirmExternalStopId(null);
       setStoppingSessionId(sess.id);
       try {
-        await api.stopSession(sess.id);
-        setSessions((prev) => prev.filter((s) => s.id !== sess.id));
+        await api.stopSession(sess.id, opts);
+        const nextSessions = await api.listSessions().catch(() => null);
+        if (nextSessions) {
+          setSessions(nextSessions.filter((s) => s.status !== 'STOPPED' && s.status !== 'LOST'));
+        } else {
+          setSessions((prev) => prev.filter((s) => s.id !== sess.id));
+        }
         const nextSum = await api.getQuotaSummary(false).catch(() => null);
         if (nextSum) setSummary(nextSum);
+        const parked = nextSessions?.find((s) => s.id === sess.id && s.warm_pool_held);
         setToast({
           tone: 'ok',
-          text: zh ? `已释放实例 ${sess.notebook_name || sess.name}` : `Released ${sess.name}`,
+          text: parked
+            ? zh
+              ? `已将 ${sess.accelerator} 放回热池保活`
+              : `Parked ${sess.accelerator} in Warm Pool`
+            : opts?.force
+              ? zh
+                ? `已立即毁机停表 ${sess.notebook_name || sess.name}`
+                : `Force destroyed ${sess.name}`
+              : zh
+                ? `已释放实例 ${sess.notebook_name || sess.name}`
+                : `Released ${sess.name}`,
         });
       } catch (err) {
         setToast({
@@ -913,6 +980,35 @@ export function TrayPopoverPage({
       }
     },
     [confirmExternalStopId, zh],
+  );
+
+  const handleParkWarmSession = useCallback(
+    async (sess: RuntimeSession) => {
+      setParkingSessionId(sess.id);
+      try {
+        const updated = await api.releaseSessionToWarmPool(sess.id);
+        setSessions((prev) => prev.map((s) => (s.id === sess.id ? { ...s, ...updated } : s)));
+        setToast({
+          tone: 'ok',
+          text: zh
+            ? `已将 ${sess.accelerator} 放回热池保活（保留模型权重）`
+            : `Parked ${sess.accelerator} in Warm Pool (weights preserved)`,
+        });
+      } catch (err) {
+        setToast({
+          tone: 'err',
+          text:
+            err instanceof Error
+              ? err.message
+              : zh
+                ? '放回热池失败'
+                : 'Failed to park in Warm Pool',
+        });
+      } finally {
+        setParkingSessionId(null);
+      }
+    },
+    [zh],
   );
 
   const handleToggleAutostart = useCallback(async () => {
@@ -1266,6 +1362,33 @@ export function TrayPopoverPage({
         </div>
       </div>
 
+      {/* Daemon unreachable banner (production — never masks outage with demo data) */}
+      {(localOffline || propOfflineSnapshot) && !isDemoSiteMode() && (
+        <div className="px-3.5 pb-1.5 shrink-0">
+          <div
+            role="alert"
+            className="px-3 py-1.5 rounded-xl border text-[11.5px] font-medium flex items-center justify-between gap-2"
+            style={{
+              backgroundColor: 'var(--coral-soft)',
+              borderColor: 'var(--coral-border)',
+              color: 'var(--coral-text)',
+            }}
+          >
+            <span className="truncate flex items-center gap-1.5">
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+              {zh ? '本地服务暂不可达，等待恢复…' : 'Daemon unreachable — retrying…'}
+            </span>
+            <button
+              type="button"
+              onClick={() => void syncAll(false)}
+              className="shrink-0 underline font-semibold cursor-pointer bg-transparent border-0 text-inherit"
+            >
+              {zh ? '重试' : 'Retry'}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Transient Action Toast */}
       {toast && (
         <div className="px-3.5 pb-1.5 shrink-0">
@@ -1426,9 +1549,13 @@ export function TrayPopoverPage({
                   <div className="flex items-center gap-1.5 text-[12px] font-medium text-fg-secondary">
                     <Box className="w-3.5 h-3.5 text-fg-muted shrink-0" />
                     <span>
-                      {zh
-                        ? `Colab 算力池 · ${accounts.length} 个账号`
-                        : `Colab Pool · ${accounts.length} accounts`}
+                      {externalTrayStats.sshTotal > 0
+                        ? zh
+                          ? `聚合算力池 · ${accounts.length} 个节点`
+                          : `Compute Pool · ${accounts.length} nodes`
+                        : zh
+                          ? `Colab 算力池 · ${accounts.length} 个账号`
+                          : `Colab Pool · ${accounts.length} accounts`}
                     </span>
                   </div>
                   {liveBurnRate > 0 ? (
@@ -1465,13 +1592,224 @@ export function TrayPopoverPage({
                     ? `≈ $${usdValue} · 可跑 ${g4HoursTotal} 小时 G4`
                     : `≈ $${usdValue} · ~${g4HoursTotal}h on G4`}
                 </div>
+
+                {externalTrayStats.sshTotal > 0 && (
+                  <div
+                    className="mt-2 pt-2 border-t flex flex-wrap items-center gap-1.5 text-[11px] ch-num"
+                    style={{ borderColor: 'var(--border-faint)' }}
+                  >
+                    <span
+                      className="px-2 py-0.5 rounded-md font-medium"
+                      style={{
+                        backgroundColor: 'var(--emerald-soft)',
+                        color: 'var(--emerald-text)',
+                      }}
+                    >
+                      {zh
+                        ? `SSH ${externalTrayStats.sshFree}/${externalTrayStats.sshTotal} 卡空闲`
+                        : `SSH ${externalTrayStats.sshFree}/${externalTrayStats.sshTotal} free`}
+                    </span>
+                  </div>
+                )}
               </div>
             </section>
 
-            {/* Per-Account Sections */}
-            {accounts.map((acc) => {
+            {/* Per-Account Sections (excluding archived legacy unsupported providers, P1-7) */}
+            {supportedTrayAccounts.map((acc) => {
+              const prov = getAccountProvider(acc);
               const maskedMail = displayEmail(acc.email);
               const tag = shortAccountTag(acc, maskedMail);
+
+              if (prov === 'ssh') {
+                const sc = getSSHSlotCounts(acc);
+                const sshState = getSSHNodeDisplayState(acc, zh);
+                const expiry = getSSHRentalExpiryStatus(acc.provider_meta?.rental_expires_at, zh);
+                const busyPct = sc.total > 0 ? Math.round((sc.busy / sc.total) * 100) : 0;
+                const firstGpu = shortenGPUModelName(
+                  sc.slots[0]?.name || acc.provider_meta?.default_gpu_name,
+                );
+                const rateStr = formatHourlyRate(
+                  acc.provider_meta?.cost_usd_per_hr,
+                  acc.provider_meta?.currency,
+                  zh,
+                );
+                const badgeBg =
+                  sshState.tone === 'coral'
+                    ? 'var(--coral-soft)'
+                    : sshState.tone === 'amber'
+                      ? 'var(--amber-soft)'
+                      : sshState.tone === 'sky'
+                        ? 'var(--sky-soft)'
+                        : sshState.tone === 'neutral'
+                          ? 'var(--neutral-soft)'
+                          : 'var(--emerald-soft)';
+                const badgeFg =
+                  sshState.tone === 'coral'
+                    ? 'var(--coral-text)'
+                    : sshState.tone === 'amber'
+                      ? 'var(--amber-text)'
+                      : sshState.tone === 'sky'
+                        ? 'var(--sky-text)'
+                        : sshState.tone === 'neutral'
+                          ? 'var(--text-muted)'
+                          : 'var(--emerald-text)';
+
+                return (
+                  <section key={acc.id} className={cn('space-y-1.5', !acc.enabled && 'opacity-70')}>
+                    <div className="flex items-center justify-between gap-2 px-0.5">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className="w-2.5 h-2.5 rounded-[3px] shrink-0"
+                          style={{
+                            backgroundColor:
+                              sshState.tone === 'coral'
+                                ? 'var(--coral)'
+                                : sshState.tone === 'amber'
+                                  ? 'var(--amber)'
+                                  : sshState.tone === 'neutral'
+                                    ? 'var(--text-muted)'
+                                    : 'var(--emerald)',
+                          }}
+                        />
+                        <span className="text-[11px] font-semibold tracking-[0.04em] uppercase text-fg-muted truncate">
+                          {`SSH ${sshState.kind === 'cpu_only' ? 'CPU' : 'GPU'} · ${acc.provider_meta?.remote_vendor || tag}`}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {expiry.hasExpiry && (
+                          <span
+                            className="ch-num text-[11px] font-medium"
+                            style={{
+                              color: expiry.urgent ? 'var(--coral-text)' : 'var(--amber-text)',
+                            }}
+                          >
+                            {expiry.badgeText}
+                          </span>
+                        )}
+                        <span
+                          className="px-1.5 py-0.5 rounded-md text-[10.5px] font-medium leading-none"
+                          style={{ backgroundColor: badgeBg, color: badgeFg }}
+                          title={sshState.healthReason || undefined}
+                        >
+                          {sshState.shortBadgeText}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div
+                      className="rounded-2xl bg-[#FFFFFF] dark:bg-[#1E1E1C] border px-4 pt-3.5 pb-2.5"
+                      style={{
+                        borderColor: 'var(--glass-card-border)',
+                        boxShadow: '0 1px 3px rgba(0, 0, 0, 0.025)',
+                      }}
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1 pt-0.5">
+                          <div className="text-[14px] font-semibold text-fg truncate">
+                            {getAccountPrimaryTitle(acc, displayEmail)}
+                          </div>
+                          <div className="mt-1.5 ch-num text-[12px] text-fg-secondary truncate">
+                            {sshState.kind === 'cpu_only'
+                              ? zh
+                                ? '纯 CPU 节点 (0 GPU)'
+                                : 'CPU-only Node (0 GPUs)'
+                              : zh
+                                ? `${sc.total}× ${firstGpu} · ${sshState.freeSlots}/${sc.total} 空闲`
+                                : `${sc.total}× ${firstGpu} · ${sshState.freeSlots}/${sc.total} free`}
+                          </div>
+                          {sshState.healthReason && !sshState.schedulable ? (
+                            <div
+                              className="mt-0.5 text-[11px] truncate"
+                              style={{ color: 'var(--coral-text)' }}
+                              title={sshState.healthReason}
+                            >
+                              {sshState.healthReason}
+                            </div>
+                          ) : (
+                            formatSSHHostSpecsCompact(acc.provider_meta, zh) && (
+                              <div className="mt-0.5 ch-num text-[11px] text-fg-muted truncate">
+                                {formatSSHHostSpecsCompact(acc.provider_meta, zh)}
+                              </div>
+                            )
+                          )}
+                        </div>
+
+                        <div className="flex items-start gap-2.5 shrink-0">
+                          <div className="flex flex-col items-center">
+                            <CircularQuotaRing
+                              value={sshState.ringPct}
+                              size={44}
+                              strokeWidth={3.5}
+                              tone={sshState.ringTone}
+                              label={sshState.ringLabel}
+                            />
+                            <span className="mt-1 text-[10.5px] text-fg-muted leading-none">
+                              {sshState.kind === 'cpu_only'
+                                ? zh
+                                  ? '内存'
+                                  : 'RAM'
+                                : zh
+                                  ? '空闲'
+                                  : 'Free'}
+                            </span>
+                          </div>
+                          {sc.total > 0 && (
+                            <div className="flex flex-col items-center">
+                              <CircularQuotaRing
+                                value={busyPct}
+                                size={44}
+                                strokeWidth={3.5}
+                                tone={sc.busy > 0 ? 'amber' : 'neutral'}
+                                label={`${sc.busy}/${sc.total}`}
+                              />
+                              <span className="mt-1 text-[10.5px] text-fg-muted leading-none">
+                                {zh ? '占用' : 'Busy'}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="mt-2.5 h-[3px] w-full rounded-full overflow-hidden bg-black/[0.06] dark:bg-white/[0.08]">
+                        <div
+                          className="h-full rounded-full transition-all duration-500"
+                          style={{
+                            width: `${Math.max(sshState.barPct > 0 ? 4 : 0, sshState.barPct)}%`,
+                            backgroundColor: barColorForTone(sshState.ringTone),
+                          }}
+                        />
+                      </div>
+
+                      <div
+                        className="mt-2.5 pt-2 border-t flex items-center justify-between gap-2 text-[11.5px] text-fg-secondary"
+                        style={{ borderColor: 'var(--border-faint)' }}
+                      >
+                        <div className="flex items-center gap-1.5 min-w-0 truncate ch-num">
+                          <button
+                            type="button"
+                            title={zh ? '刷新 SSH 显卡槽位' : 'Refresh SSH GPU slots'}
+                            onClick={() => void handleRefreshOneAccount(acc.id)}
+                            className="text-fg-muted hover:text-fg transition-colors cursor-pointer shrink-0"
+                          >
+                            <RefreshCw
+                              className={cn(
+                                'w-3 h-3',
+                                syncingAccountId === acc.id && 'animate-spin',
+                              )}
+                            />
+                          </button>
+                          <span className="truncate">
+                            {acc.provider_meta?.ssh_host
+                              ? `${acc.provider_meta.ssh_host}:${acc.provider_meta.ssh_port || 22}`
+                              : 'SSH'}
+                            {rateStr ? ` · ${rateStr}` : ''}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+                );
+              }
 
               const cap = resolveAccountCycleCap(acc);
               const usable = acc.is_contributor ? acc.schedulable_cu : acc.paid_cu_balance;
@@ -1492,10 +1830,7 @@ export function TrayPopoverPage({
               ).toFixed(1);
 
               const isRunning = activeSlots > 0 || acc.health === 'ACTIVE_WORKING';
-              const isError =
-                acc.health === 'AUTH_EXPIRED' ||
-                acc.health === 'PROXY_ERROR' ||
-                acc.health === 'QUARANTINED_DENYLIST';
+              const isError = isAccountHealthCritical(acc.health);
               const isCooldown =
                 acc.health === 'COOLDOWN_RATE_LIMIT' || acc.health === 'MAX_CONCURRENCY';
 
@@ -1774,6 +2109,12 @@ export function TrayPopoverPage({
                 const gpuUtilPct = normalizeUtilPct(gpu?.gpu_utilization);
                 const confirmingStop = confirmExternalStopId === sess.id;
                 const stopping = stoppingSessionId === sess.id;
+                const parking = parkingSessionId === sess.id;
+                const isWarmHeld = Boolean(sess.warm_pool_held);
+                const warmReused = sess.warm_pool_reused_count ?? 0;
+                const canParkWarm = !isWarmHeld && isScarceColabWarmPoolEligible(sess);
+                const lifetimeLabel = formatSessionLifetimeLabel(sess, zh);
+                const termLabel = formatTerminationReasonLabel(sess.termination_reason, zh);
 
                 return (
                   <div
@@ -1820,15 +2161,100 @@ export function TrayPopoverPage({
                       <span className="truncate">{displayEmail(sess.account_email)}</span>
                       <span className="shrink-0">
                         {formatElapsedSec(sess.uptime_sec)} ·{' '}
-                        {sess.status === 'BUSY'
+                        {isWarmHeld
                           ? zh
-                            ? '执行中'
-                            : 'Busy'
-                          : zh
-                            ? '热备就绪'
-                            : 'Warm'}
+                            ? '热池保活'
+                            : 'Warm Pool'
+                          : sess.status === 'BUSY'
+                            ? zh
+                              ? '执行中'
+                              : 'Busy'
+                            : zh
+                              ? '热备就绪'
+                              : 'Warm'}
                       </span>
                     </div>
+
+                    {(isWarmHeld || warmReused > 0 || lifetimeLabel || termLabel || (sess.lease_state === 'LOCKED' && sess.lease_holder)) && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {sess.lease_state === 'LOCKED' && sess.lease_holder && (
+                          <span
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-semibold ch-num"
+                            style={{
+                              backgroundColor: 'var(--sky-soft)',
+                              color: 'var(--sky-text)',
+                            }}
+                            title={sess.lease_task || sess.lease_holder}
+                          >
+                            <Lock className="w-3 h-3 shrink-0" />
+                            <span>
+                              {zh ? `独占 ${sess.lease_holder}` : `Locked · ${sess.lease_holder}`}
+                            </span>
+                          </span>
+                        )}
+                        {isWarmHeld && (
+                          <span
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-semibold ch-num"
+                            style={{
+                              backgroundColor: 'var(--amber-soft)',
+                              color: 'var(--amber-text)',
+                            }}
+                          >
+                            <Flame className="w-3 h-3 shrink-0" />
+                            <span>{formatWarmPoolPillLabel(sess.warm_pool_until, zh, nowMs)}</span>
+                          </span>
+                        )}
+                        {warmReused > 0 && (
+                          <span
+                            className="inline-flex items-center px-2 py-0.5 rounded-full text-[10.5px] font-semibold ch-num"
+                            style={{
+                              backgroundColor: 'var(--emerald-soft)',
+                              color: 'var(--emerald-text)',
+                            }}
+                          >
+                            {zh ? `已接力 ×${warmReused}` : `Reused ×${warmReused}`}
+                          </span>
+                        )}
+                        {lifetimeLabel && (
+                          <span
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-medium ch-num"
+                            style={{
+                              backgroundColor:
+                                sess.lifetime_stage === 'CRITICAL'
+                                  ? 'var(--coral-soft)'
+                                  : sess.lifetime_stage === 'EXPIRING_SOON'
+                                    ? 'var(--amber-soft)'
+                                    : 'var(--neutral-soft)',
+                              color:
+                                sess.lifetime_stage === 'CRITICAL'
+                                  ? 'var(--coral-text)'
+                                  : sess.lifetime_stage === 'EXPIRING_SOON'
+                                    ? 'var(--amber-text)'
+                                    : 'var(--fg-secondary)',
+                            }}
+                            title={
+                              zh
+                                ? 'Google Colab 单实例有 12h（Pro）/ 24h（Pro+/Ultra）硬上限，临近前请及时保存 Checkpoint'
+                                : 'Google Colab enforces 12h (Pro) / 24h (Pro+/Ultra) hard VM ceilings; save checkpoints before expiry'
+                            }
+                          >
+                            <Clock className="w-3 h-3 shrink-0" />
+                            <span>{lifetimeLabel}</span>
+                          </span>
+                        )}
+                        {termLabel && (sess.status === 'LOST' || sess.status === 'STOPPED') && (
+                          <span
+                            className="inline-flex items-center px-2 py-0.5 rounded-full text-[10.5px] font-medium"
+                            style={{
+                              backgroundColor: 'var(--coral-soft)',
+                              color: 'var(--coral-text)',
+                            }}
+                          >
+                            {termLabel}
+                          </span>
+                        )}
+                      </div>
+                    )}
 
                     {/* Live VRAM & GPU% Bars */}
                     <div className="grid grid-cols-2 gap-2.5 pt-0.5">
@@ -1934,36 +2360,83 @@ export function TrayPopoverPage({
                             ) : null}
                           </div>
 
-                          <button
-                            type="button"
-                            disabled={stopping}
-                            onClick={() => void handleReleaseSession(sess)}
-                            onBlur={() => {
-                              if (confirmingStop) setConfirmExternalStopId(null);
-                            }}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-medium transition-colors cursor-pointer disabled:opacity-50 shrink-0"
-                            style={{
-                              backgroundColor: confirmingStop
-                                ? 'var(--coral)'
-                                : 'var(--coral-soft)',
-                              color: confirmingStop ? '#ffffff' : 'var(--coral-text)',
-                            }}
-                          >
-                            <Power className="w-3 h-3" />
-                            <span>
-                              {stopping
-                                ? zh
-                                  ? '释放中…'
-                                  : 'Stopping…'
-                                : confirmingStop
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {canParkWarm && (
+                              <button
+                                type="button"
+                                disabled={parking || stopping}
+                                onClick={() => void handleParkWarmSession(sess)}
+                                title={
+                                  zh
+                                    ? '清显存后放回热池保活（保留已下载模型权重，下次 0ms 接力）'
+                                    : 'Clear VRAM and park in Warm Pool (keeps weights for 0ms handoff)'
+                                }
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-medium transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+                                style={{
+                                  backgroundColor: 'var(--amber-soft)',
+                                  color: 'var(--amber-text)',
+                                }}
+                              >
+                                <Flame className="w-3 h-3" />
+                                <span>
+                                  {parking
+                                    ? zh
+                                      ? '保活中…'
+                                      : 'Parking…'
+                                    : zh
+                                      ? '放回热池'
+                                      : 'Park Warm'}
+                                </span>
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              disabled={stopping || parking}
+                              onClick={() =>
+                                void handleReleaseSession(
+                                  sess,
+                                  isWarmHeld ? { force: true } : undefined,
+                                )
+                              }
+                              onBlur={() => {
+                                if (confirmingStop) setConfirmExternalStopId(null);
+                              }}
+                              title={
+                                isWarmHeld
                                   ? zh
-                                    ? '确认释放?'
-                                    : 'Confirm?'
-                                  : zh
-                                    ? '释放'
-                                    : 'Release'}
-                            </span>
-                          </button>
+                                    ? '跳过热池保活，立即销毁云端实例并停止 CU 扣费'
+                                    : 'Bypass Warm Pool, immediately destroy VM and stop billing'
+                                  : undefined
+                              }
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-medium transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+                              style={{
+                                backgroundColor: confirmingStop
+                                  ? 'var(--coral)'
+                                  : 'var(--coral-soft)',
+                                color: confirmingStop ? '#ffffff' : 'var(--coral-text)',
+                              }}
+                            >
+                              <Power className="w-3 h-3" />
+                              <span>
+                                {stopping
+                                  ? zh
+                                    ? '释放中…'
+                                    : 'Stopping…'
+                                  : isWarmHeld
+                                    ? zh
+                                      ? '立即毁机停表'
+                                      : 'Force Destroy'
+                                    : confirmingStop
+                                      ? zh
+                                        ? '确认释放?'
+                                        : 'Confirm?'
+                                      : zh
+                                        ? '释放'
+                                        : 'Release'}
+                              </span>
+                            </button>
+                          </div>
                         </div>
                       );
                     })()}

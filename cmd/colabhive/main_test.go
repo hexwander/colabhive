@@ -236,10 +236,16 @@ func TestDaemonJSONDiscoveryAndStdioBridgeJSONRPCErrorWrapping(t *testing.T) {
 		t.Fatalf("expected clean exit 0 from auto-admin-token cloud server, got %d: %s", serveExit, autoBanner.String())
 	}
 	bannerStr := autoBanner.String()
+	tokPath := filepath.Join(filepath.Dir(prodDBPath), ".admin.token")
+	tokBytes, tokErr := os.ReadFile(tokPath)
 	if !strings.Contains(bannerStr, "CLOUD (Hardened Remote Server)") ||
 		!strings.Contains(bannerStr, "https://cloud.colabhive.test/mcp") ||
-		!strings.Contains(bannerStr, "ch_adm_") {
-		t.Fatalf("expected CLOUD mode, MCP endpoint, and ch_adm_ token in startup banner, got:\n%s", bannerStr)
+		!strings.Contains(bannerStr, ".admin.token") ||
+		strings.Contains(bannerStr, "ch_adm_") {
+		t.Fatalf("expected CLOUD mode, MCP endpoint, and non-TTY redacted .admin.token notice in startup banner, got:\n%s", bannerStr)
+	}
+	if tokErr != nil || !strings.HasPrefix(strings.TrimSpace(string(tokBytes)), "ch_adm_") {
+		t.Fatalf("expected ch_adm_ token written to %s, err=%v content=%q", tokPath, tokErr, string(tokBytes))
 	}
 
 	// Verify `colabhive connect` via `runMain` against a temp home dir!

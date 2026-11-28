@@ -31,8 +31,10 @@ var (
 	ErrProviderNotInteractive = errors.New("provider is not supported for interactive Colab sessions")
 	// ErrInvalidAPIKey indicates an unrecognized, disabled, or expired ch_sk_... key.
 	ErrInvalidAPIKey = errors.New("invalid, disabled, or expired API key")
-	// ErrAPIKeyBudgetExceeded indicates an Agent API key has exhausted its CU budget or VM cap.
-	ErrAPIKeyBudgetExceeded = errors.New("API key compute unit budget or concurrency limit exceeded")
+	// ErrAPIKeyBudgetExceeded indicates an Agent API key has exhausted its CU budget or ACLs.
+	ErrAPIKeyBudgetExceeded = errors.New("API key compute unit budget or permission limit exceeded")
+	// ErrAPIKeyConcurrencyFull indicates an Agent API key temporarily hit MaxConcurrentVMs (retriable once a slot frees).
+	ErrAPIKeyConcurrencyFull = errors.New("API key concurrent VM limit temporarily full")
 )
 
 var _ models.RouterService = (*Service)(nil)
@@ -221,11 +223,15 @@ func (s *Service) selectAccountAndTierLocked(
 			return nil, "", nil, err
 		}
 		if key.MaxConcurrentVMs > 0 {
-			activeForKey := s.countActiveSessionsForAPIKey(ctx, key.ID) + s.pendingByAPIKey[key.ID]
+			activeCount, cntErr := s.countActiveSessionsForAPIKey(ctx, key.ID)
+			if cntErr != nil {
+				return nil, "", nil, cntErr
+			}
+			activeForKey := activeCount + s.pendingByAPIKey[key.ID]
 			if activeForKey >= key.MaxConcurrentVMs {
 				return nil, "", nil, fmt.Errorf(
 					"%w: key %q has %d/%d active VMs",
-					ErrAPIKeyBudgetExceeded, key.KeyPrefix, activeForKey, key.MaxConcurrentVMs,
+					ErrAPIKeyConcurrencyFull, key.KeyPrefix, activeForKey, key.MaxConcurrentVMs,
 				)
 			}
 		}
@@ -310,20 +316,41 @@ func (s *Service) selectAccountAndTierLocked(
 		}
 	}
 
-	// Reject explicit non-Colab provider selectors up front: ColabHive schedules Google Colab runtimes only.
-	if nonColabProv, isNonColab := parseNonInteractiveProviderSelector(req.AccountSelector); isNonColab {
-		return nil, "", nil, fmt.Errorf(
-			"%w (%w): provider %q is not supported for interactive Colab sessions",
-			ErrProviderNotInteractive, ErrNoEligibleAccount, nonColabProv,
-		)
+	// Resolve explicit provider filter from req.Provider and/or `provider:<name>` in AccountSelector.
+	var explicitProvider models.ProviderType
+	if strings.TrimSpace(string(req.Provider)) != "" {
+		normProv := models.NormalizeProviderType(string(req.Provider))
+		if !isKnownInteractiveProvider(normProv) {
+			return nil, "", nil, fmt.Errorf(
+				"%w (%w): provider %q is not supported for interactive sessions",
+				ErrProviderNotInteractive, ErrNoEligibleAccount, normProv,
+			)
+		}
+		explicitProvider = normProv
+	}
+	if selProv, hasSelProv := parseProviderSelector(req.AccountSelector); hasSelProv {
+		if !isKnownInteractiveProvider(selProv) {
+			return nil, "", nil, fmt.Errorf(
+				"%w (%w): provider %q is not supported for interactive sessions",
+				ErrProviderNotInteractive, ErrNoEligibleAccount, selProv,
+			)
+		}
+		if explicitProvider != "" && explicitProvider != selProv {
+			return nil, "", nil, fmt.Errorf(
+				"%w: conflicting provider filter %q vs account_selector %q",
+				ErrNoEligibleAccount, explicitProvider, req.AccountSelector,
+			)
+		}
+		explicitProvider = selProv
 	}
 
-	// Filter accounts by administrative enablement, strict Colab-only interactive runtime isolation,
-	// explicit selector, exclusions, and group ACLs BEFORE tier evaluation or slot reservation.
+	// Partition enabled, non-excluded, selector/group-matching accounts into Colab (default priority)
+	// and supported v1.2 external SSH hosts. Unknown legacy providers remain isolated.
 	selTrimmed := strings.TrimSpace(req.AccountSelector)
 	hasExplicitSelector := selTrimmed != "" && !strings.EqualFold(selTrimmed, "all")
-	var nonColabSelectorMatch *models.Account
-	baseAccounts := make([]*models.Account, 0, len(accounts))
+	var unsupportedSelectorMatch *models.Account
+	colabAccounts := make([]*models.Account, 0, len(accounts))
+	externalAccounts := make([]*models.Account, 0, len(accounts))
 	for _, acc := range accounts {
 		if acc == nil || !acc.Enabled {
 			continue
@@ -334,27 +361,46 @@ func (s *Service) selectAccountAndTierLocked(
 		if !matchesAccountSelector(acc, req.AccountSelector) {
 			continue
 		}
-		if acc.EffectiveProvider() != models.ProviderColab {
-			if hasExplicitSelector && nonColabSelectorMatch == nil {
-				nonColabSelectorMatch = acc
+		prov := acc.EffectiveProvider()
+		if explicitProvider != "" && prov != explicitProvider {
+			continue
+		}
+		if !isKnownInteractiveProvider(prov) {
+			if hasExplicitSelector && unsupportedSelectorMatch == nil {
+				unsupportedSelectorMatch = acc
 			}
 			continue
 		}
 		if len(allowedGroups) > 0 && !hasAnyGroup(acc.Groups, allowedGroups) {
 			continue
 		}
-		baseAccounts = append(baseAccounts, acc)
+		if prov == models.ProviderColab {
+			colabAccounts = append(colabAccounts, acc)
+		} else {
+			externalAccounts = append(externalAccounts, acc)
+		}
 	}
-	if len(baseAccounts) == 0 {
-		if nonColabSelectorMatch != nil {
+
+	// Determine whether external SSH hosts may be considered for this request:
+	//   - Explicitly requested via req.Provider or `provider:<ext>` selector
+	//   - Explicitly targeted via AccountSelector (e.g. account ID, email, alias, tag, group)
+	//   - Hybrid fallback opted in via req.AllowExternalFallback == true
+	allowExternal := isSupportedExternalProvider(explicitProvider) ||
+		(explicitProvider == "" && (hasExplicitSelector || req.AllowExternalFallback))
+	if explicitProvider == models.ProviderColab {
+		allowExternal = false
+	}
+
+	if len(colabAccounts) == 0 && (!allowExternal || len(externalAccounts) == 0) {
+		if unsupportedSelectorMatch != nil {
 			return nil, "", nil, fmt.Errorf(
 				"%w (%w): account %q uses unsupported non-Colab provider %q",
-				ErrProviderNotInteractive, ErrNoEligibleAccount, nonColabSelectorMatch.ID, nonColabSelectorMatch.EffectiveProvider(),
+				ErrProviderNotInteractive, ErrNoEligibleAccount, unsupportedSelectorMatch.ID, unsupportedSelectorMatch.EffectiveProvider(),
 			)
 		}
 		return nil, "", nil, fmt.Errorf(
-			"%w: zero enabled accounts match selector=%q groups=%v excluded=%v",
-			ErrNoEligibleAccount, req.AccountSelector, allowedGroups, req.ExcludedAccountIDs,
+			"%w: zero enabled accounts match provider=%q selector=%q groups=%v excluded=%v",
+			ErrNoEligibleAccount, explicitProvider, req.AccountSelector, allowedGroups, req.ExcludedAccountIDs,
 		)
 	}
 
@@ -404,67 +450,106 @@ func (s *Service) selectAccountAndTierLocked(
 
 	rejectionReasons := make([]string, 0, 6)
 
-	// StrategyFreeFirst enforces strict 2-Tier Zero-Dollar Priority across candidate tiers:
-	//   Priority Tier 1 ($0 Zero-Cost Free): Colab Free T4 accounts, automatically preferring GPU_T4
-	//                   whenever T4 is requested or allowed via fallback!
-	//   Priority Tier 2 (Expiring Paid Colab CU): Healthy paid Colab accounts ordered by waste-zero (earliest expiring CU first).
-	if effectiveStrategy == models.StrategyFreeFirst {
-		if chosen, chosenTier := s.selectFreeFirstAcrossTiersLocked(
-			baseAccounts,
-			candidateTiers,
-			excludedPairs,
-			pinnedAccountID,
-			req.APIKeyID != "",
-			&rejectionReasons,
-			now,
-		); chosen != nil {
-			return chosen, chosenTier, makeReservation(chosen), nil
+	// Phase 1 (Default Priority = Google Colab: Free T4 & expiring paid CU first = $0 extra cost!).
+	if len(colabAccounts) > 0 {
+		if effectiveStrategy == models.StrategyFreeFirst {
+			if chosen, chosenTier := s.selectFreeFirstAcrossTiersLocked(
+				colabAccounts,
+				candidateTiers,
+				excludedPairs,
+				pinnedAccountID,
+				req,
+				&rejectionReasons,
+				now,
+			); chosen != nil {
+				return chosen, chosenTier, makeReservation(chosen), nil
+			}
+		} else {
+			for _, tier := range candidateTiers {
+				eligible := make([]*models.Account, 0, len(colabAccounts))
+				for idx, acc := range colabAccounts {
+					candLabel := acc.Email
+					if req.APIKeyID != "" {
+						candLabel = fmt.Sprintf("pool-slot-%d", idx+1)
+					}
+					if excludedPairs[acc.ID+":"+string(tier)] {
+						if len(rejectionReasons) < 6 {
+							rejectionReasons = append(rejectionReasons, fmt.Sprintf("%s(%s): excluded after failed attempt", candLabel, tier))
+						}
+						continue
+					}
+					ok, reason := s.canScheduleAccountForTierLocked(acc, tier, req, now)
+					if !ok {
+						if len(rejectionReasons) < 6 && reason != "" {
+							rejectionReasons = append(rejectionReasons, fmt.Sprintf("%s(%s): %s", candLabel, tier, reason))
+						}
+						continue
+					}
+					eligible = append(eligible, acc)
+				}
+				if len(eligible) == 0 {
+					continue
+				}
+
+				// Sticky affinity hit: reuse pinned account if still healthy, eligible, and not tier-excluded.
+				if pinnedAccountID != "" && !excludedPairs[pinnedAccountID+":"+string(tier)] {
+					for _, acc := range eligible {
+						if acc.ID == pinnedAccountID {
+							return acc, tier, makeReservation(acc), nil
+						}
+					}
+				}
+
+				chosen := s.pickByStrategyLocked(eligible, tier, effectiveStrategy, now)
+				if chosen != nil {
+					return chosen, tier, makeReservation(chosen), nil
+				}
+			}
 		}
-		detail := strings.Join(rejectionReasons, "; ")
-		if detail == "" {
-			detail = "all candidate tiers exhausted"
-		}
-		return nil, "", nil, fmt.Errorf("%w (%s)", ErrNoEligibleAccount, detail)
 	}
 
-	for _, tier := range candidateTiers {
-		eligible := make([]*models.Account, 0, len(baseAccounts))
-		for idx, acc := range baseAccounts {
-			candLabel := acc.Email
-			if req.APIKeyID != "" {
-				candLabel = fmt.Sprintf("pool-slot-%d", idx+1)
-			}
-			if excludedPairs[acc.ID+":"+string(tier)] {
-				if len(rejectionReasons) < 6 {
-					rejectionReasons = append(rejectionReasons, fmt.Sprintf("%s(%s): excluded after failed attempt", candLabel, tier))
+	// Phase 2 (External Providers: SSH / Vast.ai / RunPod):
+	// Reached ONLY when explicitly requested (req.Provider / AccountSelector) OR when
+	// req.AllowExternalFallback == true and no Colab account could serve the request.
+	if allowExternal && len(externalAccounts) > 0 {
+		for _, tier := range candidateTiers {
+			eligible := make([]*models.Account, 0, len(externalAccounts))
+			for idx, acc := range externalAccounts {
+				candLabel := acc.Email
+				if req.APIKeyID != "" {
+					candLabel = fmt.Sprintf("pool-slot-%d", idx+1)
 				}
+				if excludedPairs[acc.ID+":"+string(tier)] {
+					if len(rejectionReasons) < 6 {
+						rejectionReasons = append(rejectionReasons, fmt.Sprintf("%s(%s): excluded after failed attempt", candLabel, tier))
+					}
+					continue
+				}
+				ok, reason := s.canScheduleAccountForTierLocked(acc, tier, req, now)
+				if !ok {
+					if len(rejectionReasons) < 6 && reason != "" {
+						rejectionReasons = append(rejectionReasons, fmt.Sprintf("%s(%s): %s", candLabel, tier, reason))
+					}
+					continue
+				}
+				eligible = append(eligible, acc)
+			}
+			if len(eligible) == 0 {
 				continue
 			}
-			ok, reason := s.canScheduleAccountForTierLocked(acc, tier, now)
-			if !ok {
-				if len(rejectionReasons) < 6 && reason != "" {
-					rejectionReasons = append(rejectionReasons, fmt.Sprintf("%s(%s): %s", candLabel, tier, reason))
-				}
-				continue
-			}
-			eligible = append(eligible, acc)
-		}
-		if len(eligible) == 0 {
-			continue
-		}
 
-		// Sticky affinity hit: reuse pinned account if still healthy, eligible, and not tier-excluded.
-		if pinnedAccountID != "" && !excludedPairs[pinnedAccountID+":"+string(tier)] {
-			for _, acc := range eligible {
-				if acc.ID == pinnedAccountID {
-					return acc, tier, makeReservation(acc), nil
+			if pinnedAccountID != "" && !excludedPairs[pinnedAccountID+":"+string(tier)] {
+				for _, acc := range eligible {
+					if acc.ID == pinnedAccountID {
+						return acc, tier, makeReservation(acc), nil
+					}
 				}
 			}
-		}
 
-		chosen := s.pickByStrategyLocked(eligible, tier, effectiveStrategy, now)
-		if chosen != nil {
-			return chosen, tier, makeReservation(chosen), nil
+			chosen := s.pickExternalAccountLocked(eligible, tier, effectiveStrategy, now)
+			if chosen != nil {
+				return chosen, tier, makeReservation(chosen), nil
+			}
 		}
 	}
 
@@ -480,10 +565,11 @@ func (s *Service) selectFreeFirstAcrossTiersLocked(
 	candidateTiers []models.AcceleratorType,
 	excludedPairs map[string]bool,
 	pinnedAccountID string,
-	redactLabels bool,
+	req models.SessionAllocRequest,
 	rejectionReasons *[]string,
 	now time.Time,
 ) (*models.Account, models.AcceleratorType) {
+	redactLabels := req.APIKeyID != ""
 	recordRej := func(idx int, acc *models.Account, tier models.AcceleratorType, reason string) {
 		if rejectionReasons == nil || len(*rejectionReasons) >= 6 || reason == "" {
 			return
@@ -505,7 +591,7 @@ func (s *Service) selectFreeFirstAcrossTiersLocked(
 				recordRej(idx, acc, tier, "excluded after failed attempt")
 				continue
 			}
-			ok, reason := s.canScheduleAccountForTierLocked(acc, tier, now)
+			ok, reason := s.canScheduleAccountForTierLocked(acc, tier, req, now)
 			if !ok {
 				recordRej(idx, acc, tier, reason)
 				continue
@@ -549,8 +635,34 @@ func (s *Service) selectFreeFirstAcrossTiersLocked(
 	}
 
 	// Priority Tier 2 (Expiring Paid Colab CU): ordered by waste-zero (earliest expiring CU first).
+	// Include hybrid paid accounts that also carry auxiliary free quota (bucket 1) so strict flagship
+	// tiers like H100/A100/G4 are never wrongly excluded under free-first strategy (R13).
+	collectPaidForTier := func(tier models.AcceleratorType) []*models.Account {
+		eligible := make([]*models.Account, 0, len(baseAccounts))
+		for idx, acc := range baseAccounts {
+			if freeFirstBucket(acc) == 3 {
+				continue
+			}
+			// Pure Free accounts without paid CU balance cannot run paid-only tiers; hybrid paid
+			// accounts with PaidCUBalance > 0 or non-Free subscription tier CAN participate here.
+			if freeFirstBucket(acc) == 1 && acc.SubscriptionTier == models.TierFree && acc.PaidCUBalance <= 0 {
+				continue
+			}
+			if excludedPairs[acc.ID+":"+string(tier)] {
+				recordRej(idx, acc, tier, "excluded after failed attempt")
+				continue
+			}
+			ok, reason := s.canScheduleAccountForTierLocked(acc, tier, req, now)
+			if !ok {
+				recordRej(idx, acc, tier, reason)
+				continue
+			}
+			eligible = append(eligible, acc)
+		}
+		return eligible
+	}
 	for _, tier := range candidateTiers {
-		if chosen := pickWithSticky(collectForBucketAndTier(2, tier), tier); chosen != nil {
+		if chosen := pickWithSticky(collectPaidForTier(tier), tier); chosen != nil {
 			return chosen, tier
 		}
 	}
@@ -578,15 +690,25 @@ func (s *Service) loadAccounts(ctx context.Context) ([]*models.Account, error) {
 func (s *Service) canScheduleAccountForTierLocked(
 	acc *models.Account,
 	tier models.AcceleratorType,
+	req models.SessionAllocRequest,
 	now time.Time,
 ) (bool, string) {
 	if !acc.Enabled {
 		return false, "account disabled"
 	}
-	if acc.EffectiveProvider() != models.ProviderColab {
-		return false, fmt.Sprintf("provider %s is not supported for interactive Colab sessions", acc.EffectiveProvider())
+	prov := acc.EffectiveProvider()
+	if !isKnownInteractiveProvider(prov) {
+		return false, fmt.Sprintf("provider %s is not supported for interactive sessions", prov)
 	}
 	effectiveActive := s.effectiveActiveForLocked(acc)
+	if req.FromGrabQueue && s.pendingByAccount[acc.ID] > 0 {
+		return false, "grab probe already in flight"
+	}
+
+	if isSupportedExternalProvider(prov) {
+		return s.canScheduleExternalAccountForTierLocked(acc, tier, req, effectiveActive, now)
+	}
+
 	if !acc.Health.IsSchedulable() {
 		// Allow expired transient cooldowns to be re-evaluated if pool hasn't refreshed yet.
 		if !((acc.Health == models.HealthCooldownRateLimit || acc.Health == models.HealthMaxConcurrency) &&
@@ -618,11 +740,6 @@ func (s *Service) canScheduleAccountForTierLocked(
 	spec, hasSpec := models.GetHardwareSpec(tier)
 	if !hasSpec {
 		return false, fmt.Errorf("unknown accelerator %s", tier).Error()
-	}
-
-	prov := acc.EffectiveProvider()
-	if prov != models.ProviderColab {
-		return false, fmt.Sprintf("provider %q is not schedulable on Colab runtime", prov)
 	}
 
 	// Enforce hard Contributor Guardrails.
@@ -679,6 +796,288 @@ func (s *Service) canScheduleAccountForTierLocked(
 	}
 
 	return true, ""
+}
+
+func (s *Service) canScheduleExternalAccountForTierLocked(
+	acc *models.Account,
+	tier models.AcceleratorType,
+	req models.SessionAllocRequest,
+	effectiveActive int,
+	now time.Time,
+) (bool, string) {
+	prov := acc.EffectiveProvider()
+	if acc.Health != models.HealthHealthy && acc.Health != models.HealthActiveWorking {
+		return false, fmt.Sprintf("health=%s", acc.Health)
+	}
+	if acc.CooldownUntil != nil && now.Before(*acc.CooldownUntil) {
+		return false, fmt.Sprintf("account in cooldown until %s", acc.CooldownUntil.Format(time.RFC3339))
+	}
+	if acc.Guardrails.Paused {
+		return false, "account paused by guardrails"
+	}
+	if acc.Guardrails.ExpiresAt != nil && !now.Before(*acc.Guardrails.ExpiresAt) {
+		return false, "account authorization expired"
+	}
+	if acc.Guardrails.ScheduleWindow != nil && acc.Guardrails.ScheduleWindow.Enabled {
+		if !withinScheduleWindow(acc.Guardrails.ScheduleWindow, now) {
+			return false, "outside active schedule window"
+		}
+	}
+	if len(acc.Guardrails.AllowedGPUs) > 0 && !containsAccelerator(acc.Guardrails.AllowedGPUs, tier) {
+		return false, fmt.Sprintf("gpu %s not in allowed_gpus", tier)
+	}
+
+	spec, hasSpec := models.GetHardwareSpec(tier)
+	if !hasSpec {
+		return false, fmt.Sprintf("unknown accelerator %s", tier)
+	}
+	if spec.Variant == models.VariantTPU {
+		return false, fmt.Sprintf("provider %s does not offer Cloud TPU %s", prov, tier)
+	}
+
+	maxVMs := acc.EffectiveMaxConcurrentVMs()
+	if effectiveActive >= maxVMs {
+		return false, fmt.Sprintf("max_concurrent_vms reached (%d/%d)", effectiveActive, maxVMs)
+	}
+
+	if req.MaxPriceUSDHr < 0 || math.IsNaN(req.MaxPriceUSDHr) || math.IsInf(req.MaxPriceUSDHr, 0) {
+		return false, "invalid max_price_usd_hr"
+	}
+	// Only enforce ProviderMeta.CostUSDPerHr against req.MaxPriceUSDHr for ProviderSSH (fixed node hourly rate).
+	// For RunPod/Vast.ai, CostUSDPerHr tracks aggregate running spend across existing pods, whereas per-pod
+	// offer pricing is strictly enforced fail-closed by CreatePod/CreateInstance against MaxPriceUSDHr.
+	if prov == models.ProviderSSH && req.MaxPriceUSDHr > 0 {
+		if costUSD := externalAccountHourlyCostUSD(acc); costUSD > 0 && costUSD > req.MaxPriceUSDHr+1e-9 {
+			return false, fmt.Sprintf("hourly cost $%.2f/hr exceeds max_price_usd_hr $%.2f/hr", costUSD, req.MaxPriceUSDHr)
+		}
+	}
+
+	switch prov {
+	case models.ProviderSSH:
+		meta := acc.ProviderMeta
+		if meta == nil || strings.TrimSpace(meta.SSHHost) == "" {
+			return false, "SSH account missing host configuration"
+		}
+		if meta.RentalExpiresAt != nil && !now.Before(*meta.RentalExpiresAt) {
+			return false, "SSH rental period expired"
+		}
+		if req.GPUCount > 1 {
+			availGPUs := len(meta.GPUSlots)
+			if availGPUs == 0 {
+				availGPUs = meta.GPUCount
+			}
+			if availGPUs > 0 && availGPUs < req.GPUCount {
+				return false, fmt.Sprintf("SSH node has %d GPU(s), requested %d", availGPUs, req.GPUCount)
+			}
+		}
+		if len(req.GPUIndices) > 0 && len(meta.GPUSlots) > 0 {
+			idxSet := make(map[int]bool, len(meta.GPUSlots))
+			for _, sl := range meta.GPUSlots {
+				idxSet[sl.Index] = true
+			}
+			for _, wantIdx := range req.GPUIndices {
+				if !idxSet[wantIdx] {
+					return false, fmt.Sprintf("SSH node does not have GPU index %d", wantIdx)
+				}
+			}
+		}
+		if tier != models.AcceleratorCPU {
+			if len(meta.GPUSlots) > 0 {
+				if !sshSlotsMatchTier(meta.GPUSlots, tier, spec.VRAMGB) {
+					return false, fmt.Sprintf("SSH node lacks GPU matching %s (>=%dGB VRAM)", tier, spec.VRAMGB)
+				}
+			} else if ent, ok := acc.GPUEntitlements[tier]; ok &&
+				(ent.Status == models.EntitlementIneligible || ent.Status == models.EntitlementTierRestricted) {
+				return false, fmt.Sprintf("gpu %s %s", tier, ent.Status)
+			}
+		}
+	default:
+		return false, fmt.Sprintf("provider %s is not supported", prov)
+	}
+
+	if s.pool != nil {
+		accWithPending := *acc
+		accWithPending.ActiveAssignments = effectiveActive
+		if allowed, reason := s.pool.CanScheduleAccount(&accWithPending, tier); !allowed {
+			return false, reason
+		}
+	}
+	return true, ""
+}
+
+func (s *Service) pickExternalAccountLocked(
+	eligible []*models.Account,
+	tier models.AcceleratorType,
+	strategy models.RoutingStrategy,
+	_ time.Time,
+) *models.Account {
+	if len(eligible) == 0 {
+		return nil
+	}
+	if len(eligible) == 1 {
+		chosen := eligible[0]
+		if strategy == models.StrategyRoundRobin {
+			s.rrTick++
+			s.rrSeqByAccount[chosen.ID] = s.rrTick
+		}
+		return chosen
+	}
+
+	candidates := append([]*models.Account(nil), eligible...)
+	if strategy == models.StrategyRoundRobin {
+		sort.Slice(candidates, func(i, j int) bool {
+			a, b := candidates[i], candidates[j]
+			if s.rrSeqByAccount[a.ID] != s.rrSeqByAccount[b.ID] {
+				return s.rrSeqByAccount[a.ID] < s.rrSeqByAccount[b.ID]
+			}
+			if s.effectiveActiveForLocked(a) != s.effectiveActiveForLocked(b) {
+				return s.effectiveActiveForLocked(a) < s.effectiveActiveForLocked(b)
+			}
+			if a.Priority != b.Priority {
+				return a.Priority > b.Priority
+			}
+			return a.ID < b.ID
+		})
+		chosen := candidates[0]
+		s.rrTick++
+		s.rrSeqByAccount[chosen.ID] = s.rrTick
+		return chosen
+	}
+
+	sort.SliceStable(candidates, func(i, j int) bool {
+		a, b := candidates[i], candidates[j]
+		rankA := externalProviderRank(a)
+		rankB := externalProviderRank(b)
+		if rankA != rankB {
+			return rankA < rankB
+		}
+
+		// Within SSH nodes, prefer nodes with idle free GPUs and lower hourly cost first.
+		if a.EffectiveProvider() == models.ProviderSSH && b.EffectiveProvider() == models.ProviderSSH {
+			freeA := sshFreeGPUCount(a)
+			freeB := sshFreeGPUCount(b)
+			if (freeA > 0) != (freeB > 0) {
+				return freeA > 0
+			}
+			costA := externalAccountHourlyCostUSD(a)
+			costB := externalAccountHourlyCostUSD(b)
+			if math.Abs(costA-costB) > 1e-6 {
+				return costA < costB
+			}
+			if freeA != freeB {
+				return freeA > freeB
+			}
+		} else {
+			balA := cloudBalanceUSD(a)
+			balB := cloudBalanceUSD(b)
+			if strategy == models.StrategyMaxBalance && math.Abs(balA-balB) > 0.01 {
+				return balA > balB
+			}
+		}
+
+		actA := s.effectiveActiveForLocked(a)
+		actB := s.effectiveActiveForLocked(b)
+		if actA != actB {
+			return actA < actB
+		}
+		if a.Priority != b.Priority {
+			return a.Priority > b.Priority
+		}
+		balA := cloudBalanceUSD(a)
+		balB := cloudBalanceUSD(b)
+		if math.Abs(balA-balB) > 0.01 {
+			return balA > balB
+		}
+		return a.ID < b.ID
+	})
+	_ = tier
+	return candidates[0]
+}
+
+func isSupportedExternalProvider(p models.ProviderType) bool {
+	return p == models.ProviderSSH
+}
+
+func isKnownInteractiveProvider(p models.ProviderType) bool {
+	return p == models.ProviderColab || isSupportedExternalProvider(p)
+}
+
+func externalProviderRank(acc *models.Account) int {
+	if acc == nil {
+		return 99
+	}
+	switch acc.EffectiveProvider() {
+	case models.ProviderSSH:
+		if sshFreeGPUCount(acc) > 0 {
+			return 1
+		}
+		return 2
+	default:
+		return 99
+	}
+}
+
+func sshFreeGPUCount(acc *models.Account) int {
+	if acc == nil || acc.ProviderMeta == nil {
+		return 0
+	}
+	if acc.ProviderMeta.FreeGPUCount > 0 {
+		return acc.ProviderMeta.FreeGPUCount
+	}
+	n := 0
+	for _, sl := range acc.ProviderMeta.GPUSlots {
+		if sl.Idle {
+			n++
+		}
+	}
+	return n
+}
+
+func cloudBalanceUSD(acc *models.Account) float64 {
+	if acc == nil || acc.ProviderMeta == nil {
+		return 0
+	}
+	return acc.ProviderMeta.BalanceUSD
+}
+
+func externalAccountHourlyCostUSD(acc *models.Account) float64 {
+	if acc == nil || acc.ProviderMeta == nil {
+		return 0
+	}
+	cost := acc.ProviderMeta.CostUSDPerHr
+	if cost <= 0 {
+		return 0
+	}
+	if strings.EqualFold(strings.TrimSpace(acc.ProviderMeta.Currency), "CNY") {
+		return cost / 7.20
+	}
+	return cost
+}
+
+func sshSlotsMatchTier(slots []models.RemoteGPUSlot, requested models.AcceleratorType, reqVRAMGB int) bool {
+	for _, sl := range slots {
+		tier := sl.Tier
+		vramGB := 0
+		if sl.VRAMTotalMB > 0 {
+			vramGB = (sl.VRAMTotalMB + 512) / 1024
+		}
+		if tier == "" || vramGB == 0 {
+			t, gb := models.NormalizeExternalGPUName(sl.Name, sl.VRAMTotalMB)
+			if tier == "" {
+				tier = t
+			}
+			if vramGB == 0 {
+				vramGB = gb
+			}
+		}
+		if tier == requested {
+			return true
+		}
+		if reqVRAMGB > 0 && vramGB >= reqVRAMGB {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) pickByStrategyLocked(
@@ -1058,7 +1457,7 @@ func parseHHMM(s string) (int, bool) {
 	return h*60 + m, true
 }
 
-func parseNonInteractiveProviderSelector(selector string) (models.ProviderType, bool) {
+func parseProviderSelector(selector string) (models.ProviderType, bool) {
 	lower := strings.ToLower(strings.TrimSpace(selector))
 	if !strings.HasPrefix(lower, "provider:") {
 		return "", false
@@ -1067,11 +1466,7 @@ func parseNonInteractiveProviderSelector(selector string) (models.ProviderType, 
 	if want == "" {
 		return "", false
 	}
-	norm := models.NormalizeProviderType(want)
-	if norm == models.ProviderColab {
-		return "", false
-	}
-	return norm, true
+	return models.NormalizeProviderType(want), true
 }
 
 func matchesAccountSelector(acc *models.Account, selector string) bool {
@@ -1291,20 +1686,29 @@ func (s *Service) ResolveStickySessionForKey(
 		}
 	}
 
-	// Verify owning account hasn't been revoked or exhausted below floor.
+	// Verify owning account hasn't been disabled, revoked, or paused.
+	// Note: MAX_CONCURRENCY and transient 503 COOLDOWN_RATE_LIMIT only gate NEW VM allocations —
+	// they MUST NOT evict an already-running, healthy sticky session (R12).
 	if acc, accErr := s.loadSingleAccount(ctx, sess.AccountID); accErr == nil && acc != nil {
-		if !acc.Enabled || !acc.Health.IsSchedulable() {
-			_ = s.UnbindStickySessionForKey(ctx, key, callerKey)
+		if !acc.Enabled ||
+			acc.Health == models.HealthAuthExpired ||
+			acc.Health == models.HealthRevokedByUser ||
+			acc.Health == models.HealthPausedManual ||
+			acc.Health == models.HealthPausedCapReached ||
+			acc.Health == models.HealthPausedScheduleWindow ||
+			acc.Health == models.HealthQuarantinedDenylist ||
+			acc.Health == models.HealthProxyError {
+			s.unbindStickyIfMatches(ctx, key, callerKey, sessID)
 			return nil, false
 		}
 		if acc.IsContributor && acc.Guardrails.Paused {
-			_ = s.UnbindStickySessionForKey(ctx, key, callerKey)
+			s.unbindStickyIfMatches(ctx, key, callerKey, sessID)
 			return nil, false
 		}
 	}
 
 	s.mu.Lock()
-	if cur, ok := s.stickyBindings[mapKey]; ok && cur != nil {
+	if cur, ok := s.stickyBindings[mapKey]; ok && cur != nil && cur.SessionID == sessID {
 		cur.LastActiveAt = now
 		cur.ActiveCalls++
 		cur.IdleTTLRemainingSec = ttlSec
@@ -1312,6 +1716,24 @@ func (s *Service) ResolveStickySessionForKey(
 	s.mu.Unlock()
 
 	return sess, true
+}
+
+// unbindStickyIfMatches conditionally unbinds a sticky entry only if it still points to expectedSessionID,
+// preventing a stale reader from deleting a concurrent rebind to a newer healthy VM (R12).
+func (s *Service) unbindStickyIfMatches(ctx context.Context, stickyKey, callerKey, expectedSessionID string) {
+	mapKey := stickyStorageKey(callerKey, stickyKey)
+	s.mu.Lock()
+	cur, ok := s.stickyBindings[mapKey]
+	if !ok || cur == nil || (expectedSessionID != "" && cur.SessionID != expectedSessionID) {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.stickyBindings, mapKey)
+	accID := cur.AccountID
+	s.mu.Unlock()
+	if accID != "" {
+		s.syncStickyCounts(ctx, accID)
+	}
 }
 
 func (s *Service) loadSingleAccount(ctx context.Context, accountID string) (*models.Account, error) {
@@ -1932,21 +2354,33 @@ func validateAPIKeyLimits(key *models.AgentAPIKey, now time.Time) error {
 	return nil
 }
 
-func (s *Service) countActiveSessionsForAPIKey(ctx context.Context, keyID string) int {
-	if s.st == nil || keyID == "" {
+// PendingCountForAPIKey reports the number of in-flight VM allocations currently reserved
+// for keyID inside this Router so WarmPool claims enforce the same concurrency cap (R11).
+func (s *Service) PendingCountForAPIKey(keyID string) int {
+	if s == nil || strings.TrimSpace(keyID) == "" {
 		return 0
+	}
+	s.allocMu.Lock()
+	defer s.allocMu.Unlock()
+	return s.pendingByAPIKey[strings.TrimSpace(keyID)]
+}
+
+func (s *Service) countActiveSessionsForAPIKey(ctx context.Context, keyID string) (int, error) {
+	if s.st == nil || keyID == "" {
+		return 0, nil
 	}
 	sessions, err := s.st.ListSessions(ctx)
 	if err != nil {
-		return 0
+		// Fail-closed on store read errors instead of silently returning 0 (R11).
+		return 0, fmt.Errorf("router: count active sessions for API key %q: %w", keyID, err)
 	}
 	count := 0
 	for _, sess := range sessions {
-		if sess != nil && sess.APIKeyID == keyID && isSessionAliveForSticky(sess.Status) {
+		if sess != nil && !sess.WarmPoolHeld && sess.APIKeyID == keyID && isSessionAliveForSticky(sess.Status) {
 			count++
 		}
 	}
-	return count
+	return count, nil
 }
 
 func (s *Service) incrementKeyUsageByPrefix(ctx context.Context, prefix string, cuDelta float64) {

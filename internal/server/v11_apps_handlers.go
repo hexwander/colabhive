@@ -1,7 +1,9 @@
 package server
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -137,6 +139,12 @@ func RegisterV11AppsAndCheckpointRoutes(
 			writeJSONError(w, http.StatusBadRequest, "invalid JSON request body: "+err.Error())
 			return
 		}
+		if strings.TrimSpace(req.SessionID) != "" && req.QueueRetryEnabled {
+			// AGY-16: attaching to an explicit existing GPU session is a 0ms reuse; a GPU waitlist retry
+			// would silently allocate a DIFFERENT session, so the combination is contradictory.
+			writeJSONError(w, http.StatusBadRequest, "invalid launch request: session_id (reuse an existing GPU session) cannot be combined with queue_retry_enabled (wait for a new GPU)")
+			return
+		}
 		if cloudMode {
 			// Hardened cloud mode: lock off host 127.0.0.1 port binding to prevent loopback probing.
 			req.PreferredLocalPort = 0
@@ -155,14 +163,7 @@ func RegisterV11AppsAndCheckpointRoutes(
 			return
 		}
 		id := strings.TrimSpace(r.PathValue("id"))
-		force := false
-		if r.URL != nil {
-			switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get("force"))) {
-			case "true", "1", "yes":
-				force = true
-			}
-		}
-		inst, err := apps.StopWithOptions(r.Context(), id, force)
+		inst, err := stopAppInstanceWithOptions(r.Context(), apps, id, parseAppStopOptions(r))
 		if err != nil {
 			writeJSONError(w, mapV11AppsErrorStatus(err), err.Error())
 			return
@@ -326,9 +327,89 @@ func RegisterV11AppsAndCheckpointRoutes(
 	mux.HandleFunc("GET /api/v1/stats/savings-receipt", savingsHandler)
 }
 
+// errAppLaunchOpMismatch is returned when a stop/cancel request carries a launch_op_id that no
+// longer matches the instance (a newer launch replaced it), so the newer launch is never torn down.
+var errAppLaunchOpMismatch = errors.New("app instance launch operation mismatch")
+
+// appInstanceStopper is the option-aware stop API (owned vs borrowed/reused GPU + launch-op fencing).
+type appInstanceStopper interface {
+	StopInstance(ctx context.Context, id string, opts models.AppStopOptions) (*models.AppInstance, error)
+}
+
+// appInstanceLegacyStopper is the pre-v1.2 stop API (force only).
+type appInstanceLegacyStopper interface {
+	StopWithOptions(ctx context.Context, id string, force bool) (*models.AppInstance, error)
+}
+
+type appInstanceGetter interface {
+	GetInstance(id string) (*models.AppInstance, error)
+}
+
+func isTruthyQueryFlag(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "true", "1", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+// parseAppStopOptions parses `?force=`, `?release_gpu=` and `?launch_op_id=` stop/cancel query params.
+func parseAppStopOptions(r *http.Request) models.AppStopOptions {
+	var opts models.AppStopOptions
+	if r == nil || r.URL == nil {
+		return opts
+	}
+	q := r.URL.Query()
+	opts.Force = isTruthyQueryFlag(q.Get("force"))
+	opts.ReleaseGPU = isTruthyQueryFlag(q.Get("release_gpu"))
+	opts.ExpectedLaunchOpID = strings.TrimSpace(q.Get("launch_op_id"))
+	return opts
+}
+
+// stopAppInstanceWithOptions dispatches to the option-aware StopInstance API when the app manager
+// supports it, falling back to the legacy StopWithOptions(force) API with a best-effort launch-op fence.
+func stopAppInstanceWithOptions(ctx context.Context, target any, id string, opts models.AppStopOptions) (*models.AppInstance, error) {
+	if stopper, ok := target.(appInstanceStopper); ok {
+		return stopper.StopInstance(ctx, id, opts)
+	}
+	legacy, ok := target.(appInstanceLegacyStopper)
+	if !ok {
+		return nil, errors.New("app store manager does not support stopping instances")
+	}
+	if opts.ExpectedLaunchOpID != "" {
+		if getter, gOk := target.(appInstanceGetter); gOk {
+			inst, err := getter.GetInstance(id)
+			if err != nil {
+				return nil, err
+			}
+			if inst != nil && strings.TrimSpace(inst.LaunchOpID) != "" && inst.LaunchOpID != opts.ExpectedLaunchOpID {
+				return nil, fmt.Errorf("%w: instance %s belongs to launch %q, not %q", errAppLaunchOpMismatch, id, inst.LaunchOpID, opts.ExpectedLaunchOpID)
+			}
+		}
+	}
+	return legacy.StopWithOptions(ctx, id, opts.Force)
+}
+
 func mapV11AppsErrorStatus(err error) int {
 	if err == nil {
 		return http.StatusOK
+	}
+	// Typed runtime/session reuse & ownership errors first (stable contract, independent of wording).
+	if errors.Is(err, models.ErrSessionNotFound) {
+		return http.StatusNotFound
+	}
+	var lockedHolder interface{ LockedHolder() string }
+	if errors.Is(err, models.ErrSessionBusy) ||
+		errors.Is(err, models.ErrSessionNotReusable) ||
+		errors.Is(err, models.ErrSessionLeaseMismatch) ||
+		errors.Is(err, models.ErrSessionCleanupPending) ||
+		errors.Is(err, errAppLaunchOpMismatch) ||
+		errors.As(err, &lockedHolder) {
+		return http.StatusConflict
+	}
+	if errors.Is(err, models.ErrUnsupportedProvider) {
+		return http.StatusBadRequest
 	}
 	if errors.Is(err, appstore.ErrAppInstanceNotFound) ||
 		errors.Is(err, appstore.ErrAppPluginNotFound) ||
@@ -341,10 +422,16 @@ func mapV11AppsErrorStatus(err error) int {
 	if errors.Is(err, appstore.ErrPluginManifestTooLarge) {
 		return http.StatusRequestEntityTooLarge
 	}
-	if errors.Is(err, appstore.ErrPreStopCheckpointSyncFailed) {
+	if errors.Is(err, appstore.ErrPreStopCheckpointSyncFailed) ||
+		errors.Is(err, appstore.ErrSessionAlreadyInUse) {
 		return http.StatusConflict
 	}
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(err.Error())), "invalid ") {
+	lowerMsg := strings.ToLower(strings.TrimSpace(err.Error()))
+	if strings.Contains(lowerMsg, "exclusively locked") || strings.Contains(lowerMsg, "cannot be reused") ||
+		strings.Contains(lowerMsg, "launch operation mismatch") || strings.Contains(lowerMsg, "launch_op_id mismatch") {
+		return http.StatusConflict
+	}
+	if strings.HasPrefix(lowerMsg, "invalid ") {
 		return http.StatusBadRequest
 	}
 	return mapServiceErrorStatus(err)

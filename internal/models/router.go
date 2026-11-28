@@ -25,6 +25,8 @@ type RouterPolicy struct {
 	AutoReleaseOnZombie     bool              `json:"auto_release_on_zombie"`
 	KeepaliveIntervalSec    int               `json:"keepalive_interval_sec"`
 	ResourcePollIntervalSec int               `json:"resource_poll_interval_sec"`
+	WarmPoolScarceGPUs      bool              `json:"warm_pool_scarce_gpus"`
+	WarmPoolTTLMin          int               `json:"warm_pool_ttl_min,omitempty"`
 	UpdatedAt               time.Time         `json:"updated_at"`
 }
 
@@ -40,6 +42,8 @@ func DefaultRouterPolicy() RouterPolicy {
 		AutoReleaseOnZombie:     true,
 		KeepaliveIntervalSec:    8,
 		ResourcePollIntervalSec: 10,
+		WarmPoolScarceGPUs:      true,
+		WarmPoolTTLMin:          20,
 		UpdatedAt:               time.Now().UTC(),
 	}
 }
@@ -234,9 +238,10 @@ type DaemonHealthStatus struct {
 	UptimeSec             int64     `json:"uptime_sec"`
 	KeepaliveLoopSec      int       `json:"keepalive_loop_sec"`
 	ResourcePollSec       int       `json:"resource_poll_sec"`
-	AntiZombieArmed       bool      `json:"anti_zombie_armed"`
-	ContributorFirewallOn bool      `json:"contributor_firewall_on"`
-	ActiveSessions        int       `json:"active_sessions"`
+	AntiZombieArmed         bool      `json:"anti_zombie_armed"`
+	ContributorFirewallOn   bool      `json:"contributor_firewall_on"`
+	SupportsAppSessionReuse bool      `json:"supports_app_session_reuse,omitempty"`
+	ActiveSessions          int       `json:"active_sessions"`
 	ActiveExperiments     int       `json:"active_experiments"`
 	ConnectedWSClients    int       `json:"connected_ws_clients"`
 	Timestamp             time.Time `json:"timestamp"`

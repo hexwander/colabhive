@@ -14,6 +14,7 @@ import type {
 } from '../../types';
 import { DEFAULT_HARDWARE_CATALOG } from '../../types';
 import { useI18n } from '../../i18n';
+import { getAccountProvider } from '../../lib/providers';
 import { StatusPill, type SemanticTone } from '../ui/primitives';
 
 // ============================================================================
@@ -84,12 +85,29 @@ export function SubscriptionTierBadge({ tier }: { tier: SubscriptionTier }) {
 }
 
 export function PlatformProviderBadge({
-  account: _account,
+  account,
   showHours: _showHours = true,
 }: {
   account: Account;
   showHours?: boolean;
 }) {
+  const { locale } = useI18n();
+  const zh = locale === 'zh-CN';
+  const prov = getAccountProvider(account);
+
+  if (prov === 'ssh') {
+    const vendor = account.provider_meta?.remote_vendor?.trim();
+    const label = vendor
+      ? `SSH · ${vendor}`
+      : zh
+        ? 'SSH 显卡'
+        : 'SSH GPU';
+    return (
+      <StatusPill tone="emerald" size="xs" className="font-semibold">
+        {label}
+      </StatusPill>
+    );
+  }
   return (
     <StatusPill tone="neutral" size="xs" className="font-semibold">
       Colab
@@ -108,7 +126,8 @@ export function AccountHealthBadge({
   const zh = locale === 'zh-CN';
 
   // Only an account that is running a GPU right now gets a pulsing dot.
-  const map: Record<AccountHealth, { label: string; tone: SemanticTone; pulse?: boolean }> = {
+  // Includes v1.2 backend health states (`UNREACHABLE`, `EXPIRED`, `DEPLETED`).
+  const map: Record<string, { label: string; tone: SemanticTone; pulse?: boolean }> = {
     HEALTHY: { label: zh ? '空闲可用' : 'Available', tone: 'emerald' },
     ACTIVE_WORKING: { label: zh ? '运行中' : 'Running', tone: 'amber', pulse: true },
     MAX_CONCURRENCY: { label: zh ? '满载运行' : 'Full Load', tone: 'accent' },
@@ -121,9 +140,12 @@ export function AccountHealthBadge({
     REVOKED_BY_USER: { label: zh ? '已取消共享' : 'Unshared', tone: 'rose' },
     QUARANTINED_DENYLIST: { label: zh ? '风控保护中' : 'Protected Hold', tone: 'rose' },
     PROXY_ERROR: { label: zh ? '网络代理异常' : 'Proxy Issue', tone: 'rose' },
+    UNREACHABLE: { label: zh ? '主机失联' : 'Unreachable', tone: 'rose' },
+    EXPIRED: { label: zh ? '租期已到期' : 'Rental Expired', tone: 'rose' },
+    DEPLETED: { label: zh ? '余额已耗尽' : 'Balance Depleted', tone: 'rose' },
   };
 
-  const item = map[health] ?? map.HEALTHY;
+  const item = map[health as string] ?? map.HEALTHY;
   return (
     <StatusPill
       tone={item.tone}
@@ -261,6 +283,43 @@ export function CopyButton({
 
 const futureIso = (hoursFromNow: number) =>
   new Date(Date.now() + hoursFromNow * 3600 * 1000).toISOString();
+
+// Clean zero-value initial snapshots for live production mode (never display fake demo accounts/CU).
+export const EMPTY_DAEMON_HEALTH: DaemonHealthStatus = {
+  healthy: false,
+  version: '',
+  uptime_sec: 0,
+  keepalive_loop_sec: 8,
+  resource_poll_sec: 10,
+  anti_zombie_armed: false,
+  contributor_firewall_on: false,
+  active_sessions: 0,
+  active_experiments: 0,
+  connected_ws_clients: 0,
+  timestamp: new Date(0).toISOString(),
+};
+
+export const EMPTY_QUOTA_SUMMARY: QuotaSummary = {
+  accounts_total: 0,
+  accounts_healthy: 0,
+  accounts_working: 0,
+  accounts_contributor: 0,
+  total_available_cu: 0,
+  schedulable_cu: 0,
+  estimated_value_usd: 0,
+  active_burn_rate_cu_hr: 0,
+  pool_depletion_eta_hours: 0,
+  earliest_batch_expiry_cu: 0,
+  active_vms: 0,
+  total_vm_slots: 0,
+  total_online_vram_gb: 0,
+  free_t4_windows_ready: 0,
+  saved_idle_waste_cu: 0,
+  auto_teardowns_count: 0,
+  zombie_aborts_count: 0,
+  gpu_equivalence: {},
+  updated_at: new Date(0).toISOString(),
+};
 
 export const DEMO_DAEMON_HEALTH: DaemonHealthStatus = {
   healthy: true,

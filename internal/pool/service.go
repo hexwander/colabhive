@@ -8,9 +8,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/colabhive/colabhive/internal/models"
@@ -21,6 +23,14 @@ import (
 const (
 	oauthPendingTTL    = 10 * time.Minute
 	tokenRefreshMargin = 5 * time.Minute
+
+	// MaxTransientGPUCooldown caps per-GPU transient 503 / capacity cooldowns so peak-hour
+	// Colab blips recover rapidly across multi-account pools instead of freezing G4/A100 for 15-30m.
+	MaxTransientGPUCooldown = 90 * time.Second
+
+	// MaxConcurrencyCooldown caps HTTP 412 MAX_CONCURRENCY account cooldowns to 2 minutes
+	// (and RefreshAccountQuota / ReconcileAccountSessionRollup lift it immediately once slots free).
+	MaxConcurrencyCooldown = 2 * time.Minute
 )
 
 // LocalScanCandidate describes a single candidate file path for ScanLocalCredentials.
@@ -52,6 +62,9 @@ type Config struct {
 	ColabGAPIDomain     string
 	ColabPublicDomain   string
 	ProxyProbeTargetURL string
+
+	// v1.2 External SSH GPU Provider controls (`--mode cloud` blocks private LAN SSRF).
+	CloudMode bool
 
 	// Optional hermetic candidate list for ScanLocalCredentials tests.
 	// Note: ScanLocalCredentials is NEVER invoked automatically on Service startup.
@@ -134,12 +147,15 @@ type Service struct {
 	acctLocks    map[string]*sync.Mutex
 	revokingAccs map[string]int
 
-	drainerMu      sync.RWMutex
-	sessionDrainer func(ctx context.Context, accountID string) error
+	drainerMu        sync.RWMutex
+	sessionDrainer   func(ctx context.Context, accountID string) error
+	maintenanceGuard func(accountID string) func()
 
 	scanMu            sync.RWMutex
 	discovered        map[string]discoveredRecord
 	scanIdentityCache map[string]cachedScanIdentity
+
+	cloudMode atomic.Bool
 }
 
 var _ models.AccountPoolService = (*Service)(nil)
@@ -163,17 +179,19 @@ func NewConcreteService(st models.Store, hub models.EventHub, cfg Config) *Servi
 	} else {
 		vc = vault.NewCipher(norm.MasterSecret)
 	}
-	return &Service{
-		st:           st,
-		hub:          hub,
-		cfg:          norm,
-		cipher:       vc,
-		transport:    tf,
-		pendingOAuth: make(map[string]*models.OAuthPendingSession),
+	svc := &Service{
+		st:                st,
+		hub:               hub,
+		cfg:               norm,
+		cipher:            vc,
+		transport:         tf,
+		pendingOAuth:      make(map[string]*models.OAuthPendingSession),
 		acctLocks:         make(map[string]*sync.Mutex),
 		discovered:        make(map[string]discoveredRecord),
 		scanIdentityCache: make(map[string]cachedScanIdentity),
 	}
+	svc.cloudMode.Store(norm.CloudMode)
+	return svc
 }
 
 func (s *Service) now() time.Time {
@@ -389,7 +407,7 @@ func (s *Service) UpdateAccount(ctx context.Context, id string, patch models.Acc
 		acc.CustomSubscriptionTier = true
 		if prevTier != normTier {
 			acc.GPUEntitlements = mergeEntitlementsForManualTier(acc.GPUEntitlements, normTier)
-			if !acc.IsContributor {
+			if !acc.IsContributor && patch.MaxConcurrentVMs == nil && !acc.CustomMaxConcurrentVMs {
 				acc.MaxConcurrentVMs = tierDefaultMaxVMs(normTier)
 				if acc.ActiveAssignments > acc.MaxConcurrentVMs {
 					acc.MaxConcurrentVMs = acc.ActiveAssignments
@@ -413,8 +431,170 @@ func (s *Service) UpdateAccount(ctx context.Context, id string, patch models.Acc
 			acc.ReferenceCycleCU = 0
 		}
 	}
-	if patch.MaxConcurrentVMs != nil && *patch.MaxConcurrentVMs > 0 {
-		acc.MaxConcurrentVMs = *patch.MaxConcurrentVMs
+	if patch.MaxConcurrentVMs != nil {
+		if *patch.MaxConcurrentVMs > 0 {
+			v := *patch.MaxConcurrentVMs
+			if v > 16 {
+				v = 16
+			}
+			acc.MaxConcurrentVMs = v
+			acc.CustomMaxConcurrentVMs = true
+		} else {
+			acc.CustomMaxConcurrentVMs = false
+			if acc.EffectiveProvider() == models.ProviderSSH {
+				if acc.ProviderMeta != nil && acc.ProviderMeta.GPUCount > 0 {
+					acc.MaxConcurrentVMs = acc.ProviderMeta.GPUCount
+				} else {
+					acc.MaxConcurrentVMs = 1
+				}
+			} else {
+				acc.MaxConcurrentVMs = tierDefaultMaxVMs(acc.SubscriptionTier)
+			}
+		}
+	}
+	if patch.ProviderMeta != nil || patch.ProviderMetaPatch != nil || patch.HourlyRate != nil {
+		if !isSupportedExternalProvider(acc.EffectiveProvider()) {
+			if acc.EffectiveProvider() != models.ProviderColab {
+				mu.Unlock()
+				return nil, fmt.Errorf("pool: unsupported legacy provider %q cannot modify provider_meta", acc.EffectiveProvider())
+			}
+		} else {
+			if acc.ProviderMeta == nil {
+				acc.ProviderMeta = &models.ProviderAccountMeta{}
+			}
+			applyHourlyRate := func(hr *models.HourlyRateSpec) error {
+				if hr == nil {
+					return nil
+				}
+				if math.IsNaN(hr.Amount) || math.IsInf(hr.Amount, 0) || hr.Amount < 0 {
+					return errors.New("pool: invalid hourly_rate.amount (must be finite and non-negative)")
+				}
+				cur := strings.ToUpper(strings.TrimSpace(hr.Currency))
+				if cur != "USD" && cur != "CNY" {
+					return fmt.Errorf("pool: invalid hourly_rate.currency %q (allowed: USD, CNY)", hr.Currency)
+				}
+				acc.ProviderMeta.CostUSDPerHr = hr.Amount
+				acc.ProviderMeta.Currency = cur
+				return nil
+			}
+			if err := applyHourlyRate(patch.HourlyRate); err != nil {
+				mu.Unlock()
+				return nil, err
+			}
+			if pmp := patch.ProviderMetaPatch; pmp != nil {
+				if err := applyHourlyRate(pmp.HourlyRate); err != nil {
+					mu.Unlock()
+					return nil, err
+				}
+				if pmp.MaxBidPriceUSDHr != nil {
+					v := *pmp.MaxBidPriceUSDHr
+					if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+						mu.Unlock()
+						return nil, errors.New("pool: invalid max_bid_price_usd_hr (must be finite and non-negative)")
+					}
+					acc.ProviderMeta.MaxBidPriceUSDHr = round2(v)
+				}
+				if pmp.Currency != nil && pmp.CostUSDPerHr == nil && pmp.HourlyRate == nil && acc.ProviderMeta.CostUSDPerHr > 0 {
+					cur := strings.ToUpper(strings.TrimSpace(*pmp.Currency))
+					if cur != strings.ToUpper(strings.TrimSpace(acc.ProviderMeta.Currency)) {
+						mu.Unlock()
+						return nil, errors.New("pool: changing currency requires providing cost_usd_per_hr or hourly_rate atomically")
+					}
+				}
+				if pmp.CostUSDPerHr != nil {
+					v := *pmp.CostUSDPerHr
+					if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+						mu.Unlock()
+						return nil, errors.New("pool: invalid cost_usd_per_hr (must be finite and non-negative)")
+					}
+					acc.ProviderMeta.CostUSDPerHr = v
+				}
+				if pmp.Currency != nil {
+					cur := strings.ToUpper(strings.TrimSpace(*pmp.Currency))
+					if cur != "USD" && cur != "CNY" {
+						mu.Unlock()
+						return nil, fmt.Errorf("pool: invalid currency %q (allowed: USD, CNY)", *pmp.Currency)
+					}
+					acc.ProviderMeta.Currency = cur
+				}
+				if pmp.PreferredRegion != nil {
+					acc.ProviderMeta.PreferredRegion = strings.TrimSpace(*pmp.PreferredRegion)
+				}
+				if pmp.RemoteVendor != nil {
+					acc.ProviderMeta.RemoteVendor = strings.TrimSpace(*pmp.RemoteVendor)
+				}
+				if pmp.ClearRentalExpiresAt {
+					acc.ProviderMeta.RentalExpiresAt = nil
+				} else if pmp.RentalExpiresAt != nil {
+					acc.ProviderMeta.RentalExpiresAt = pmp.RentalExpiresAt
+				}
+				if pmp.SSHWorkDir != nil && acc.EffectiveProvider() == models.ProviderSSH {
+					wd := strings.TrimSpace(*pmp.SSHWorkDir)
+					if wd != "" {
+						if _, wErr := expandAndValidateWorkDir(wd, acc.ProviderMeta.SSHUser, ""); wErr != nil {
+							mu.Unlock()
+							return nil, wErr
+						}
+					}
+					acc.ProviderMeta.SSHWorkDir = wd
+				}
+				if pmp.AutoTerminateIdle != nil {
+					acc.ProviderMeta.AutoTerminateIdle = *pmp.AutoTerminateIdle
+				}
+			}
+			if pm := patch.ProviderMeta; pm != nil {
+				if math.IsNaN(pm.MaxBidPriceUSDHr) || math.IsInf(pm.MaxBidPriceUSDHr, 0) || pm.MaxBidPriceUSDHr < 0 {
+					mu.Unlock()
+					return nil, errors.New("pool: invalid max_bid_price_usd_hr (must be finite and non-negative)")
+				}
+				if pm.MaxBidPriceUSDHr > 0 {
+					acc.ProviderMeta.MaxBidPriceUSDHr = round2(pm.MaxBidPriceUSDHr)
+				}
+				if math.IsNaN(pm.CostUSDPerHr) || math.IsInf(pm.CostUSDPerHr, 0) || pm.CostUSDPerHr < 0 {
+					mu.Unlock()
+					return nil, errors.New("pool: invalid cost_usd_per_hr (must be finite and non-negative)")
+				}
+				if strings.TrimSpace(pm.Currency) != "" {
+					cur := strings.ToUpper(strings.TrimSpace(pm.Currency))
+					if cur != "USD" && cur != "CNY" {
+						mu.Unlock()
+						return nil, fmt.Errorf("pool: invalid currency %q (allowed: USD, CNY)", pm.Currency)
+					}
+					prevCur := strings.ToUpper(strings.TrimSpace(acc.ProviderMeta.Currency))
+					if prevCur == "" {
+						prevCur = "USD"
+					}
+					if cur != prevCur && pm.CostUSDPerHr == 0 && acc.ProviderMeta.CostUSDPerHr > 0 {
+						mu.Unlock()
+						return nil, errors.New("pool: changing currency requires supplying cost_usd_per_hr or hourly_rate atomically")
+					}
+					acc.ProviderMeta.Currency = cur
+				}
+				if pm.CostUSDPerHr > 0 {
+					acc.ProviderMeta.CostUSDPerHr = pm.CostUSDPerHr
+				}
+				if strings.TrimSpace(pm.PreferredRegion) != "" {
+					acc.ProviderMeta.PreferredRegion = strings.TrimSpace(pm.PreferredRegion)
+				}
+				if strings.TrimSpace(pm.RemoteVendor) != "" {
+					acc.ProviderMeta.RemoteVendor = strings.TrimSpace(pm.RemoteVendor)
+				}
+				if pm.RentalExpiresAt != nil {
+					acc.ProviderMeta.RentalExpiresAt = pm.RentalExpiresAt
+				}
+				if strings.TrimSpace(pm.SSHWorkDir) != "" && acc.EffectiveProvider() == models.ProviderSSH {
+					if _, wErr := expandAndValidateWorkDir(pm.SSHWorkDir, acc.ProviderMeta.SSHUser, ""); wErr != nil {
+						mu.Unlock()
+						return nil, wErr
+					}
+					acc.ProviderMeta.SSHWorkDir = strings.TrimSpace(pm.SSHWorkDir)
+				}
+				// Preserve AutoTerminateIdle unless explicitly toggled via ProviderMetaPatch.
+				if pm.AutoTerminateIdle {
+					acc.ProviderMeta.AutoTerminateIdle = true
+				}
+			}
+		}
 	}
 	if patch.Guardrails != nil {
 		g := *patch.Guardrails
@@ -472,7 +652,8 @@ func (s *Service) DeleteAccount(ctx context.Context, id string) error {
 		mu.Unlock()
 		return err
 	}
-	if existing.Enabled {
+	wasEnabled := existing.Enabled
+	if wasEnabled {
 		existing.Enabled = false
 		_ = s.st.SaveAccount(ctx, existing)
 	}
@@ -480,6 +661,15 @@ func (s *Service) DeleteAccount(ctx context.Context, id string) error {
 
 	if drainer := s.getSessionDrainer(); drainer != nil {
 		if dErr := drainer(ctx, targetID); dErr != nil {
+			// Restore previous enabled flag if draining failed so account is not left silently disabled (H06).
+			if wasEnabled {
+				mu.Lock()
+				if cur, gErr := s.st.GetAccount(ctx, targetID); gErr == nil && cur != nil {
+					cur.Enabled = true
+					_ = s.st.SaveAccount(ctx, cur)
+				}
+				mu.Unlock()
+			}
 			return fmt.Errorf("pool: failed to drain active VMs before deleting account: %w", dErr)
 		}
 	}
@@ -513,6 +703,8 @@ func (s *Service) DeleteAccount(ctx context.Context, id string) error {
 }
 
 // MarkGPUEntitlement updates an account's per-accelerator eligibility & optional cooldown (e.g. HTTP 400/503).
+// Transient EntitlementCooldown windows (HTTP 503 / capacity probe timeouts) are strictly capped
+// at MaxTransientGPUCooldown (90s) so multi-account pools recover rapidly from peak-hour blips.
 func (s *Service) MarkGPUEntitlement(
 	ctx context.Context,
 	accountID string,
@@ -531,6 +723,11 @@ func (s *Service) MarkGPUEntitlement(
 	}
 	if acc.GPUEntitlements == nil {
 		acc.GPUEntitlements = make(map[models.AcceleratorType]models.GPUEntitlement)
+	}
+	if status == models.EntitlementCooldown {
+		if cooldown <= 0 || cooldown > MaxTransientGPUCooldown {
+			cooldown = MaxTransientGPUCooldown
+		}
 	}
 	now := s.now()
 	ent := acc.GPUEntitlements[gpu]
@@ -554,6 +751,8 @@ func (s *Service) MarkGPUEntitlement(
 }
 
 // MarkAccountHealth updates an account's scheduling health state and optional cooldown window.
+// HTTP 412 / HealthMaxConcurrency cooldowns are capped at MaxConcurrencyCooldown (2 minutes)
+// so newly freed slots or other GPU tiers are never locked out for 10+ minutes.
 func (s *Service) MarkAccountHealth(
 	ctx context.Context,
 	accountID string,
@@ -568,6 +767,9 @@ func (s *Service) MarkAccountHealth(
 	acc, err := s.st.GetAccount(ctx, accountID)
 	if err != nil {
 		return err
+	}
+	if health == models.HealthMaxConcurrency && (cooldown <= 0 || cooldown > MaxConcurrencyCooldown) {
+		cooldown = MaxConcurrencyCooldown
 	}
 	now := s.now()
 	acc.Health = health
@@ -584,6 +786,72 @@ func (s *Service) MarkAccountHealth(
 	}
 	s.publish(models.WSEventAccountUpdated, acc)
 	return nil
+}
+
+// ResetTransientCooldowns clears stale transient 503/COOLDOWN per-GPU markers and expired/stale
+// MAX_CONCURRENCY or rate-limit cooldown timestamps on accountID without disturbing permanent
+// auth/revoked/ineligible/tier-restricted states.
+func (s *Service) ResetTransientCooldowns(ctx context.Context, accountID string) (*models.Account, error) {
+	id := strings.TrimSpace(accountID)
+	if id == "" {
+		return nil, errors.New("pool: empty account id")
+	}
+
+	mu := s.accountMutex(id)
+	mu.Lock()
+
+	acc, err := s.st.GetAccount(ctx, id)
+	if err != nil {
+		mu.Unlock()
+		return nil, err
+	}
+	prov := acc.EffectiveProvider()
+	if prov != models.ProviderColab && !isSupportedExternalProvider(prov) {
+		mu.Unlock()
+		return acc, nil
+	}
+
+	clearTransientCooldownsLocked(acc, true)
+	s.recomputeAccountDerivedFields(ctx, acc)
+	if err := s.st.SaveAccount(ctx, acc); err != nil {
+		mu.Unlock()
+		return nil, err
+	}
+	mu.Unlock()
+
+	s.publish(models.WSEventAccountUpdated, acc)
+	return acc, nil
+}
+
+// clearTransientCooldownsLocked strips transient 503/capacity GPU cooldown markers and
+// stale MAX_CONCURRENCY / rate-limit cooldown locks when slots are available.
+func clearTransientCooldownsLocked(acc *models.Account, clearRateLimitHealth bool) {
+	if acc == nil {
+		return
+	}
+	for gpu, ent := range acc.GPUEntitlements {
+		if ent.Status == models.EntitlementCooldown {
+			ent.Status = models.EntitlementAvailable
+			ent.Reason = ""
+			ent.CooldownUntil = nil
+			acc.GPUEntitlements[gpu] = ent
+		}
+	}
+	if acc.Health == models.HealthMaxConcurrency {
+		acc.CooldownUntil = nil
+		if acc.ActiveAssignments < effectiveMaxVMs(acc) {
+			acc.Health = models.HealthHealthy
+			acc.HealthReason = ""
+		}
+	}
+	if clearRateLimitHealth && acc.Health == models.HealthCooldownRateLimit {
+		acc.CooldownUntil = nil
+		acc.Health = models.HealthHealthy
+		acc.HealthReason = ""
+	}
+	if (acc.Health == models.HealthHealthy || acc.Health == models.HealthActiveWorking) && acc.CooldownUntil != nil {
+		acc.CooldownUntil = nil
+	}
 }
 
 // RecordAccountCUBurn deducts deltaCU from an account's cached balance and updates contributor ledgers.

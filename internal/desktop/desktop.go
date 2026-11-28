@@ -81,23 +81,63 @@ func NormalizeRoute(route string) string {
 	if strings.HasPrefix(lower, "javascript:") || strings.HasPrefix(lower, "data:") || strings.HasPrefix(lower, "vbscript:") {
 		return "/"
 	}
-	// Strip full origin if caller passed `http://127.0.0.1:7860/router`.
+	// Strip full origin ONLY if caller passed a loopback http/https URL (e.g. `http://127.0.0.1:7860/router`).
+	// Reject non-loopback full URLs and protocol-relative `//host/...` strings.
 	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
-		if schemeIdx := strings.Index(r, "://"); schemeIdx >= 0 {
-			rest := r[schemeIdx+3:]
-			if slashIdx := strings.IndexByte(rest, '/'); slashIdx >= 0 {
-				r = rest[slashIdx:]
-			} else {
-				return "/"
-			}
-		} else {
+		u, err := url.Parse(r)
+		if err != nil || u.Host == "" {
 			return "/"
 		}
+		h := strings.ToLower(u.Hostname())
+		if h != "127.0.0.1" && h != "localhost" && h != "::1" {
+			return "/"
+		}
+		r = u.RequestURI()
+		if r == "" {
+			return "/"
+		}
+	}
+	if strings.HasPrefix(r, "//") || strings.HasPrefix(r, `/\`) || strings.HasPrefix(r, `\`) {
+		return "/"
 	}
 	if !strings.HasPrefix(r, "/") {
 		r = "/" + r
 	}
 	return r
+}
+
+// SameWebOrigin reports whether rawA and rawB share the exact same scheme, hostname, and effective port.
+func SameWebOrigin(rawA, rawB string) bool {
+	ua, errA := url.Parse(strings.TrimSpace(rawA))
+	ub, errB := url.Parse(strings.TrimSpace(rawB))
+	if errA != nil || errB != nil || ua == nil || ub == nil {
+		return false
+	}
+	sa := strings.ToLower(ua.Scheme)
+	sb := strings.ToLower(ub.Scheme)
+	if (sa != "http" && sa != "https") || sa != sb {
+		return false
+	}
+	ha := strings.ToLower(ua.Hostname())
+	hb := strings.ToLower(ub.Hostname())
+	if ha == "" || ha != hb {
+		return false
+	}
+	defaultPort := func(scheme string) string {
+		if scheme == "https" {
+			return "443"
+		}
+		return "80"
+	}
+	pa := ua.Port()
+	if pa == "" {
+		pa = defaultPort(sa)
+	}
+	pb := ub.Port()
+	if pb == "" {
+		pb = defaultPort(sb)
+	}
+	return pa == pb
 }
 
 func joinBaseAndRoute(baseURL, route string) string {

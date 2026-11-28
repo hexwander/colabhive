@@ -1,12 +1,16 @@
 package models
 
 import (
+	"errors"
 	"strings"
 	"time"
 )
 
+// ErrUnsupportedProvider is returned when an operation (such as workspace wipe) does not support an account's provider.
+var ErrUnsupportedProvider = errors.New("unsupported provider")
+
 // ============================================================================
-// Compute Provider Identity (Google Colab primary; legacy DB field compatible)
+// Compute Provider Identity (Google Colab + v1.2 SSH GPU Machines)
 // ============================================================================
 
 // ProviderType identifies the upstream GPU compute platform backing an account.
@@ -14,23 +18,78 @@ type ProviderType string
 
 const (
 	ProviderColab ProviderType = "colab" // Google Colab (Free T4 + Pro/Pro+/Ultra G4/A100/H100)
+	ProviderSSH   ProviderType = "ssh"   // Generic BYO / AutoDL / Xianyu / Remote SSH GPU host
 )
 
-// NormalizeProviderType normalizes raw provider strings, defaulting empty values to ProviderColab.
-// Any legacy non-Colab string preserved in an existing SQLite DB is returned lowercased so callers
-// checking `!= ProviderColab` safely skip non-Colab rows without misrouting them to Colab.
+// NormalizeProviderType normalizes raw provider strings and known aliases into canonical
+// ProviderType constants, defaulting empty values to ProviderColab.
+// Any unknown legacy non-Colab string preserved in an existing SQLite DB is returned lowercased
+// so callers checking `!= ProviderColab` safely distinguish legacy rows without misrouting them.
 func NormalizeProviderType(raw string) ProviderType {
 	clean := strings.ToLower(strings.TrimSpace(raw))
 	switch clean {
-	case "", "colab", "google", "google-colab":
+	case "", "colab", "google", "google-colab", "google_colab":
 		return ProviderColab
+	case "ssh", "byo-ssh", "byo_ssh", "byo", "generic-ssh", "generic_ssh",
+		"remote-ssh", "remote_ssh", "custom-ssh", "custom_ssh",
+		"autodl", "autodl.com", "xianyu":
+		return ProviderSSH
 	default:
 		return ProviderType(clean)
 	}
 }
 
-// ProviderAccountMeta stores legacy optional platform metadata on an Account row
-// (kept for backwards compatibility when reading existing SQLite databases).
+// RemoteGPUSlot captures live per-card GPU telemetry and idle allocation state
+// reported by an SSH GPU host.
+type RemoteGPUSlot struct {
+	Index          int             `json:"index"`
+	Name           string          `json:"name"`
+	Tier           AcceleratorType `json:"tier"`
+	VRAMTotalMB    int             `json:"vram_total_mb"`
+	VRAMUsedMB     int             `json:"vram_used_mb"`
+	UtilizationPct int             `json:"utilization_pct"`
+	TempC          int             `json:"temp_c"`
+	PowerWatts     int             `json:"power_watts,omitempty"`
+	Idle           bool            `json:"idle"`
+}
+
+// RemoteDiskMount captures capacity and free space for a mounted partition on an SSH host
+// (e.g. `/` system disk vs `/root/autodl-tmp` or `/workspace` data disk).
+type RemoteDiskMount struct {
+	MountPoint  string  `json:"mount_point"`
+	Filesystem  string  `json:"filesystem,omitempty"`
+	TotalGB     float64 `json:"total_gb"`
+	UsedGB      float64 `json:"used_gb"`
+	FreeGB      float64 `json:"free_gb"`
+	UsedPct     float64 `json:"used_pct"`
+	Writable    bool    `json:"writable,omitempty"`
+	Recommended bool    `json:"recommended,omitempty"`
+}
+
+// HourlyRateSpec carries an explicit amount + currency pair so currency changes can never
+// silently re-interpret an existing numeric price in the wrong unit (K01).
+type HourlyRateSpec struct {
+	Amount   float64 `json:"amount"`
+	Currency string  `json:"currency"` // "USD" | "CNY"
+}
+
+// ProviderMetaPatch represents optional writable fields on ProviderAccountMeta (distinct from
+// read-only probed hardware telemetry) so PATCH requests can distinguish omitted vs zero/false/clear (K02).
+type ProviderMetaPatch struct {
+	MaxBidPriceUSDHr     *float64        `json:"max_bid_price_usd_hr,omitempty"`
+	CostUSDPerHr         *float64        `json:"cost_usd_per_hr,omitempty"`
+	Currency             *string         `json:"currency,omitempty"`
+	HourlyRate           *HourlyRateSpec `json:"hourly_rate,omitempty"`
+	PreferredRegion      *string         `json:"preferred_region,omitempty"`
+	RemoteVendor         *string         `json:"remote_vendor,omitempty"`
+	SSHWorkDir           *string         `json:"ssh_work_dir,omitempty"`
+	RentalExpiresAt      *time.Time      `json:"rental_expires_at,omitempty"`
+	ClearRentalExpiresAt bool            `json:"clear_rental_expires_at,omitempty"`
+	AutoTerminateIdle    *bool           `json:"auto_terminate_idle,omitempty"`
+}
+
+// ProviderAccountMeta stores optional platform metadata on an Account row
+// (including v1.2 SSH GPU node metadata and persisted live hardware specs).
 type ProviderAccountMeta struct {
 	Username         string  `json:"username,omitempty"`
 	WeeklyQuotaHours float64 `json:"weekly_quota_hours,omitempty"`
@@ -42,6 +101,47 @@ type ProviderAccountMeta struct {
 	PreferredRegion  string  `json:"preferred_region,omitempty"`
 	DefaultGPUName   string  `json:"default_gpu_name,omitempty"`
 	APIEndpoint      string  `json:"api_endpoint,omitempty"`
+
+	// v1.2 SSH GPU node connection & hardware metadata (backward-compatible omitempty)
+	SSHHost            string            `json:"ssh_host,omitempty"`
+	SSHPort            int               `json:"ssh_port,omitempty"`
+	SSHUser            string            `json:"ssh_user,omitempty"`
+	SSHAuthMode        string            `json:"ssh_auth_mode,omitempty"` // "password" | "key" | "both"
+	SSHKeyName         string            `json:"ssh_key_name,omitempty"`  // display label only (never secret)
+	SSHHostKeyFP       string            `json:"ssh_host_key_fp,omitempty"`
+	SSHHostKeyAlgo     string            `json:"ssh_host_key_algo,omitempty"`
+	SSHWorkDir         string            `json:"ssh_work_dir,omitempty"`
+	GPUCount           int               `json:"gpu_count,omitempty"`
+	FreeGPUCount       int               `json:"free_gpu_count,omitempty"`
+	GPUSlots           []RemoteGPUSlot   `json:"gpu_slots,omitempty"`
+	RentalExpiresAt    *time.Time        `json:"rental_expires_at,omitempty"`
+	Currency           string            `json:"currency,omitempty"` // "USD" | "CNY"
+	AutoTerminateIdle  bool              `json:"auto_terminate_idle,omitempty"`
+	RemoteVendor       string            `json:"remote_vendor,omitempty"` // e.g. "AutoDL", "Xianyu/BYO", "RunPod", "Vast.ai"
+	Hostname           string            `json:"hostname,omitempty"`
+	OSInfo             string            `json:"os_info,omitempty"`
+	Arch               string            `json:"arch,omitempty"`
+	CUDAVersion        string            `json:"cuda_version,omitempty"`
+	DriverVersion      string            `json:"driver_version,omitempty"`
+	CPUCores           int               `json:"cpu_cores,omitempty"`
+	CPUModel           string            `json:"cpu_model,omitempty"`
+	LoadAvg1m          float64           `json:"load_avg_1m,omitempty"`
+	RAMTotalGB         float64           `json:"ram_total_gb,omitempty"`
+	RAMUsedGB          float64           `json:"ram_used_gb,omitempty"`
+	RAMFreeGB          float64           `json:"ram_free_gb,omitempty"`
+	DiskTotalGB        float64           `json:"disk_total_gb,omitempty"`
+	DiskUsedGB         float64           `json:"disk_used_gb,omitempty"`
+	DiskFreeGB         float64           `json:"disk_free_gb,omitempty"`
+	Disks              []RemoteDiskMount `json:"disks,omitempty"`
+	RecommendedWorkDir string            `json:"recommended_work_dir,omitempty"`
+	PythonPath         string            `json:"python_path,omitempty"`
+	PythonVersion      string            `json:"python_version,omitempty"`
+	HasJupyter         bool              `json:"has_jupyter,omitempty"`
+	HasPyTorch         bool              `json:"has_pytorch,omitempty"`
+	HasUV              bool              `json:"has_uv,omitempty"`
+	HasDocker          bool              `json:"has_docker,omitempty"`
+	HasOllama          bool              `json:"has_ollama,omitempty"`
+	LastLatencyMs      int64             `json:"last_latency_ms,omitempty"`
 }
 
 // ============================================================================
@@ -100,10 +200,15 @@ type LLMGatewayStatus struct {
 	Engine           LLMEngineType   `json:"engine,omitempty"`
 	Strategy         RoutingStrategy `json:"strategy,omitempty"`
 	SessionID        string          `json:"session_id,omitempty"`
+	LeaseID          string          `json:"lease_id,omitempty"`
+	ReusedSession    bool            `json:"reused_session,omitempty"`
 	AccountID        string          `json:"account_id,omitempty"`
 	AccountLabel     string          `json:"account_label,omitempty"`
 	Provider         ProviderType    `json:"provider,omitempty"`
 	AssignedGPU      AcceleratorType `json:"assigned_gpu,omitempty"`
+	GPUIndices       []int           `json:"gpu_indices,omitempty"`
+	HourlyCostUSD    float64         `json:"hourly_cost_usd,omitempty"`
+	RemoteGPUName    string          `json:"remote_gpu_name,omitempty"`
 	FreeTierActive   bool            `json:"free_tier_active"`
 	AutoFailover     bool            `json:"auto_failover"`
 	FailoverCount    int             `json:"failover_count"`
@@ -124,12 +229,20 @@ type LLMGatewayStatus struct {
 // LLMStartRequest configures 1-click startup or hot-switching of the Private AI Chat gateway.
 type LLMStartRequest struct {
 	ModelID         string          `json:"model_id"`
+	SessionID       string          `json:"session_id,omitempty"` // Optional: 0ms attach to an existing idle/workbench-grabbed GPU session
 	PreferredGPU    AcceleratorType `json:"preferred_gpu,omitempty"`
 	AccountID       string          `json:"account_id,omitempty"`
 	Strategy        RoutingStrategy `json:"strategy,omitempty"`
 	Engine          LLMEngineType   `json:"engine,omitempty"`
 	AutoFailover    *bool           `json:"auto_failover,omitempty"`
 	IdleAutoStopMin int             `json:"idle_auto_stop_min,omitempty"`
+
+	// v1.2 Multi-provider & multi-GPU allocation controls (backward-compatible omitempty)
+	Provider              ProviderType `json:"provider,omitempty"`
+	GPUCount              int          `json:"gpu_count,omitempty"`
+	GPUIndices            []int        `json:"gpu_indices,omitempty"`
+	MaxPriceUSDHr         float64      `json:"max_price_usd_hr,omitempty"`
+	AllowExternalFallback bool         `json:"allow_external_fallback,omitempty"`
 }
 
 // ============================================================================
@@ -242,10 +355,16 @@ type AppInstance struct {
 	StatusStepZh      string           `json:"status_step_zh,omitempty"`
 	ProgressPct       int              `json:"progress_pct"`
 	SessionID         string           `json:"session_id,omitempty"`
+	LeaseID           string           `json:"lease_id,omitempty"`
+	ReusedSession     bool             `json:"reused_session,omitempty"`
+	LaunchOpID        string           `json:"launch_op_id,omitempty"`
 	AccountID         string           `json:"account_id,omitempty"`
 	AccountLabel      string           `json:"account_label,omitempty"`
 	Provider          ProviderType     `json:"provider,omitempty"`
 	AssignedGPU       AcceleratorType  `json:"assigned_gpu,omitempty"`
+	GPUIndices        []int            `json:"gpu_indices,omitempty"`
+	HourlyCostUSD     float64          `json:"hourly_cost_usd,omitempty"`
+	RemoteGPUName     string           `json:"remote_gpu_name,omitempty"`
 	FreeTierActive    bool             `json:"free_tier_active"`
 	RemotePort        int              `json:"remote_port"`
 	LocalPort         int              `json:"local_port,omitempty"`
@@ -276,6 +395,8 @@ type AppInstance struct {
 type AppLaunchRequest struct {
 	TemplateID         string          `json:"template_id"`
 	Name               string          `json:"name,omitempty"`
+	SessionID          string          `json:"session_id,omitempty"`    // Optional: 0ms attach to an existing idle/workbench-grabbed GPU session
+	LaunchOpID         string          `json:"launch_op_id,omitempty"`  // Optional client-correlated launch operation ID for safe cancel fencing
 	PreferredGPU       AcceleratorType `json:"preferred_gpu,omitempty"`
 	AccountID          string          `json:"account_id,omitempty"`
 	Strategy           RoutingStrategy `json:"strategy,omitempty"`
@@ -291,6 +412,21 @@ type AppLaunchRequest struct {
 	AutoFallback       *bool           `json:"auto_fallback,omitempty"`      // Allow falling back to another GPU tier if requested tier is out of stock
 	QueueRetryEnabled  bool            `json:"queue_retry_enabled,omitempty"` // Enable safe polite-backoff GPU waitlist when Colab returns 412/503 or pool is busy
 	QueueMaxWaitSec    int             `json:"queue_max_wait_sec,omitempty"` // Waitlist deadline in seconds (default 600, max 1800)
+
+	// v1.2 Multi-provider & multi-GPU allocation controls (backward-compatible omitempty)
+	Provider              ProviderType `json:"provider,omitempty"`
+	GPUCount              int          `json:"gpu_count,omitempty"`
+	GPUIndices            []int        `json:"gpu_indices,omitempty"`
+	MaxPriceUSDHr         float64      `json:"max_price_usd_hr,omitempty"`
+	AllowExternalFallback bool         `json:"allow_external_fallback,omitempty"`
+}
+
+// AppStopOptions controls app instance teardown semantics for owned vs borrowed/reused GPUs
+// and optional launch-operation fencing.
+type AppStopOptions struct {
+	Force              bool   `json:"force,omitempty"`
+	ReleaseGPU         bool   `json:"release_gpu,omitempty"`
+	ExpectedLaunchOpID string `json:"expected_launch_op_id,omitempty"`
 }
 
 // ============================================================================

@@ -4,6 +4,31 @@ All notable changes to **ColabHive** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-11-28
+
+### Added
+- **Hybrid GPU Cloud — Google Colab + Direct SSH GPU Servers (`internal/sshtunnel`, `internal/pool/providers_v12.go`, `internal/runtime/external_provider.go`)**:
+  - Pool both **multi-account Google Colab GPUs** and **self-hosted / rented SSH GPU machines** (RTX 4090/5090, A100/H100 workstations, lab clusters) inside one unified control plane.
+  - Full SSH authentication support: password, pasted/uploaded private keys, or local `~/.ssh/*` key discovery & editing; live CPU/GPU/VRAM/RAM/disk telemetry, interactive multi-GPU slot picker (`SSHSlotPicker`), per-GPU reservation ledger, and automatic SSH port forwarding for LLM `/v1`, ComfyUI, and JupyterLab.
+  - Zero silent bill-shock: explicit `provider` selection (`colab` / `ssh` / `auto`) with `allow_external_fallback` defaulting to `false`.
+- **Async Anti-Ban GPU Grab Queue, Poker-Hand Deck & 0ms Warm-Pool Handoff (`internal/runtime/grab_queue.go`, `warm_pool.go`, `GrabQueueRail.tsx`)**:
+  - New non-blocking MCP tools: `colab_grab_gpu`, `colab_grab_status`, `colab_grab_cancel` alongside Workbench UI submission and live detail inspector (`GrabTicketDetailView`).
+  - Parallel multi-account polite probing (up to 3 concurrent accounts) at **0 CU burn while waiting**, automatically skipping full or cooling accounts, with anti-starvation priority aging, cross-fleet fair-share round-robin (`Antigravity` / `Orca` / `Claude Code` / `Codex`), and SQLite persistence across restarts.
+  - **Scarce GPU Warm-Pool (`warm_pool_scarce_gpus: true`, `20m` default TTL)** + **0ms instant queued handoff**: releasing or force-unlocking an `A100` / `G4` / `H100` (or queued `L4` / `T4`) cleans GPU VRAM and transfers the warm instance immediately to the next compatible grab ticket instead of discarding it back to Google.
+  - **Poker-Hand Stacked Card Deck & Compact Scrollable List** in the Workbench rail with crisp top-aligned headers, direct pip jump switching, and live 1s countdowns.
+  - **0s Session Reuse** across App Store & LLM Deployer for existing and manually-grabbed GPU sessions.
+- **Multi-Agent Exclusive GPU Leases, VRAM Sanitizer & VM Lifetime Guard (`internal/runtime/lease.go`, `lifetime.go`, `internal/mcp/lease_v12.go`)**:
+  - New MCP tools: `colab_release_gpu` and `colab_lease_renew` backed by atomic exclusive lease locks (`lease_holder`, `lease_task`) so parallel AI coding agents never collide on the same GPU.
+  - Automatic VRAM sanitation (kernel restart + fallback `nvidia-smi` `SIGTERM`/`SIGKILL` sweep even for detached `nohup` workers) before handoff or warm-pool return, plus smart idle/crashed lease auto-reclaim.
+  - **Google VM Lifetime Awareness & Flagship Downgrade Guard**: tracks upstream session lifetimes to warn ahead of Google reclamation; `strict_gpu=true` default for flagship GPUs (`A100`/`G4`/`H100`); prioritized **`A100 → G4 → H100 → L4 → T4`** fallback order and **≥80GB Large-VRAM Protection (`A100 → G4 → H100`)**.
+- **Account Pool & Topology UX Upgrades (`AccountPoolPage.tsx`, `RouterTopologyGraph.tsx`, `AppShell.tsx`)**:
+  - Drag-and-drop custom account card ordering, automatic sinking of paused/non-scheduling accounts to the bottom, toggle to hide non-scheduling accounts, unified concurrency controls with manual override, and `0s` new-account discovery + grab-queue wakeup.
+  - Live topology & header status now display real SM% compute load, VRAM usage, warm-pool availability, and lock owner (`🔒 worker · 已锁占用 · 17G`) instead of misleading `Idle` badges during background training; removed legacy Friend Share toggle.
+
+### Performance, Security & Reliability
+- **Desktop WebView2 Idle Optimization & Instant Navigation**: Lazy WebView2 initialization, `ICoreWebView2_3.TrySuspend/Resume` when parked in tray, paused hidden animations, singleton 1s clock (`useSharedSecondTick`), SWR page cache (`pageCache.ts`), hover route preloading, and SQLite indexed `ListSessionsFiltered` eliminating N+1 account queries (~100× faster session listing).
+- **Multi-Model Cross-Audit Hardening**: Vault AES-256-GCM AAD domain separation + OS file locks (`flock`/Win32 `LockFileEx`), strict SSH host-key & command guardrails, CAS session/lease transitions, loopback peer checks, HTML 503 log auto-sanitization, and non-blocking fast Workbench loading.
+
 ## [1.1.0] - 2026-11-25
 
 ### Added
@@ -41,5 +66,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Zero-Drive External Contributor Portal (`/contribute/:code`)**: Least-privilege `colaboratory`-only OAuth scope, WebSocket Drive-mount firewall, personal `min_reserve_cu` floor, and 1-click self-service revocation receipts.
 - **Native Windows Desktop & System Tray App (`colabhive-desktop.exe`)** + **macOS `ColabHive.app` Menu Bar** + **Drop-in `colab` CLI & Zero-Dependency Python SDK** + **Docker Cloud Server Stack**.
 
+[1.2.0]: https://github.com/hexwander/colabhive/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/hexwander/colabhive/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/hexwander/colabhive/releases/tag/v1.0.0

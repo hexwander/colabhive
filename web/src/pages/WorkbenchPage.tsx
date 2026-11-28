@@ -3,9 +3,11 @@ import {
   AlertOctagon,
   Check,
   ChevronDown,
+  Clock,
   Copy,
   Cpu,
   ExternalLink,
+  Flame,
   FolderOpen,
   Image as ImageIcon,
   Lock,
@@ -24,14 +26,30 @@ import {
   type Account,
   type Experiment,
   type ExperimentShard,
+  type GPUGrabTicket,
   type HardwareSpec,
   type KernelRichOutput,
+  type LLMGatewayStatus,
   type RuntimeSession,
   type SessionStreamChunk,
   type WSEvent,
 } from '../types';
 import { api, formatBytes, useColabHiveEvents } from '../lib/api';
-import { v11Api } from '../lib/apiV11';
+import { isDemoSiteMode } from '../lib/demoSiteAdapter';
+import { getPageCache, patchPageCache, setPageCache } from '../lib/pageCache';
+import { v11Api, WS_V11_EVENT } from '../lib/apiV11';
+import {
+  formatHourlyRate,
+  formatSessionLifetimeLabel,
+  formatTerminationReasonLabel,
+  isScarceColabWarmPoolEligible,
+} from '../lib/providers';
+import { usePolling } from '../lib/usePolling';
+import {
+  ElapsedClock,
+  KeepaliveAgoText,
+  WarmPoolCountdownLabel,
+} from '../components/terminal/ElapsedClock';
 import { getFriendlySessionDisplay, isLLMGatewaySession } from '../lib/sessionLabels';
 import {
   buildSmartColabWebUrl,
@@ -67,6 +85,14 @@ import {
   ProvisionSessionModal,
 } from '../components/terminal/WorkbenchModals';
 import {
+  CollapsibleEmptyExperimentsRow,
+  GrabQueueRail,
+  SubmitGrabModal,
+} from '../components/terminal/GrabQueueRail';
+import { GrabTicketDetailView } from '../components/terminal/GrabTicketDetailView';
+import { isGrabTicketActive } from '../components/terminal/grabQueueHelpers';
+import { setPendingReuseSessionId } from '../lib/reusableSessions';
+import {
   DEMO_ACCOUNTS,
   DEMO_EXEC_HISTORY,
   DEMO_EXPERIMENTS,
@@ -79,6 +105,10 @@ import {
 export interface WorkbenchPageProps {
   experimentId?: string;
   sessionId?: string;
+  initialSessions?: RuntimeSession[];
+  initialAccounts?: Account[];
+  initialExperiments?: Experiment[];
+  initialHardwareCatalog?: HardwareSpec[];
   onOpenConnect?: () => void;
   onNavigate?: (path: string) => void;
   onSessionsSynced?: () => void;
@@ -86,21 +116,69 @@ export interface WorkbenchPageProps {
 
 type CenterViewTab = 'terminal' | 'cells' | 'plots' | 'files';
 
+const WORKBENCH_UPSTREAM_SYNC_COOLDOWN_MS = 60_000;
+
 export function WorkbenchPage({
   experimentId: propExperimentId,
   sessionId: propSessionId,
+  initialSessions,
+  initialAccounts,
+  initialExperiments,
+  initialHardwareCatalog,
   onNavigate,
   onSessionsSynced,
 }: WorkbenchPageProps = {}) {
   const { locale, t, displayEmail, displaySecret } = useI18n();
   const isZh = locale === 'zh-CN';
 
-  // Data state
-  const [sessions, setSessions] = useState<RuntimeSession[]>([]);
-  const [experiments, setExperiments] = useState<Experiment[]>([]);
-  const [accounts, setAccounts] = useState<Account[]>([]);
-  const [hardwareCatalog, setHardwareCatalog] =
-    useState<HardwareSpec[]>(DEFAULT_HARDWARE_CATALOG);
+  const initialCache = getPageCache('workbench');
+  const bootSessions =
+    initialCache && initialCache.sessions.length > 0
+      ? initialCache.sessions
+      : initialSessions && initialSessions.length > 0
+        ? initialSessions
+        : [];
+  const bootExperiments =
+    initialCache && initialCache.experiments.length > 0
+      ? initialCache.experiments
+      : initialExperiments && initialExperiments.length > 0
+        ? initialExperiments
+        : [];
+  const bootAccounts =
+    initialCache && initialCache.accounts.length > 0
+      ? initialCache.accounts
+      : initialAccounts && initialAccounts.length > 0
+        ? initialAccounts
+        : [];
+  const bootHardware =
+    initialCache && initialCache.hardwareCatalog.length > 0
+      ? initialCache.hardwareCatalog
+      : initialHardwareCatalog && initialHardwareCatalog.length > 0
+        ? initialHardwareCatalog
+        : DEFAULT_HARDWARE_CATALOG;
+  const hasWarmBootData = Boolean(
+    initialCache || bootSessions.length > 0 || bootExperiments.length > 0,
+  );
+
+  // Data state (hydrated immediately from SWR cache / App state for 0ms route switches)
+  const [sessions, setSessions] = useState<RuntimeSession[]>(() => bootSessions);
+  const [grabTickets, setGrabTickets] = useState<GPUGrabTicket[]>(
+    () => initialCache?.grabTickets ?? [],
+  );
+  const [cancellingGrabId, setCancellingGrabId] = useState<string | null>(null);
+  const [requeueingGrabId, setRequeueingGrabId] = useState<string | null>(null);
+  const [selectedGrabTicketId, setSelectedGrabTicketId] = useState<string | null>(null);
+  const [showGrabModal, setShowGrabModal] = useState(false);
+  const prevActiveGrabIdsRef = useRef<Set<string>>(
+    new Set((initialCache?.grabTickets ?? []).filter(isGrabTicketActive).map((tk) => tk.id)),
+  );
+  const notifiedReadyGrabIdsRef = useRef<Set<string>>(new Set());
+  const [llmStatus, setLlmStatus] = useState<LLMGatewayStatus | null>(
+    () => initialCache?.llmStatus ?? null,
+  );
+  const [experiments, setExperiments] = useState<Experiment[]>(() => bootExperiments);
+  const [accounts, setAccounts] = useState<Account[]>(() => bootAccounts);
+  const [hardwareCatalog, setHardwareCatalog] = useState<HardwareSpec[]>(() => bootHardware);
   const [streamChunks, setStreamChunks] = useState<SessionStreamChunk[]>([]);
   const [execBySession, setExecBySession] = useState<Record<string, ExecutedCellEntry[]>>({});
   const seededLogsBySessionRef = useRef<Record<string, string>>({});
@@ -225,15 +303,20 @@ export function WorkbenchPage({
             ? prev.filter((c) => !replaceSessionIds.has(c.session_id))
             : prev;
         const next = [...base, ...additions];
-        return next.length > 1500 ? next.slice(next.length - 1500) : next;
+        return next.length > 800 ? next.slice(next.length - 800) : next;
       });
     },
     [isZh],
   );
 
   // Loading & preview mode
-  const [initialLoading, setInitialLoading] = useState(true);
+  const [initialLoading, setInitialLoading] = useState(() => !hasWarmBootData);
   const [isOfflineDemo, setIsOfflineDemo] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const retryTimerRef = useRef<number | null>(null);
+  const retryAttemptRef = useRef(0);
+  const userSelectedStandaloneRef = useRef(Boolean(propSessionId && !propExperimentId));
+  const selectedSessionIdRef = useRef<string | null>(propSessionId || null);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [toastBanner, setToastBanner] = useState<{
     tone: 'emerald' | 'amber' | 'danger';
@@ -241,13 +324,26 @@ export function WorkbenchPage({
   } | null>(null);
 
   // Selection state: focus either an Experiment (+ optional shard) or a Standalone Session
-  const [selectedExperimentId, setSelectedExperimentId] = useState<string | null>(
-    propExperimentId || null,
-  );
+  const [selectedExperimentId, setSelectedExperimentId] = useState<string | null>(() => {
+    if (propExperimentId) return propExperimentId;
+    const runningExp = bootExperiments.find(
+      (e) =>
+        (e.running_shards ?? 0) > 0 || e.status === 'RUNNING' || e.status === 'PROVISIONING',
+    );
+    if (runningExp) return runningExp.id;
+    const hasLiveSess = bootSessions.some((s) => s.status !== 'STOPPED' && s.status !== 'LOST');
+    if (hasLiveSess) return null;
+    return bootExperiments[0]?.id ?? null;
+  });
   const [selectedShardFilter, setSelectedShardFilter] = useState<number | 'all'>('all');
-  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
-    propSessionId || null,
-  );
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(() => {
+    if (propSessionId) return propSessionId;
+    const activeBoot = bootSessions.filter((s) => s.status !== 'STOPPED' && s.status !== 'LOST');
+    return activeBoot[0]?.id ?? bootSessions[0]?.id ?? null;
+  });
+  useEffect(() => {
+    selectedSessionIdRef.current = selectedSessionId;
+  }, [selectedSessionId]);
 
   // Workspace tab (one full-width panel at a time)
   const [activeTab, setActiveTab] = useState<CenterViewTab>('terminal');
@@ -277,12 +373,8 @@ export function WorkbenchPage({
     };
   }, [colabMenuOpen]);
 
-  // Live 1-second clock tick for elapsed timers & keepalive pulse seconds
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  useEffect(() => {
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, []);
+  // Elapsed clocks and keepalive tickers live in leaf components (`ElapsedClock.tsx`, P2-8)
+  // so the root WorkbenchPage tree never re-renders every second.
 
   // Extract `/exp/:id` from pathname or `colabhive:navigate` events if not passed as prop
   useEffect(() => {
@@ -340,64 +432,262 @@ export function WorkbenchPage({
     setSelectedSessionId((prev) => prev || DEMO_SESSIONS[0].id);
   }, []);
 
+  const mountedRef = useRef(true);
+  const sessionsSeqRef = useRef(0);
+  const grabSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Listen to WS v1.1 LLM gateway updates so Stop routing always knows authoritative llmStatus.session_id
+  useEffect(() => {
+    const onWsV11 = (e: Event) => {
+      const detail = (e as CustomEvent<WSEvent>).detail;
+      if (detail?.type === 'llm_gateway_updated' && detail.payload && typeof detail.payload === 'object') {
+        setLlmStatus(detail.payload as LLMGatewayStatus);
+      }
+    };
+    window.addEventListener(WS_V11_EVENT, onWsV11);
+    return () => window.removeEventListener(WS_V11_EVENT, onWsV11);
+  }, []);
+
+  const applySessionsSnapshotIfFresh = useCallback(
+    (nextSessions: RuntimeSession[], reqSeq: number, nextExps: Experiment[] = []): boolean => {
+      if (!mountedRef.current || reqSeq < sessionsSeqRef.current) {
+        return false;
+      }
+      setSessions(nextSessions);
+      const active = nextSessions.filter((s) => s.status !== 'STOPPED' && s.status !== 'LOST');
+      ingestSeededLogs(active, nextExps);
+      return true;
+    },
+    [ingestSeededLogs],
+  );
+
+  const handleReadyGrabTickets = useCallback(
+    (readyTickets: GPUGrabTicket[]) => {
+      const freshReady = readyTickets.filter((tk) => !notifiedReadyGrabIdsRef.current.has(tk.id));
+      if (freshReady.length === 0) return;
+      for (const tk of freshReady) {
+        notifiedReadyGrabIdsRef.current.add(tk.id);
+      }
+      const first = freshReady[0];
+      setToastBanner({
+        tone: 'emerald',
+        text: isZh
+          ? `后台抢卡成功：${first.name || first.id} 已获取 ${first.assigned_gpu || first.accelerator} 实例`
+          : `Background grab ready: ${first.name || first.id} acquired ${first.assigned_gpu || first.accelerator}`,
+      });
+      const readySeq = ++sessionsSeqRef.current;
+      void api
+        .listSessions()
+        .then((sessList) => {
+          if (Array.isArray(sessList)) {
+            applySessionsSnapshotIfFresh(sessList, readySeq);
+            onSessionsSynced?.();
+          }
+        })
+        .catch(() => {});
+    },
+    [applySessionsSnapshotIfFresh, isZh, onSessionsSynced],
+  );
+
+  const fetchGrabTicketsFast = useCallback(async () => {
+    if (isOfflineDemo) return;
+    const mySeq = ++grabSeqRef.current;
+    try {
+      const res = await api.listGrabTickets(false);
+      if (!mountedRef.current || mySeq !== grabSeqRef.current) return;
+      const nextTickets = Array.isArray(res?.tickets) ? res.tickets : [];
+      setGrabTickets(nextTickets);
+      patchPageCache('workbench', { grabTickets: nextTickets });
+
+      // Detect newly READY tickets that were active (or locally submitted/requeued) so sessions refresh immediately
+      const prevActive = prevActiveGrabIdsRef.current;
+      const newlyReady = nextTickets.filter(
+        (tk) => tk.status === 'READY' && prevActive.has(tk.id),
+      );
+      prevActiveGrabIdsRef.current = new Set(
+        nextTickets.filter(isGrabTicketActive).map((tk) => tk.id),
+      );
+
+      if (newlyReady.length > 0) {
+        handleReadyGrabTickets(newlyReady);
+      }
+    } catch {
+      // Ignore transient poll errors
+    }
+  }, [handleReadyGrabTickets, isOfflineDemo]);
+
   const fetchWorkbenchState = useCallback(
     async (withSync = false) => {
+      // Load Grab Queue & fast local SQLite state immediately (<10ms) BEFORE slow upstream Google sync!
+      void fetchGrabTicketsFast();
+      const fastSeq = ++sessionsSeqRef.current;
       try {
-        const [sessList, expList, accList, hwList] = await Promise.all([
-          api.listSessions(withSync ? { sync: true } : undefined),
+        const [sessList, expList, accList, hwList, gwStatus] = await Promise.all([
+          api.listSessions(),
           api.listExperiments(),
           api.listAccounts().catch(() => [] as Account[]),
           api.getHardwareCatalog().catch(() => DEFAULT_HARDWARE_CATALOG),
+          v11Api.getLLMStatus().catch(() => null),
         ]);
+        if (!mountedRef.current) return;
 
         const safeSessions = Array.isArray(sessList) ? sessList : [];
         const activeInitialSessions = safeSessions.filter(
           (s) => s.status !== 'STOPPED' && s.status !== 'LOST',
         );
         const safeExps = Array.isArray(expList) ? expList : [];
-        setSessions(safeSessions);
+        const safeAccounts = Array.isArray(accList) ? accList : [];
+        const safeHardware =
+          Array.isArray(hwList) && hwList.length > 0 ? hwList : DEFAULT_HARDWARE_CATALOG;
+        applySessionsSnapshotIfFresh(safeSessions, fastSeq, safeExps);
         setExperiments(safeExps);
-        setAccounts(Array.isArray(accList) ? accList : []);
+        setAccounts(safeAccounts);
+        if (gwStatus) {
+          setLlmStatus(gwStatus);
+        }
         if (Array.isArray(hwList) && hwList.length > 0) {
           setHardwareCatalog(hwList);
         }
+        const prevWbCache = getPageCache('workbench');
+        setPageCache('workbench', {
+          sessions: safeSessions,
+          experiments: safeExps,
+          grabTickets: prevWbCache?.grabTickets ?? [],
+          accounts: safeAccounts,
+          hardwareCatalog: safeHardware,
+          llmStatus: gwStatus ?? prevWbCache?.llmStatus ?? null,
+          syncedAtMs: Date.now(),
+          lastUpstreamSyncAtMs: prevWbCache?.lastUpstreamSyncAtMs,
+        });
         setIsOfflineDemo(false);
+        setLoadError(null);
+        retryAttemptRef.current = 0;
 
-        // Default initial selection
-        if (safeExps.length > 0) {
-          setSelectedExperimentId((prev) =>
-            prev && safeExps.some((e) => e.id === prev) ? prev : safeExps[0].id,
+        // Smart default selection:
+        // 1. Keep user's explicit standalone session selection if it is still live
+        // 2. Keep user's existing valid experiment selection if already set
+        // 3. Otherwise prefer actively RUNNING sharded experiments
+        // 4. Otherwise prefer active live GPU sessions (never auto-focus stale failed/completed historical experiments!)
+        // 5. Only fall back to historical experiments when nothing live is running
+        const runningExps = safeExps.filter(
+          (e) =>
+            (e.running_shards ?? 0) > 0 ||
+            e.status === 'RUNNING' ||
+            e.status === 'PROVISIONING',
+        );
+        const preferredExp = runningExps[0] ?? null;
+        const explicitStandaloneStillLive =
+          userSelectedStandaloneRef.current &&
+          Boolean(
+            selectedSessionIdRef.current &&
+              activeInitialSessions.some((s) => s.id === selectedSessionIdRef.current),
           );
-          const firstShardSess = safeExps[0].shards?.[0]?.session_id;
-          if (firstShardSess) {
-            setSelectedSessionId((prev) => prev || firstShardSess);
-          }
-        } else if (activeInitialSessions.length > 0) {
-          setSelectedSessionId((prev) =>
-            prev && activeInitialSessions.some((s) => s.id === prev)
-              ? prev
-              : activeInitialSessions[0].id,
-          );
-        } else {
-          setSelectedExperimentId(null);
-          setSelectedSessionId(null);
+        if (userSelectedStandaloneRef.current && !explicitStandaloneStillLive) {
+          userSelectedStandaloneRef.current = false;
         }
 
-        // Seed terminal console buffer from shard log_tails & session.recent_logs
-        ingestSeededLogs(activeInitialSessions, safeExps);
-      } catch {
-        // Backend offline during standalone UI preview -> hydrate realistic observatory state
-        activateDemoPreview();
+        setSelectedExperimentId((prevExp) => {
+          if (explicitStandaloneStillLive && prevExp === null) {
+            return null;
+          }
+          if (prevExp && safeExps.some((e) => e.id === prevExp)) {
+            return prevExp;
+          }
+          if (preferredExp) {
+            return preferredExp.id;
+          }
+          if (activeInitialSessions.length > 0) {
+            return null;
+          }
+          return safeExps[0]?.id ?? null;
+        });
+
+        setSelectedSessionId((prevSess) => {
+          if (prevSess && activeInitialSessions.some((s) => s.id === prevSess)) {
+            return prevSess;
+          }
+          if (preferredExp?.shards?.[0]?.session_id) {
+            return preferredExp.shards[0].session_id;
+          }
+          if (activeInitialSessions.length > 0) {
+            return activeInitialSessions[0].id;
+          }
+          return prevSess && safeSessions.some((s) => s.id === prevSess) ? prevSess : null;
+        });
+
+        // Kick off slow upstream Google sync asynchronously in background with monotonic snapshot guard!
+        // Throttle automatic mount sync to once per 60s so rapid sidebar switching doesn't hammer Google APIs.
+        const lastSyncAt = getPageCache('workbench')?.lastUpstreamSyncAtMs ?? 0;
+        if (withSync && Date.now() - lastSyncAt >= WORKBENCH_UPSTREAM_SYNC_COOLDOWN_MS) {
+          patchPageCache('workbench', { lastUpstreamSyncAtMs: Date.now() });
+          const syncSeq = ++sessionsSeqRef.current;
+          void api
+            .listSessions({ sync: true })
+            .then((syncedList) => {
+              if (Array.isArray(syncedList)) {
+                if (applySessionsSnapshotIfFresh(syncedList, syncSeq)) {
+                  patchPageCache('workbench', { sessions: syncedList, syncedAtMs: Date.now() });
+                  onSessionsSynced?.();
+                }
+              }
+            })
+            .catch(() => {});
+        }
+      } catch (err) {
+        if (!mountedRef.current) return;
+        if (isDemoSiteMode()) {
+          activateDemoPreview();
+        } else {
+          setIsOfflineDemo(false);
+          setLoadError(
+            err instanceof Error && err.message
+              ? err.message
+              : isZh
+                ? '无法连接到 ColabHive 本地服务，请稍后重试'
+                : 'Failed to reach ColabHive daemon — retrying automatically',
+          );
+          if (retryTimerRef.current !== null) {
+            window.clearTimeout(retryTimerRef.current);
+          }
+          const delayMs = Math.min(24_000, 3_000 * Math.pow(2, retryAttemptRef.current));
+          retryAttemptRef.current = Math.min(retryAttemptRef.current + 1, 4);
+          retryTimerRef.current = window.setTimeout(() => {
+            retryTimerRef.current = null;
+            void fetchWorkbenchState(false);
+          }, delayMs);
+        }
       } finally {
-        setInitialLoading(false);
+        if (mountedRef.current) setInitialLoading(false);
       }
     },
-    [activateDemoPreview, ingestSeededLogs],
+    [activateDemoPreview, applySessionsSnapshotIfFresh, fetchGrabTicketsFast, isZh, onSessionsSynced],
   );
 
   useEffect(() => {
     void fetchWorkbenchState(true);
+    return () => {
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+    };
   }, [fetchWorkbenchState]);
+
+  // Visibility-aware, in-flight guarded 3-second poll for background GPU grab queue (P2-5)
+  usePolling(() => fetchGrabTicketsFast(), {
+    intervalMs: 3000,
+    enabled: !isOfflineDemo,
+    visibleOnly: true,
+    immediate: false,
+    refreshOnVisible: true,
+  });
 
   // Resolve `/exp/:id` when `:id` belongs to a RuntimeSession regardless of ID prefix
   useEffect(() => {
@@ -418,13 +708,14 @@ export function WorkbenchPage({
         const chunk = evt.payload as SessionStreamChunk;
         setStreamChunks((prev) => {
           const next = [...prev, chunk];
-          return next.length > 1500 ? next.slice(next.length - 1500) : next;
+          return next.length > 800 ? next.slice(next.length - 800) : next;
         });
         return;
       }
 
       if (evt.type === 'session_updated' && evt.payload) {
         const updated = evt.payload as RuntimeSession;
+        sessionsSeqRef.current += 1;
         setSessions((prev) => {
           const idx = prev.findIndex((s) => s.id === updated.id);
           if (idx === -1) return [updated, ...prev];
@@ -556,7 +847,10 @@ export function WorkbenchPage({
         rich_output: rich,
         timestamp: new Date().toISOString(),
       };
-      setStreamChunks((prev) => [...prev, chunk]);
+      setStreamChunks((prev) => {
+        const next = [...prev, chunk];
+        return next.length > 800 ? next.slice(next.length - 800) : next;
+      });
     },
     [activeSession, activeExperiment, selectedShardFilter],
   );
@@ -614,9 +908,22 @@ export function WorkbenchPage({
             ? `已复制 Colab 实例链接（可粘贴到已登录 ${displayEmail(activeSession.account_email)} 的浏览器窗口中打开）`
             : `Copied Colab runtime URL — paste it into a browser profile signed into ${displayEmail(activeSession.account_email)}`,
         });
+      } else {
+        setToastBanner({
+          tone: 'danger',
+          text: isZh ? '当前浏览器环境不支持一键复制，请手动打开链接' : 'Clipboard unavailable in this browser context',
+        });
       }
-    } catch {
-      // Fallback silently if clipboard unavailable
+    } catch (err) {
+      setToastBanner({
+        tone: 'danger',
+        text:
+          err instanceof Error && err.message
+            ? err.message
+            : isZh
+              ? '复制 Colab 链接失败，请重试'
+              : 'Failed to copy Colab runtime URL',
+      });
     } finally {
       setActionBusy(null);
     }
@@ -631,16 +938,23 @@ export function WorkbenchPage({
       } else {
         await new Promise((r) => window.setTimeout(r, 380));
       }
-      const hfSize = formatBytes(activeSession.resources?.hf_cache_bytes || 58_196_803_584);
+      const rawHfBytes = activeSession.resources?.hf_cache_bytes ?? 0;
+      const hfSize = rawHfBytes > 0 ? formatBytes(rawHfBytes) : null;
       pushLocalStreamChunk(
         'colab',
-        `\x1b[33m[hot-restart]\x1b[0m Killed stale worker PID ${activeSession.worker?.pid || '—'} -> Respawned clean worker while keeping /root/.cache/huggingface (${hfSize}) HOT in RAM/NVMe!`,
+        hfSize
+          ? `\x1b[33m[hot-restart]\x1b[0m Killed stale worker PID ${activeSession.worker?.pid || '—'} -> Respawned clean worker while keeping /root/.cache/huggingface (${hfSize}) HOT in RAM/NVMe!`
+          : `\x1b[33m[hot-restart]\x1b[0m Killed stale worker PID ${activeSession.worker?.pid || '—'} -> Respawned clean worker while preserving local model cache.`,
       );
       setToastBanner({
         tone: 'amber',
-        text: isZh
-          ? `已重启 Python 脚本，${hfSize} 模型权重完整保留，无需重新下载`
-          : `Restarted the Python script and kept ${hfSize} of downloaded model weights — nothing to re-download`,
+        text: hfSize
+          ? isZh
+            ? `已重启 Python 脚本，${hfSize} 模型权重完整保留，无需重新下载`
+            : `Restarted the Python script and kept ${hfSize} of downloaded model weights — nothing to re-download`
+          : isZh
+            ? '已重启 Python 脚本，本地缓存的模型权重保持不变，无需重新下载'
+            : 'Restarted the Python script while keeping local cached model weights intact',
       });
     } catch (err) {
       setToastBanner({
@@ -652,10 +966,17 @@ export function WorkbenchPage({
     }
   };
 
-  const handleStopAndRelease = async () => {
+  const handleStopAndRelease = async (opts?: { force?: boolean }) => {
+    const forceDestroy = Boolean(opts?.force);
+    const isAuthoritativeLLMTarget = Boolean(
+      !(activeExperiment && selectedShardFilter === 'all') &&
+        activeSession &&
+        llmStatus?.session_id === activeSession.id,
+    );
     const isSingleLLM =
-      !(activeExperiment && selectedShardFilter === 'all') && isLLMGatewaySession(activeSession);
-    if (isSingleLLM && activeSession) {
+      !(activeExperiment && selectedShardFilter === 'all') &&
+      (isAuthoritativeLLMTarget || isLLMGatewaySession(activeSession));
+    if (isSingleLLM && activeSession && !activeSession.warm_pool_held) {
       const llmDisp = getFriendlySessionDisplay(activeSession, isZh);
       const confirmed = window.confirm(
         isZh
@@ -663,7 +984,11 @@ export function WorkbenchPage({
           : `[Confirm LLM GPU Release]\n\n"${llmDisp.title}" is actively serving your local /v1 LLM endpoint (Cherry Studio, SillyTavern, Cursor).\n\nStop and release this ${activeSession.accelerator} GPU now? Connected clients will disconnect immediately.`,
       );
       if (!confirmed) return;
-    } else if (!(activeExperiment && selectedShardFilter === 'all') && activeSession?.adopted_external) {
+    } else if (
+      !(activeExperiment && selectedShardFilter === 'all') &&
+      activeSession?.adopted_external &&
+      !forceDestroy
+    ) {
       const confirmed = window.confirm(
         isZh
           ? '该实例是你在外部启动并同步进来的任务，确定要远程停止并释放显卡吗？'
@@ -675,6 +1000,7 @@ export function WorkbenchPage({
     setActionBusy('stop');
     try {
       if (activeExperiment && selectedShardFilter === 'all') {
+        sessionsSeqRef.current += 1;
         if (!isOfflineDemo) {
           await api.teardownExperiment(activeExperiment.id, true);
           await fetchWorkbenchState();
@@ -704,28 +1030,59 @@ export function WorkbenchPage({
             : `Stopped ${activeExperiment.title} and released every GPU · billing is now 0.00 CU/h`,
         });
       } else if (activeSession) {
+        sessionsSeqRef.current += 1;
         if (!isOfflineDemo) {
-          if (isSingleLLM) {
-            try {
-              const gwSt = await v11Api.getLLMStatus();
-              if (gwSt.session_id === activeSession.id) {
-                await v11Api.stopLLM();
-              } else {
-                await api.stopSession(activeSession.id);
-              }
-            } catch {
-              await api.stopSession(activeSession.id);
+          if (isSingleLLM && !forceDestroy && !activeSession.warm_pool_held) {
+            // CRITICAL C3 CAVEAT: Route Stop to v11Api.stopLLM() ONLY when authoritative
+            // llmStatus.session_id === activeSession.id, and NEVER silently fall through to
+            // api.stopSession() if stopLLM() throws an error — surface the error cleanly!
+            const gwSt = await v11Api.getLLMStatus();
+            if (mountedRef.current) setLlmStatus(gwSt);
+            if (gwSt.session_id === activeSession.id) {
+              const stoppedGw = await v11Api.stopLLM({
+                sessionId: activeSession.id,
+                releaseGpu: true,
+              });
+              if (mountedRef.current) setLlmStatus(stoppedGw);
+            } else {
+              await api.stopSession(activeSession.id, opts);
             }
           } else {
-            await api.stopSession(activeSession.id);
+            await api.stopSession(
+              activeSession.id,
+              forceDestroy || activeSession.warm_pool_held ? { force: true } : undefined,
+            );
           }
           await fetchWorkbenchState();
           onSessionsSynced?.();
+          const postStop =
+            !forceDestroy && !activeSession.warm_pool_held && isScarceColabWarmPoolEligible(activeSession)
+              ? await api.getSession(activeSession.id).catch(() => null)
+              : null;
+          if (postStop?.warm_pool_held) {
+            pushLocalStreamChunk(
+              'colab',
+              `\x1b[33m[warm-pool]\x1b[0m Parked ${activeSession.accelerator} runtime ${activeSession.endpoint} in Scarce GPU Warm Pool`,
+            );
+            setToastBanner({
+              tone: 'amber',
+              text: isZh
+                ? `已按热池策略将 ${activeSession.accelerator} 放回热池保活（可随时点「立即毁机停表」彻底停止计费）`
+                : `Parked ${activeSession.accelerator} in Warm Pool per policy (click Force Destroy anytime to stop billing)`,
+            });
+            return;
+          }
         } else {
           setSessions((prev) =>
             prev.map((s) =>
               s.id === activeSession.id
-                ? { ...s, status: 'STOPPED', burn_rate_cu_hr: 0 }
+                ? {
+                    ...s,
+                    status: 'STOPPED',
+                    burn_rate_cu_hr: 0,
+                    warm_pool_held: false,
+                    warm_pool_until: undefined,
+                  }
                 : s,
             ),
           );
@@ -736,9 +1093,13 @@ export function WorkbenchPage({
         );
         setToastBanner({
           tone: 'emerald',
-          text: isZh
-            ? `已结束 ${activeSession.name} 并释放显卡，算力扣费已归零`
-            : `Stopped ${activeSession.name} and released the GPU · billing is now 0.00 CU/h`,
+          text: forceDestroy
+            ? isZh
+              ? `已立即毁机停表 ${activeSession.name}，算力扣费已归零 (0.00 CU/h)`
+              : `Force destroyed ${activeSession.name} · billing is now 0.00 CU/h`
+            : isZh
+              ? `已结束 ${activeSession.name} 并释放显卡，算力扣费已归零`
+              : `Stopped ${activeSession.name} and released the GPU · billing is now 0.00 CU/h`,
         });
       }
     } catch (err) {
@@ -751,18 +1112,83 @@ export function WorkbenchPage({
     }
   };
 
-  // Telemetry metrics from `/api/colab/resources`
-  const primaryGpu = activeSession?.resources?.gpus?.[0];
-  const vramUsedBytes = primaryGpu?.memory_used_bytes ?? 0;
+  const handleReleaseToWarmPool = async () => {
+    if (!activeSession) return;
+    setActionBusy('warm-park');
+    try {
+      if (!isOfflineDemo) {
+        const updated = await api.releaseSessionToWarmPool(activeSession.id);
+        setSessions((prev) =>
+          prev.map((s) => (s.id === activeSession.id ? { ...s, ...updated } : s)),
+        );
+        await fetchWorkbenchState();
+        onSessionsSynced?.();
+      } else {
+        const warmUntil = new Date(Date.now() + 20 * 60_000).toISOString();
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === activeSession.id
+              ? {
+                  ...s,
+                  status: 'IDLE',
+                  warm_pool_held: true,
+                  warm_pool_until: warmUntil,
+                }
+              : s,
+          ),
+        );
+      }
+      pushLocalStreamChunk(
+        'colab',
+        `\x1b[33m[warm-pool]\x1b[0m Parked ${activeSession.accelerator} runtime ${activeSession.endpoint} in Scarce GPU Warm Pool (weights preserved for 0ms handoff)`,
+      );
+      setToastBanner({
+        tone: 'amber',
+        text: isZh
+          ? `已将 ${activeSession.accelerator} 放回热池保活：保留已下载模型权重，下次调用 0ms 零等待接力`
+          : `Parked ${activeSession.accelerator} in Warm Pool · cached weights preserved for 0ms handoff`,
+      });
+    } catch (err) {
+      setToastBanner({
+        tone: 'danger',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  // Telemetry metrics from `/api/colab/resources` — aggregates ALL assigned GPUs for multi-GPU SSH sessions (P2-9)
+  const sessionGpus = activeSession?.resources?.gpus ?? [];
+  const primaryGpu = sessionGpus[0];
+  const gpuCountTelemetry = sessionGpus.length;
+  const vramUsedBytes =
+    gpuCountTelemetry > 1
+      ? sessionGpus.reduce((sum, g) => sum + (g.memory_used_bytes ?? 0), 0)
+      : primaryGpu?.memory_used_bytes ?? 0;
   const vramTotalBytes =
-    primaryGpu?.memory_total_bytes ||
-    (hardwareCatalog.find((h) => h.accelerator === activeSession?.accelerator)?.vram_gb || 0) *
-      1024 ** 3;
+    gpuCountTelemetry > 1
+      ? sessionGpus.reduce((sum, g) => sum + (g.memory_total_bytes ?? 0), 0)
+      : primaryGpu?.memory_total_bytes ||
+        (hardwareCatalog.find((h) => h.accelerator === activeSession?.accelerator)?.vram_gb || 0) *
+          1024 ** 3;
   const vramPct =
     vramTotalBytes > 0 ? Math.min(100, Math.round((vramUsedBytes / vramTotalBytes) * 100)) : 0;
-  const smPct = normalizeUtilPct(primaryGpu?.gpu_utilization);
-  const gpuTempC = primaryGpu?.temperature_c ?? (smPct > 50 ? 64 : 42);
-  const gpuPowerW = primaryGpu?.power_watts;
+  const smPct =
+    gpuCountTelemetry > 1
+      ? Math.round(
+          sessionGpus.reduce((sum, g) => sum + normalizeUtilPct(g.gpu_utilization), 0) /
+            gpuCountTelemetry,
+        )
+      : normalizeUtilPct(primaryGpu?.gpu_utilization);
+  const validTemps = sessionGpus
+    .map((g) => g.temperature_c)
+    .filter((t): t is number => typeof t === 'number' && t > 0);
+  const gpuTempC: number | null = validTemps.length > 0 ? Math.max(...validTemps) : null;
+  const gpuPowerW =
+    gpuCountTelemetry > 1
+      ? sessionGpus.reduce((sum, g) => sum + (g.power_watts ?? 0), 0) || undefined
+      : primaryGpu?.power_watts;
   const vramUsedGb = vramUsedBytes / 1024 ** 3;
   const vramTotalGb = vramTotalBytes / 1024 ** 3;
 
@@ -774,32 +1200,218 @@ export function WorkbenchPage({
   const ramTotalGb = ramTotalBytes / 1024 ** 3;
 
   const diskUsedBytes = activeSession?.resources?.disk_used_bytes ?? 0;
+  const diskTotalBytes = activeSession?.resources?.disk_total_bytes ?? 0;
+  const diskFreeBytes =
+    activeSession?.resources?.disk_free_bytes ??
+    Math.max(0, diskTotalBytes - diskUsedBytes);
+  const cpuCores = activeSession?.resources?.cpu_cores ?? 0;
+  const cpuLoad1m = activeSession?.resources?.load_avg_1m ?? 0;
+  const isSSHSession = activeSession?.provider === 'ssh';
   const hfCacheBytes = activeSession?.resources?.hf_cache_bytes ?? 0;
-
-  const lastKeepaliveSecAgo = useMemo(() => {
-    if (!activeSession?.last_keepalive_at) return 3;
-    const diff = Math.round((nowMs - Date.parse(activeSession.last_keepalive_at)) / 1000);
-    if (Number.isNaN(diff) || diff < 0) return 2;
-    return isOfflineDemo ? diff % 8 : diff;
-  }, [activeSession?.last_keepalive_at, nowMs, isOfflineDemo]);
 
   const zombieDetected =
     Boolean(activeSession?.worker?.zombie_detected) ||
     activeSession?.status === 'ZOMBIE_ALERT' ||
     activeSession?.worker?.proc_state === 'Z';
 
-  const liveElapsedSec = useMemo(() => {
-    if (!activeSession) return 0;
-    if (activeSession.status === 'STOPPED') return activeSession.uptime_sec;
-    const createdMs = Date.parse(activeSession.created_at);
-    if (!Number.isNaN(createdMs)) {
-      return Math.max(activeSession.uptime_sec, Math.floor((nowMs - createdMs) / 1000));
+  const activeGrabTickets = useMemo(
+    () => grabTickets.filter(isGrabTicketActive),
+    [grabTickets],
+  );
+
+  const selectedGrabTicket = useMemo(
+    () =>
+      selectedGrabTicketId
+        ? grabTickets.find((tk) => tk.id === selectedGrabTicketId) ?? null
+        : null,
+    [grabTickets, selectedGrabTicketId],
+  );
+
+  // If no live session/experiment is open but an active grab ticket exists, focus it automatically
+  useEffect(() => {
+    if (
+      !selectedGrabTicketId &&
+      liveSessions.length === 0 &&
+      experiments.length === 0 &&
+      activeGrabTickets.length > 0
+    ) {
+      setSelectedGrabTicketId(activeGrabTickets[0].id);
     }
-    return activeSession.uptime_sec;
-  }, [activeSession, nowMs]);
+  }, [selectedGrabTicketId, liveSessions.length, experiments.length, activeGrabTickets]);
+
+  const handleCancelGrabTicket = useCallback(
+    async (ticketId: string) => {
+      setCancellingGrabId(ticketId);
+      try {
+        if (isOfflineDemo) {
+          const nowIso = new Date().toISOString();
+          setGrabTickets((prev) =>
+            prev.map((item) =>
+              item.id === ticketId
+                ? {
+                    ...item,
+                    status: 'CANCELLED',
+                    status_message: 'Cancelled by caller (0 CU burned)',
+                    next_probe_at: undefined,
+                    next_probe_in_sec: 0,
+                    updated_at: nowIso,
+                    completed_at: nowIso,
+                  }
+                : item,
+            ),
+          );
+        } else {
+          const res = await api.cancelGrabTicket(ticketId);
+          // AGY-04: Bump grabSeqRef on cancel mutation so any older in-flight 3s poll cannot resurrect the ticket
+          grabSeqRef.current += 1;
+          prevActiveGrabIdsRef.current.delete(ticketId);
+          setGrabTickets((prev) =>
+            prev.map((item) =>
+              item.id === ticketId
+                ? (res?.ticket ?? {
+                    ...item,
+                    status: 'CANCELLED',
+                    status_message: 'Cancelled by caller (0 CU burned)',
+                    next_probe_at: undefined,
+                    next_probe_in_sec: 0,
+                  })
+                : item,
+            ),
+          );
+        }
+        setToastBanner({
+          tone: 'emerald',
+          text: isZh
+            ? '已取消后台抢卡排队（全程 0 CU 消耗）'
+            : 'Cancelled background grab ticket (0 CU burned)',
+        });
+      } catch (err) {
+        setToastBanner({
+          tone: 'danger',
+          text:
+            err instanceof Error && err.message
+              ? err.message
+              : isZh
+                ? '取消抢卡队列失败，请稍后重试'
+                : 'Failed to cancel grab ticket',
+        });
+      } finally {
+        setCancellingGrabId(null);
+      }
+    },
+    [isOfflineDemo, isZh],
+  );
+
+  const handleRequeueGrabTicket = useCallback(
+    async (tk: GPUGrabTicket) => {
+      setRequeueingGrabId(tk.id);
+      try {
+        if (isOfflineDemo) {
+          const now = new Date();
+          const cloned: GPUGrabTicket = {
+            ...tk,
+            id: `grab_${Date.now().toString(36)}`,
+            status: 'QUEUED',
+            status_message: `Queued for polite single-flight ${tk.accelerator} acquisition (up to ${tk.max_wait_min}m)`,
+            last_error: undefined,
+            attempts: 0,
+            queue_position: 1,
+            session_id: undefined,
+            assigned_gpu: undefined,
+            completed_at: undefined,
+            next_probe_at: new Date(now.getTime() + 15_000).toISOString(),
+            next_probe_in_sec: 15,
+            created_at: now.toISOString(),
+            updated_at: now.toISOString(),
+            expires_at: new Date(now.getTime() + (tk.max_wait_min || 30) * 60_000).toISOString(),
+          };
+          setGrabTickets((prev) => [cloned, ...prev]);
+          setSelectedGrabTicketId(cloned.id);
+          return;
+        }
+        const res = await api.submitGrabTicket({
+          accelerator: tk.accelerator,
+          name: tk.name,
+          max_wait_min: tk.max_wait_min,
+          hold_warm_min: tk.hold_warm_min,
+          strict_gpu: tk.strict_gpu,
+          auto_fallback: tk.auto_fallback,
+          provider: tk.provider,
+          allow_external_fallback: tk.allow_external_fallback,
+          max_price_usd_hr: tk.max_price_usd_hr,
+          strategy: tk.strategy,
+          account_selector: tk.account_selector,
+          priority: tk.priority,
+          caller_group: tk.caller_group || 'workbench-ui',
+          lease_holder: tk.lease_holder,
+          lease_task: tk.lease_task,
+          caller_name: 'workbench-ui',
+        });
+        if (res?.ticket) {
+          // AGY-04: Invalidate older in-flight polls & seed prevActiveGrabIdsRef for fast <3s READY detection
+          grabSeqRef.current += 1;
+          if (isGrabTicketActive(res.ticket)) {
+            prevActiveGrabIdsRef.current.add(res.ticket.id);
+          }
+          setGrabTickets((prev) => [
+            res.ticket,
+            ...prev.filter((item) => item.id !== res.ticket.id),
+          ]);
+          setSelectedGrabTicketId(res.ticket.id);
+          if (res.ticket.status === 'READY') {
+            handleReadyGrabTickets([res.ticket]);
+          } else {
+            setToastBanner({
+              tone: 'emerald',
+              text: res.deduplicated
+                ? isZh
+                  ? `已复用相同配置的进行中排队任务 (${res.ticket.accelerator})`
+                  : `Reused active matching grab ticket (${res.ticket.accelerator})`
+                : isZh
+                  ? `已重新加入 ${res.ticket.accelerator} 后台抢卡队列（排队 0 CU 消耗）`
+                  : `Requeued ${res.ticket.accelerator} background grab (0 CU while waiting)`,
+            });
+          }
+        }
+      } catch (err) {
+        setToastBanner({
+          tone: 'danger',
+          text:
+            err instanceof Error && err.message
+              ? err.message
+              : isZh
+                ? '重新加入排队失败，请重试'
+                : 'Failed to requeue grab ticket',
+        });
+      } finally {
+        setRequeueingGrabId(null);
+      }
+    },
+    [handleReadyGrabTickets, isOfflineDemo, isZh],
+  );
+
+  const handleJumpToSessionFromGrab = useCallback(
+    (sessionId: string) => {
+      setSelectedGrabTicketId(null);
+      userSelectedStandaloneRef.current = true;
+      // AGY-07: Synchronously update selectedSessionIdRef before any fast fetch resolves
+      selectedSessionIdRef.current = sessionId;
+      setSelectedExperimentId(null);
+      setSelectedShardFilter('all');
+      setSelectedSessionId(sessionId);
+      if (!sessions.some((s) => s.id === sessionId)) {
+        void fetchWorkbenchState(false);
+      }
+    },
+    [fetchWorkbenchState, sessions],
+  );
 
   const emptyWorkspace =
-    !initialLoading && experiments.length === 0 && liveSessions.length === 0;
+    !initialLoading &&
+    experiments.length === 0 &&
+    liveSessions.length === 0 &&
+    activeGrabTickets.length === 0 &&
+    !selectedGrabTicket;
   const showSkeleton = initialLoading && experiments.length === 0 && sessions.length === 0;
 
   // Cloud assignment sync feedback for the header control
@@ -984,7 +1596,12 @@ export function WorkbenchPage({
       {displayEmail(activeSession?.account_email)}
     </span>,
     <span key="elapsed">
-      {isZh ? '已运行' : 'Elapsed'} {formatElapsedSec(liveElapsedSec)}
+      {isZh ? '已运行 ' : 'Elapsed '}
+      <ElapsedClock
+        createdAt={activeSession?.created_at}
+        uptimeSec={activeSession?.uptime_sec ?? 0}
+        stopped={!activeSession || activeSession.status === 'STOPPED' || activeSession.status === 'LOST'}
+      />
     </span>,
     <span key="burn">
       {isZh ? '每小时消耗 ' : 'Burn '}
@@ -1091,6 +1708,31 @@ export function WorkbenchPage({
         }
       />
 
+      {/* Live daemon connection error banner (production — never masks errors with fake demo data) */}
+      {loadError && !isOfflineDemo && (
+        <div
+          data-tone="coral"
+          role="alert"
+          className="flex items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-[12.5px]"
+          style={{
+            backgroundColor: 'var(--coral-soft)',
+            borderColor: 'var(--coral-border)',
+            color: 'var(--coral-text)',
+          }}
+        >
+          <span className="min-w-0 break-words">
+            {isZh ? `无法获取实时工作台数据：${loadError}` : `Workbench sync failed: ${loadError}`}
+          </span>
+          <ActionButton
+            variant="secondary"
+            size="sm"
+            onClick={() => void fetchWorkbenchState(false)}
+          >
+            {isZh ? '立即重试' : 'Retry'}
+          </ActionButton>
+        </div>
+      )}
+
       {/* Dismissible feedback banner */}
       {toastBanner && (
         <div
@@ -1172,164 +1814,230 @@ export function WorkbenchPage({
                 >
                   {isZh ? '多卡并行跑实验' : 'Run Parallel Shards'}
                 </ActionButton>
+                <ActionButton
+                  variant="secondary"
+                  size="md"
+                  icon={<Clock />}
+                  onClick={() => setShowGrabModal(true)}
+                >
+                  {isZh ? '后台排队抢稀缺卡 (0 CU)' : 'Queue Scarce GPU Grab (0 CU)'}
+                </ActionButton>
               </div>
             }
           />
         </LayeredCard>
       ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-[280px_minmax(0,1fr)] gap-6 items-start">
+        <div className="grid grid-cols-1 lg:grid-cols-[288px_minmax(0,1fr)] gap-6 items-start">
           {/* ================================================================
-           * LEFT RAIL: sharded runs + active sessions
+           * LEFT RAIL: active grab queue + sharded runs + active sessions
            * ================================================================ */}
           <aside aria-label={isZh ? '实验与 GPU 实例' : 'Runs and sessions'} className="min-w-0">
             <LayeredCard padding="none" className="p-3" staggerIndex={0}>
               <div className="space-y-4">
-                {/* Group 1 — Parallel runs */}
-                <section>
-                  <RailHeading
-                    label={isZh ? '并发实验' : 'Parallel Runs'}
-                    count={experiments.length}
-                  />
+                {/* Group 1 — Active Parallel Sharded Runs (shown prominently only when present) */}
+                {experiments.length > 0 && (
+                  <>
+                    <section>
+                      <RailHeading
+                        label={isZh ? '并发分片实验' : 'Parallel Sharded Runs'}
+                        count={experiments.length}
+                      />
 
-                  {experiments.length === 0 ? (
-                    <RailNote>{isZh ? '暂无并发实验' : 'No parallel runs yet'}</RailNote>
-                  ) : (
-                    <div className="space-y-2 ui-stagger">
-                      {experiments.map((exp) => {
-                        const isSelected = selectedExperimentId === exp.id;
-                        const progressPct =
-                          exp.target_records_total && exp.target_records_total > 0
-                            ? Math.min(
-                                100,
-                                Math.round(
-                                  (exp.synced_records_total / exp.target_records_total) * 100,
-                                ),
-                              )
-                            : exp.shards.length > 0
-                              ? Math.round(
-                                  exp.shards.reduce((acc, s) => acc + s.progress_pct, 0) /
-                                    exp.shards.length,
+                      <div className="space-y-2 ui-stagger">
+                        {experiments.map((exp) => {
+                          const isSelected = !selectedGrabTicket && selectedExperimentId === exp.id;
+                          const progressPct =
+                            exp.target_records_total && exp.target_records_total > 0
+                              ? Math.min(
+                                  100,
+                                  Math.round(
+                                    (exp.synced_records_total / exp.target_records_total) * 100,
+                                  ),
                                 )
-                              : 0;
-                        const expBarTone: 'emerald' | 'coral' | 'amber' =
-                          exp.status === 'FAILED'
-                            ? 'coral'
-                            : exp.status === 'CANCELLED'
-                              ? 'amber'
-                              : 'emerald';
+                              : exp.shards.length > 0
+                                ? Math.round(
+                                    exp.shards.reduce((acc, s) => acc + s.progress_pct, 0) /
+                                      exp.shards.length,
+                                  )
+                                : 0;
+                          const expBarTone: 'emerald' | 'coral' | 'amber' =
+                            exp.status === 'FAILED'
+                              ? 'coral'
+                              : exp.status === 'CANCELLED'
+                                ? 'amber'
+                                : 'emerald';
 
-                        return (
-                          <div
-                            key={exp.id}
-                            className={cn(
-                              'rounded-2xl p-3 transition-all',
-                              isSelected
-                                ? 'bg-surface-2 border-[1.5px] border-[var(--accent)] shadow-[var(--shadow-card)]'
-                                : 'bg-surface-1/75 border border-line-faint hover:bg-surface-2 hover:border-line-strong',
-                            )}
-                          >
-                            <button
-                              type="button"
-                              aria-current={isSelected ? 'true' : undefined}
-                              onClick={() => {
-                                setSelectedExperimentId(exp.id);
-                                setSelectedShardFilter('all');
-                                if (exp.shards[0]?.session_id) {
-                                  setSelectedSessionId(exp.shards[0].session_id);
-                                }
-                              }}
-                              className="block w-full text-left cursor-pointer space-y-2.5"
+                          return (
+                            <div
+                              key={exp.id}
+                              className={cn(
+                                'rounded-2xl p-3 transition-all',
+                                isSelected
+                                  ? 'bg-surface-2 border-[1.5px] border-[var(--accent)] shadow-[var(--shadow-card)]'
+                                  : 'bg-surface-1/75 border border-line-faint hover:bg-surface-2 hover:border-line-strong',
+                              )}
                             >
-                              <div className="flex items-start justify-between gap-2">
-                                <span
-                                  className="text-[12.5px] font-semibold text-fg line-clamp-1"
-                                  title={exp.title}
-                                >
-                                  {exp.title}
-                                </span>
-                                <StatusPill
-                                  size="xs"
-                                  tone={
-                                    exp.status === 'RUNNING'
-                                      ? 'emerald'
-                                      : exp.status === 'FAILED'
-                                        ? 'coral'
-                                        : 'neutral'
-                                  }
-                                  dot={exp.status === 'RUNNING'}
-                                  mono
-                                  className="shrink-0"
-                                >
-                                  {exp.num_shards}× {exp.accelerator}
-                                </StatusPill>
-                              </div>
-
-                              <SegmentedQuotaBar
-                                value={progressPct}
-                                segments={16}
-                                tone={expBarTone}
-                              />
-
-                              <div className="ch-num flex items-center justify-between gap-2 text-[11px] text-fg-muted">
-                                <span>
-                                  <span className="font-semibold text-fg">
-                                    <AnimatedNumber value={progressPct} suffix="%" />
-                                  </span>{' '}
-                                  · {exp.synced_records_total}
-                                  {exp.target_records_total ? `/${exp.target_records_total}` : ''}
-                                  {isZh ? ' 条' : ''}
-                                </span>
-                                <span className="shrink-0">
-                                  <AnimatedNumber
-                                    value={exp.cu_burned_so_far}
-                                    decimals={2}
-                                    suffix=" CU"
-                                  />
-                                </span>
-                              </div>
-                            </button>
-
-                            {/* Shard filter pills */}
-                            <div className="mt-2.5 flex flex-wrap items-center gap-1">
-                              <ShardPill
-                                active={isSelected && selectedShardFilter === 'all'}
-                                title={isZh ? '查看全部并行卡' : 'Show all shards'}
+                              <button
+                                type="button"
+                                aria-current={isSelected ? 'true' : undefined}
                                 onClick={() => {
+                                  setSelectedGrabTicketId(null);
+                                  userSelectedStandaloneRef.current = false;
                                   setSelectedExperimentId(exp.id);
                                   setSelectedShardFilter('all');
+                                  if (exp.shards[0]?.session_id) {
+                                    setSelectedSessionId(exp.shards[0].session_id);
+                                  }
                                 }}
+                                className="block w-full text-left cursor-pointer space-y-2.5"
                               >
-                                {isZh ? '全部' : 'All'}
-                              </ShardPill>
+                                <div className="flex items-start justify-between gap-2">
+                                  <span
+                                    className="text-[12.5px] font-semibold text-fg line-clamp-1"
+                                    title={exp.title}
+                                  >
+                                    {exp.title}
+                                  </span>
+                                  <StatusPill
+                                    size="xs"
+                                    tone={
+                                      exp.status === 'RUNNING'
+                                        ? 'emerald'
+                                        : exp.status === 'FAILED'
+                                          ? 'coral'
+                                          : 'neutral'
+                                    }
+                                    dot={exp.status === 'RUNNING'}
+                                    mono
+                                    className="shrink-0"
+                                  >
+                                    {exp.num_shards}× {exp.accelerator}
+                                  </StatusPill>
+                                </div>
 
-                              {exp.shards.map((sh) => (
-                                <ShardPill
-                                  key={sh.shard_id}
-                                  active={isSelected && selectedShardFilter === sh.shard_id}
-                                  dotColor={shardStatusColor(sh)}
-                                  title={`${isZh ? '并行卡' : 'Shard'} #${sh.shard_id} · ${displayEmail(sh.account_email)} · ${shardStatusLabel(sh, isZh)}`}
-                                  onClick={() => {
-                                    setSelectedExperimentId(exp.id);
-                                    setSelectedShardFilter(sh.shard_id);
-                                    setSelectedSessionId(sh.session_id);
-                                  }}
-                                >
-                                  #{sh.shard_id}
-                                </ShardPill>
-                              ))}
+                                <SegmentedQuotaBar
+                                  value={progressPct}
+                                  segments={16}
+                                  tone={expBarTone}
+                                />
+
+                                <div className="ch-num flex items-center justify-between gap-2 text-[11px] text-fg-muted">
+                                  <span>
+                                    <span className="font-semibold text-fg">
+                                      <AnimatedNumber value={progressPct} suffix="%" />
+                                    </span>{' '}
+                                    · {exp.synced_records_total}
+                                    {exp.target_records_total ? `/${exp.target_records_total}` : ''}
+                                    {isZh ? ' 条' : ''}
+                                  </span>
+                                  <span className="shrink-0">
+                                    <AnimatedNumber
+                                      value={exp.cu_burned_so_far}
+                                      decimals={2}
+                                      suffix=" CU"
+                                    />
+                                  </span>
+                                </div>
+                              </button>
+
+                              {/* Shard filter pills */}
+                              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-1.5">
+                                <div className="flex flex-wrap items-center gap-1">
+                                  <ShardPill
+                                    active={isSelected && selectedShardFilter === 'all'}
+                                    title={isZh ? '查看全部并行卡' : 'Show all shards'}
+                                    onClick={() => {
+                                      setSelectedGrabTicketId(null);
+                                      userSelectedStandaloneRef.current = false;
+                                      setSelectedExperimentId(exp.id);
+                                      setSelectedShardFilter('all');
+                                    }}
+                                  >
+                                    {isZh ? '全部' : 'All'}
+                                  </ShardPill>
+
+                                  {exp.shards.map((sh) => (
+                                    <ShardPill
+                                      key={sh.shard_id}
+                                      active={isSelected && selectedShardFilter === sh.shard_id}
+                                      dotColor={shardStatusColor(sh)}
+                                      title={`${isZh ? '并行卡' : 'Shard'} #${sh.shard_id} · ${displayEmail(sh.account_email)} · ${shardStatusLabel(sh, isZh)}`}
+                                      onClick={() => {
+                                        setSelectedGrabTicketId(null);
+                                        userSelectedStandaloneRef.current = false;
+                                        setSelectedExperimentId(exp.id);
+                                        setSelectedShardFilter(sh.shard_id);
+                                        setSelectedSessionId(sh.session_id);
+                                      }}
+                                    >
+                                      #{sh.shard_id}
+                                    </ShardPill>
+                                  ))}
+                                </div>
+
+                                {(exp.running_shards ?? 0) === 0 &&
+                                  exp.status !== 'RUNNING' &&
+                                  exp.status !== 'PROVISIONING' && (
+                                    <button
+                                      type="button"
+                                      onClick={async (e) => {
+                                        e.stopPropagation();
+                                        try {
+                                          await api.deleteExperiment(exp.id);
+                                          setExperiments((prev) =>
+                                            prev.filter((item) => item.id !== exp.id),
+                                          );
+                                          if (selectedExperimentId === exp.id) {
+                                            setSelectedExperimentId(null);
+                                            const firstLive = sessions.find(
+                                              (s) => s.status !== 'STOPPED' && s.status !== 'LOST',
+                                            );
+                                            if (firstLive) {
+                                              setSelectedSessionId(firstLive.id);
+                                            }
+                                          }
+                                        } catch {
+                                          // Ignore if backend version does not yet expose DELETE /experiments/{id}
+                                        }
+                                      }}
+                                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10.5px] font-medium text-fg-muted hover:text-fg bg-surface-1 border border-line-faint cursor-pointer"
+                                      title={
+                                        isZh
+                                          ? '清除这条已结束/失败的历史实验记录'
+                                          : 'Remove finished/failed historical experiment card'
+                                      }
+                                    >
+                                      <X className="w-3 h-3" />
+                                      <span>{isZh ? '清除' : 'Clear'}</span>
+                                    </button>
+                                  )}
+                              </div>
                             </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </section>
+                          );
+                        })}
+                      </div>
+                    </section>
+                    <div className="border-t border-line-faint" />
+                  </>
+                )}
+
+                {/* Group 2 — Background GPU Grab Queue (elevated to top when no sharded runs exist) */}
+                <GrabQueueRail
+                  tickets={grabTickets}
+                  selectedTicketId={selectedGrabTicket?.id ?? null}
+                  cancellingId={cancellingGrabId}
+                  isZh={isZh}
+                  onSelectTicket={(tid) => setSelectedGrabTicketId(tid)}
+                  onCancelTicket={(tid) => void handleCancelGrabTicket(tid)}
+                  onJumpToSession={handleJumpToSessionFromGrab}
+                  onOpenSubmitModal={() => setShowGrabModal(true)}
+                />
 
                 {displayedLLMSessions.length > 0 && (
                   <>
                     <div className="border-t border-line-faint" />
 
-                    {/* Group 1.5 — Dedicated AI LLM Inference Services (clearly separated to prevent accidental release) */}
+                    {/* Group 2.5 — Dedicated AI LLM Inference Services (clearly separated to prevent accidental release) */}
                     <section data-testid="workbench-llm-section">
                       <RailHeading
                         label={isZh ? '大模型推理服务' : 'LLM Inference Nodes'}
@@ -1338,7 +2046,10 @@ export function WorkbenchPage({
 
                       <div className="space-y-2 ui-stagger">
                         {displayedLLMSessions.map((sess) => {
-                          const isFocused = !selectedExperimentId && selectedSessionId === sess.id;
+                          const isFocused =
+                            !selectedGrabTicket &&
+                            !selectedExperimentId &&
+                            selectedSessionId === sess.id;
                           const disp = getFriendlySessionDisplay(sess, isZh);
 
                           return (
@@ -1347,6 +2058,8 @@ export function WorkbenchPage({
                               type="button"
                               aria-current={isFocused ? 'true' : undefined}
                               onClick={() => {
+                                setSelectedGrabTicketId(null);
+                                userSelectedStandaloneRef.current = true;
                                 setSelectedExperimentId(null);
                                 setSelectedShardFilter('all');
                                 setSelectedSessionId(sess.id);
@@ -1412,7 +2125,7 @@ export function WorkbenchPage({
 
                 <div className="border-t border-line-faint" />
 
-                {/* Group 2 — Standalone GPU sessions */}
+                {/* Group 3 — Standalone GPU sessions */}
                 <section>
                   <RailHeading
                     label={isZh ? '独立 GPU 实例' : 'GPU Sessions'}
@@ -1426,7 +2139,10 @@ export function WorkbenchPage({
                   ) : (
                     <div className="space-y-2 ui-stagger">
                       {displayedRegularSessions.map((sess) => {
-                        const isFocused = !selectedExperimentId && selectedSessionId === sess.id;
+                        const isFocused =
+                          !selectedGrabTicket &&
+                          !selectedExperimentId &&
+                          selectedSessionId === sess.id;
                         const isZombie =
                           sess.status === 'ZOMBIE_ALERT' || Boolean(sess.worker?.zombie_detected);
 
@@ -1436,6 +2152,8 @@ export function WorkbenchPage({
                             type="button"
                             aria-current={isFocused ? 'true' : undefined}
                             onClick={() => {
+                              setSelectedGrabTicketId(null);
+                              userSelectedStandaloneRef.current = true;
                               setSelectedExperimentId(null);
                               setSelectedShardFilter('all');
                               setSelectedSessionId(sess.id);
@@ -1471,8 +2189,74 @@ export function WorkbenchPage({
                               </StatusPill>
                             </div>
 
-                            {(sess.adopted_external || sess.notebook_name) && (
+                            {(sess.adopted_external ||
+                              sess.notebook_name ||
+                              sess.warm_pool_held ||
+                              Boolean(sess.lease_holder) ||
+                              (sess.warm_pool_reused_count ?? 0) > 0 ||
+                              Boolean(formatSessionLifetimeLabel(sess, isZh)) ||
+                              Boolean(formatTerminationReasonLabel(sess.termination_reason, isZh))) && (
                               <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                                {sess.lease_state === 'LOCKED' && sess.lease_holder && (
+                                  <StatusPill
+                                    tone="sky"
+                                    size="xs"
+                                    icon={<Lock />}
+                                    mono
+                                    title={
+                                      sess.lease_task
+                                        ? `${sess.lease_holder} · ${sess.lease_task}`
+                                        : sess.lease_holder
+                                    }
+                                  >
+                                    {isZh ? `占用 ${sess.lease_holder}` : `Lock ${sess.lease_holder}`}
+                                  </StatusPill>
+                                )}
+                                {sess.warm_pool_held && (
+                                  <StatusPill tone="amber" size="xs" icon={<Flame />} mono>
+                                    <WarmPoolCountdownLabel untilIso={sess.warm_pool_until} zh={isZh} />
+                                  </StatusPill>
+                                )}
+                                {(() => {
+                                  const lifeLbl = formatSessionLifetimeLabel(sess, isZh);
+                                  if (!lifeLbl || sess.status === 'STOPPED' || sess.status === 'LOST') {
+                                    return null;
+                                  }
+                                  return (
+                                    <StatusPill
+                                      tone={
+                                        sess.lifetime_stage === 'CRITICAL'
+                                          ? 'coral'
+                                          : sess.lifetime_stage === 'EXPIRING_SOON'
+                                            ? 'amber'
+                                            : 'neutral'
+                                      }
+                                      size="xs"
+                                      icon={<Clock />}
+                                      mono
+                                    >
+                                      {lifeLbl}
+                                    </StatusPill>
+                                  );
+                                })()}
+                                {(() => {
+                                  const termLbl = formatTerminationReasonLabel(sess.termination_reason, isZh);
+                                  if (!termLbl || (sess.status !== 'STOPPED' && sess.status !== 'LOST')) {
+                                    return null;
+                                  }
+                                  return (
+                                    <StatusPill tone="coral" size="xs">
+                                      {termLbl}
+                                    </StatusPill>
+                                  );
+                                })()}
+                                {(sess.warm_pool_reused_count ?? 0) > 0 && (
+                                  <StatusPill tone="emerald" size="xs" mono>
+                                    {isZh
+                                      ? `已接力 ×${sess.warm_pool_reused_count}`
+                                      : `Reused ×${sess.warm_pool_reused_count}`}
+                                  </StatusPill>
+                                )}
                                 {sess.adopted_external && (
                                   <StatusPill tone="sky" size="xs" dot>
                                     {isZh ? '云端在跑实例（已自动同步）' : 'Synced Cloud VM'}
@@ -1512,6 +2296,17 @@ export function WorkbenchPage({
                     </div>
                   )}
                 </section>
+
+                {/* Collapsible Parallel Sharded Runs info row tucked neatly at bottom when empty */}
+                {experiments.length === 0 && (
+                  <>
+                    <div className="border-t border-line-faint" />
+                    <CollapsibleEmptyExperimentsRow
+                      isZh={isZh}
+                      onLaunchSharded={() => setShowShardedModal(true)}
+                    />
+                  </>
+                )}
               </div>
             </LayeredCard>
           </aside>
@@ -1520,6 +2315,38 @@ export function WorkbenchPage({
            * RIGHT WORKSPACE
            * ================================================================ */}
           <LayeredCard padding="none" className="p-5 sm:p-6 min-w-0" staggerIndex={1}>
+            {selectedGrabTicket ? (
+              <GrabTicketDetailView
+                ticket={selectedGrabTicket}
+                accounts={accounts}
+                liveSessions={liveSessions}
+                cancelling={cancellingGrabId === selectedGrabTicket.id}
+                requeueing={requeueingGrabId === selectedGrabTicket.id}
+                isZh={isZh}
+                onCancel={() => void handleCancelGrabTicket(selectedGrabTicket.id)}
+                onRequeue={() => void handleRequeueGrabTicket(selectedGrabTicket)}
+                onJumpToSession={handleJumpToSessionFromGrab}
+                onDeployApp={(sid) => {
+                  setPendingReuseSessionId(sid);
+                  const target = `/apps?session_id=${encodeURIComponent(sid)}`;
+                  if (onNavigate) onNavigate(target);
+                  else if (typeof window !== 'undefined') window.location.assign(target);
+                }}
+                onDeployLLM={(sid) => {
+                  setPendingReuseSessionId(sid);
+                  const target = `/apps/llm?session_id=${encodeURIComponent(sid)}`;
+                  if (onNavigate) onNavigate(target);
+                  else if (typeof window !== 'undefined') window.location.assign(target);
+                }}
+                onBackToSessions={() => setSelectedGrabTicketId(null)}
+                onOpenSubmitModal={() => setShowGrabModal(true)}
+                onNavigateAccounts={
+                  onNavigate
+                    ? () => onNavigate('/pool')
+                    : undefined
+                }
+              />
+            ) : (
             <div className="space-y-5">
               {/* Hung-process alert — only when the watchdog actually trips */}
               {zombieDetected && (
@@ -1654,9 +2481,21 @@ export function WorkbenchPage({
                       <span className="hidden group-hover:block group-focus-within:block absolute left-0 top-full pt-2 z-30">
                         <span className="ui-float ui-float-pop ui-anim-pop block rounded-xl p-3 w-72 text-[11.5px] space-y-1.5">
                           <LivenessRow label={isZh ? '防掉线自动保活' : 'Auto keep-alive'}>
-                            {isZh
-                              ? `每 8 秒自动心跳（上次 ${lastKeepaliveSecAgo} 秒前）· 防止闲置断联被回收`
-                              : `Heartbeat every 8s (last ${lastKeepaliveSecAgo}s ago) · prevents idle disconnects`}
+                            {activeSession?.last_keepalive_at ? (
+                              <>
+                                {isZh ? '每 8 秒自动心跳（上次 ' : 'Heartbeat every 8s (last '}
+                                <KeepaliveAgoText
+                                  lastKeepaliveAt={activeSession.last_keepalive_at}
+                                  isOfflineDemo={isOfflineDemo}
+                                  zh={isZh}
+                                />
+                                {isZh ? '）· 防止闲置断联被回收' : ') · prevents idle disconnects'}
+                              </>
+                            ) : isZh ? (
+                              '尚未收到心跳上报（未知）'
+                            ) : (
+                              'No keep-alive heartbeat reported yet (unknown)'
+                            )}
                           </LivenessRow>
                           <LivenessRow label={isZh ? '防卡死自动巡检' : 'Hung-process watchdog'}>
                             {zombieDetected ? (
@@ -1698,6 +2537,90 @@ export function WorkbenchPage({
                         {activeSession.requested_accelerator} → {activeSession.accelerator}
                       </StatusPill>
                     )}
+
+                    {!viewingAllShards && activeSession?.warm_pool_held && (
+                      <StatusPill
+                        tone="amber"
+                        icon={<Flame />}
+                        mono
+                        title={
+                          isZh
+                            ? '稀缺旗舰卡正在热池保活中，保留模型权重等待下一次快速接力'
+                            : 'Scarce flagship GPU is parked in Warm Pool with weights preserved for fast same-key handoff'
+                        }
+                      >
+                        <WarmPoolCountdownLabel untilIso={activeSession.warm_pool_until} zh={isZh} />
+                      </StatusPill>
+                    )}
+
+                    {!viewingAllShards &&
+                      activeSession?.lease_state === 'LOCKED' &&
+                      activeSession.lease_holder && (
+                        <StatusPill
+                          tone="sky"
+                          icon={<Lock />}
+                          mono
+                          title={
+                            isZh
+                              ? `当前由 ${activeSession.lease_holder} 独占锁定（防止其他 Agent 冲突）${activeSession.lease_task ? ` · 任务：${activeSession.lease_task}` : ''}`
+                              : `Exclusively locked by ${activeSession.lease_holder}${activeSession.lease_task ? ` · ${activeSession.lease_task}` : ''}`
+                          }
+                        >
+                          {isZh
+                            ? `独占锁定 · ${activeSession.lease_holder}`
+                            : `Locked · ${activeSession.lease_holder}`}
+                        </StatusPill>
+                      )}
+
+                    {!viewingAllShards && (activeSession?.warm_pool_reused_count ?? 0) > 0 && (
+                      <StatusPill
+                        tone="emerald"
+                        mono
+                        title={
+                          isZh
+                            ? '该实例已通过稀缺显卡热池完成零等待接力复用'
+                            : 'Reused via 0ms Scarce GPU Warm Pool lease handoff'
+                        }
+                      >
+                        {isZh
+                          ? `已接力 ×${activeSession?.warm_pool_reused_count}`
+                          : `Reused ×${activeSession?.warm_pool_reused_count}`}
+                      </StatusPill>
+                    )}
+
+                    {!viewingAllShards &&
+                      activeSession &&
+                      activeSession.status !== 'STOPPED' &&
+                      activeSession.status !== 'LOST' &&
+                      Boolean(formatSessionLifetimeLabel(activeSession, isZh)) && (
+                        <StatusPill
+                          tone={
+                            activeSession.lifetime_stage === 'CRITICAL'
+                              ? 'coral'
+                              : activeSession.lifetime_stage === 'EXPIRING_SOON'
+                                ? 'amber'
+                                : 'neutral'
+                          }
+                          icon={<Clock />}
+                          mono
+                          title={
+                            isZh
+                              ? 'Google Colab 单实例最长 12h（Pro）/ 24h（Pro+/Ultra），接近上限前请保存 Checkpoint；剩余不足 2h 的实例不会放回热池'
+                              : 'Google Colab hard lifetime is 12h (Pro) / 24h (Pro+/Ultra); save checkpoints early. VMs with <2h left are not parked in warm pool.'
+                          }
+                        >
+                          {formatSessionLifetimeLabel(activeSession, isZh)}
+                        </StatusPill>
+                      )}
+
+                    {!viewingAllShards &&
+                      activeSession &&
+                      (activeSession.status === 'LOST' || activeSession.status === 'STOPPED') &&
+                      Boolean(formatTerminationReasonLabel(activeSession.termination_reason, isZh)) && (
+                        <StatusPill tone="coral">
+                          {formatTerminationReasonLabel(activeSession.termination_reason, isZh)}
+                        </StatusPill>
+                      )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12px] text-fg-secondary ch-num">
@@ -1733,8 +2656,8 @@ export function WorkbenchPage({
                         title={
                           colabWebAccess.reason === 'contributor'
                             ? isZh
-                              ? '好友共享账号已由 ColabHive 免登录直连，无需浏览器登录对方 Google 账号'
-                              : 'Friend-shared OAuth account connected cookie-free via ColabHive'
+                              ? '受限授权账号已由 ColabHive 免登录直连，无需浏览器登录对方 Google 账号'
+                              : 'Delegated OAuth account connected cookie-free via ColabHive'
                             : isZh
                               ? '免登录操作实例，或在已登录对应账号的浏览器打开 Colab 网页'
                               : 'Operate cookie-free in Workbench or open in Google Colab web UI'
@@ -1785,8 +2708,8 @@ export function WorkbenchPage({
                             </div>
                             <p className="text-[11px] leading-relaxed text-fg-muted">
                               {isZh
-                                ? '无论本机浏览器是否登录该 Google 账号（含好友授权共享号），都可直接在此实时看日志、跑代码和传文件：'
-                                : 'Works even when your browser is not signed into this Google account (including shared OAuth accounts):'}
+                                ? '无论本机浏览器是否登录该 Google 账号，都可直接在此实时看日志、跑代码和传文件：'
+                                : 'Works even when your browser is not signed into this Google account:'}
                             </p>
                             <div className="grid grid-cols-3 gap-1.5 pt-0.5">
                               <button
@@ -1838,14 +2761,14 @@ export function WorkbenchPage({
                                   <Lock className="w-3 h-3 shrink-0" />
                                   <span>
                                     {isZh
-                                      ? '好友共享账号已禁用 Colab 网页跳转'
-                                      : 'Colab Web UI unavailable for shared account'}
+                                      ? '当前受限授权账号已禁用 Colab 网页跳转'
+                                      : 'Colab Web UI unavailable for delegated account'}
                                   </span>
                                 </div>
                                 <div>
                                   {isZh
-                                    ? `此实例运行在好友授权账号（${displayEmail(activeSession.account_email)}）上。Google Colab 网页端强校验本人浏览器 Cookie，无法跨号登录，请直接使用上方免登录工作台。`
-                                    : `Running on friend-shared account (${displayEmail(activeSession.account_email)}). Google Colab Web requires the owner's browser cookie, so use the cookie-free tabs above instead.`}
+                                    ? `此实例运行在受限授权账号（${displayEmail(activeSession.account_email)}）上。Google Colab 网页端强校验本人浏览器 Cookie，无法跨号登录，请直接使用上方免登录工作台。`
+                                    : `Running on delegated account (${displayEmail(activeSession.account_email)}). Google Colab Web requires the owner's browser cookie, so use the cookie-free tabs above instead.`}
                                 </div>
                               </div>
                             ) : (
@@ -1916,22 +2839,114 @@ export function WorkbenchPage({
                   >
                     {isZh ? '保留权重重启任务' : 'Hot-Restart (Keep Models)'}
                   </ActionButton>
+                  {!viewingAllShards &&
+                    activeSession?.lease_state === 'LOCKED' &&
+                    activeSession.lease_holder && (
+                      <ActionButton
+                        variant="secondary"
+                        size="sm"
+                        icon={<Lock />}
+                        loading={actionBusy === 'unlock'}
+                        disabled={actionBusy !== null}
+                        onClick={async () => {
+                          setActionBusy('unlock');
+                          try {
+                            const prevHolder = activeSession.lease_holder;
+                            const updated = await api.unlockSessionLease(activeSession.id);
+                            setSessions((prev) =>
+                              prev.map((s) => (s.id === activeSession.id ? { ...s, ...updated } : s)),
+                            );
+                            void fetchGrabTicketsFast();
+                            if (
+                              updated.lease_holder &&
+                              updated.lease_holder !== prevHolder
+                            ) {
+                              setToastBanner({
+                                tone: 'emerald',
+                                text: isZh
+                                  ? `已强制解锁并清理显存，直接 0ms 移交给排队任务（新持有者：${updated.lease_holder}）`
+                                  : `Force-unlocked & cleaned VRAM — handed off in 0ms to queued holder ${updated.lease_holder}`,
+                              });
+                            } else if (updated.warm_pool_held) {
+                              setToastBanner({
+                                tone: 'emerald',
+                                text: isZh
+                                  ? '已强制解锁并清理显存放入热池，等待排队任务自动接管'
+                                  : 'Force-unlocked & cleaned VRAM into Warm Pool for queued claim',
+                              });
+                            } else {
+                              setToastBanner({
+                                tone: 'emerald',
+                                text: isZh
+                                  ? `已解除 ${prevHolder} 的独占锁，当前实例已开放接管`
+                                  : `Force-unlocked ${prevHolder}'s lease; session is now free`,
+                              });
+                            }
+                          } finally {
+                            setActionBusy(null);
+                          }
+                        }}
+                        title={
+                          isZh
+                            ? `强制解除 ${activeSession.lease_holder} 的独占锁（若有同型号排队卡片，将自动清显存 0ms 移交）`
+                            : `Force unlock ${activeSession.lease_holder}'s exclusive lease (auto-hands off to waiting grab queue if matched)`
+                        }
+                      >
+                        {isZh ? '强制解锁' : 'Force Unlock'}
+                      </ActionButton>
+                    )}
+                  {!viewingAllShards &&
+                    activeSession &&
+                    !activeSession.warm_pool_held &&
+                    isScarceColabWarmPoolEligible(activeSession) && (
+                      <ActionButton
+                        variant="secondary"
+                        size="sm"
+                        icon={<Flame />}
+                        loading={actionBusy === 'warm-park'}
+                        disabled={actionBusy !== null}
+                        onClick={() => void handleReleaseToWarmPool()}
+                        title={
+                          isZh
+                            ? '清显存后放回热池保活（保留约 60GB 模型权重，下次 0ms 零等待接力、绕过 503）'
+                            : 'Clear VRAM and park in Warm Pool (keeps ~60GB weights for 0ms handoff, skipping 503 queues)'
+                        }
+                      >
+                        {isZh ? '放回热池' : 'Park Warm'}
+                      </ActionButton>
+                    )}
                   <ActionButton
                     variant="danger"
                     size="sm"
                     icon={<Square />}
                     loading={actionBusy === 'stop'}
                     disabled={actionBusy !== null}
-                    onClick={() => void handleStopAndRelease()}
-                    title={stopReleaseTitle}
+                    onClick={() =>
+                      void handleStopAndRelease(
+                        !viewingAllShards && activeSession?.warm_pool_held
+                          ? { force: true }
+                          : undefined,
+                      )
+                    }
+                    title={
+                      !viewingAllShards && activeSession?.warm_pool_held
+                        ? isZh
+                          ? '跳过热池保活，立即销毁云端实例并停止 CU 扣费'
+                          : 'Bypass Warm Pool, immediately destroy VM and stop billing'
+                        : stopReleaseTitle
+                    }
                   >
                     {viewingAllShards
                       ? isZh
                         ? '结束并释放全部显卡'
                         : 'Stop All & Stop Billing'
-                      : isZh
-                        ? '结束并释放显卡'
-                        : 'Stop & Stop Billing'}
+                      : activeSession?.warm_pool_held
+                        ? isZh
+                          ? '立即毁机停表'
+                          : 'Force Destroy'
+                        : isZh
+                          ? '结束并释放显卡'
+                          : 'Stop & Stop Billing'}
                   </ActionButton>
                 </div>
               </div>
@@ -1973,40 +2988,98 @@ export function WorkbenchPage({
                   />
                   <TelemetryCell
                     label={isZh ? '核心温度' : 'Core Temp'}
-                    value={`${Math.round(gpuTempC)}°C`}
+                    value={gpuTempC !== null ? `${Math.round(gpuTempC)}°C` : '—'}
                     subline={
-                      gpuTempC < 72
+                      gpuTempC === null
                         ? isZh
-                          ? '散热良好'
-                          : 'Cool & nominal'
-                        : isZh
-                          ? '温度偏高'
-                          : 'Running warm'
+                          ? '未上报'
+                          : 'Not reported'
+                        : gpuTempC < 72
+                          ? isZh
+                            ? '散热良好'
+                            : 'Cool & nominal'
+                          : isZh
+                            ? '温度偏高'
+                            : 'Running warm'
                     }
-                    pct={Math.min(100, Math.round(gpuTempC))}
-                    tone={gpuTempC >= 80 ? 'coral' : gpuTempC >= 70 ? 'amber' : 'emerald'}
+                    pct={gpuTempC !== null ? Math.min(100, Math.round(gpuTempC)) : 0}
+                    tone={
+                      gpuTempC === null
+                        ? 'sky'
+                        : gpuTempC >= 80
+                          ? 'coral'
+                          : gpuTempC >= 70
+                            ? 'amber'
+                            : 'emerald'
+                    }
                     segments={16}
                   />
-                  <TelemetryCell
-                    label={isZh ? '本轮消耗' : 'CU Burned'}
-                    value={`${spentCuNum.toFixed(2)} CU`}
-                    subline={`${burnRateNum.toFixed(2)} CU/h`}
-                    pct={burnMeterPct}
-                    meterLabel={burnMeterLabel}
-                    tone="amber"
-                    segments={16}
-                  />
+                  {isSSHSession ? (
+                    <TelemetryCell
+                      label={isZh ? '主机 CPU' : 'Host CPU'}
+                      value={cpuCores > 0 ? `${cpuCores} vCPU` : 'SSH'}
+                      subline={(() => {
+                        const nativeRate =
+                          activeSession?.hourly_cost_native && activeSession.hourly_cost_native > 0
+                            ? formatHourlyRate(
+                                activeSession.hourly_cost_native,
+                                activeSession.hourly_cost_currency || 'USD',
+                                isZh,
+                              )
+                            : activeSessionAccount?.provider_meta?.cost_usd_per_hr &&
+                                activeSessionAccount.provider_meta.cost_usd_per_hr > 0
+                              ? formatHourlyRate(
+                                  activeSessionAccount.provider_meta.cost_usd_per_hr,
+                                  activeSessionAccount.provider_meta.currency || 'USD',
+                                  isZh,
+                                )
+                              : activeSession?.hourly_cost_usd
+                                ? `$${activeSession.hourly_cost_usd.toFixed(2)}/h`
+                                : '';
+                        if (cpuLoad1m > 0) {
+                          return nativeRate
+                            ? `load ${cpuLoad1m.toFixed(1)} · ${nativeRate}`
+                            : `load ${cpuLoad1m.toFixed(1)} · 0 CU`;
+                        }
+                        if (nativeRate) {
+                          return `${nativeRate} · 0 CU`;
+                        }
+                        return isZh ? 'SSH 直连 · 0 CU' : 'Direct SSH · 0 CU';
+                      })()}
+                      pct={
+                        cpuCores > 0
+                          ? Math.min(100, Math.round((cpuLoad1m / cpuCores) * 100))
+                          : 0
+                      }
+                      tone={cpuCores > 0 ? 'emerald' : 'sky'}
+                      segments={16}
+                    />
+                  ) : (
+                    <TelemetryCell
+                      label={isZh ? '本轮消耗' : 'CU Burned'}
+                      value={`${spentCuNum.toFixed(2)} CU`}
+                      subline={`${burnRateNum.toFixed(2)} CU/h`}
+                      pct={burnMeterPct}
+                      meterLabel={burnMeterLabel}
+                      tone="amber"
+                      segments={16}
+                    />
+                  )}
                   <TelemetryCell
                     label={isZh ? '系统内存' : 'Host RAM'}
                     value={`${ramUsedGb.toFixed(1)} / ${ramTotalGb > 0 ? ramTotalGb.toFixed(1).replace(/\.0$/, '') : '0'}G`}
                     subline={
-                      hfCacheBytes > 0
+                      isSSHSession && diskTotalBytes > 0
                         ? isZh
-                          ? `缓存 ${formatCompactBytes(hfCacheBytes)}`
-                          : `HF ${formatCompactBytes(hfCacheBytes)}`
-                        : isZh
-                          ? `磁盘 ${formatCompactBytes(diskUsedBytes)}`
-                          : `Disk ${formatCompactBytes(diskUsedBytes)}`
+                          ? `盘剩 ${formatCompactBytes(diskFreeBytes)} / ${formatCompactBytes(diskTotalBytes)}`
+                          : `Disk ${formatCompactBytes(diskFreeBytes)} / ${formatCompactBytes(diskTotalBytes)} free`
+                        : hfCacheBytes > 0
+                          ? isZh
+                            ? `缓存 ${formatCompactBytes(hfCacheBytes)}`
+                            : `HF ${formatCompactBytes(hfCacheBytes)}`
+                          : isZh
+                            ? `磁盘 ${formatCompactBytes(diskUsedBytes)}`
+                            : `Disk ${formatCompactBytes(diskUsedBytes)}`
                     }
                     pct={Math.round(ramPct)}
                     tone="sky"
@@ -2193,11 +3266,14 @@ export function WorkbenchPage({
               {activeTab === 'files' && (
                 <RemoteFileExplorer
                   sessionId={activeSession?.id}
+                  provider={activeSession?.provider}
+                  remoteWorkDir={activeSession?.remote_work_dir}
                   isOfflineDemo={isOfflineDemo}
                   onPushStreamText={(s, txt) => pushLocalStreamChunk(s, txt)}
                 />
               )}
             </div>
+            )}
           </LayeredCard>
         </div>
       )}
@@ -2210,6 +3286,7 @@ export function WorkbenchPage({
         isOfflineDemo={isOfflineDemo}
         onClose={() => setShowProvisionModal(false)}
         onCreated={(created) => {
+          setSelectedGrabTicketId(null);
           setSessions((prev) => [created, ...prev]);
           setSelectedExperimentId(null);
           setSelectedSessionId(created.id);
@@ -2226,6 +3303,7 @@ export function WorkbenchPage({
         isOfflineDemo={isOfflineDemo}
         onClose={() => setShowShardedModal(false)}
         onLaunched={(exp) => {
+          setSelectedGrabTicketId(null);
           setExperiments((prev) => [exp, ...prev]);
           setSelectedExperimentId(exp.id);
           setSelectedShardFilter('all');
@@ -2233,6 +3311,37 @@ export function WorkbenchPage({
             'colab',
             `\x1b[33m[sharded-launch]\x1b[0m Dispatched ${exp.num_shards}× ${exp.accelerator} shards for ${exp.title}`,
           );
+        }}
+      />
+
+      <SubmitGrabModal
+        open={showGrabModal}
+        accounts={accounts}
+        hardwareCatalog={hardwareCatalog}
+        isOfflineDemo={isOfflineDemo}
+        onClose={() => setShowGrabModal(false)}
+        onSubmitted={(ticket, deduplicated) => {
+          // AGY-04: Bump grabSeqRef & seed prevActiveGrabIdsRef so fast <3s READY handoffs fire cleanly
+          grabSeqRef.current += 1;
+          if (isGrabTicketActive(ticket)) {
+            prevActiveGrabIdsRef.current.add(ticket.id);
+          }
+          setGrabTickets((prev) => [ticket, ...prev.filter((item) => item.id !== ticket.id)]);
+          setSelectedGrabTicketId(ticket.id);
+          if (ticket.status === 'READY') {
+            handleReadyGrabTickets([ticket]);
+          } else {
+            setToastBanner({
+              tone: 'emerald',
+              text: deduplicated
+                ? isZh
+                  ? `已复用相同配置的进行中抢卡任务 (${ticket.accelerator})`
+                  : `Reused active matching grab ticket (${ticket.accelerator})`
+                : isZh
+                  ? `已加入 ${ticket.accelerator} 后台抢卡队列（排队全程 0 CU 消耗）`
+                  : `Queued ${ticket.accelerator} background grab (0 CU while waiting)`,
+            });
+          }
         }}
       />
     </div>

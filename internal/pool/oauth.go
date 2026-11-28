@@ -405,7 +405,7 @@ func (s *Service) completePendingOAuthWithReceiptHash(
 			Health:           models.HealthHealthy,
 			Enabled:          true,
 			Priority:         10,
-			MaxConcurrentVMs: 2,
+			MaxConcurrentVMs: 0, // Derived from subscription tier default unless manually customized
 			CreatedAt:        now,
 		}
 	}

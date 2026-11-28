@@ -23,6 +23,8 @@ import {
   type WSEvent,
 } from '../types';
 import { api, formatBytes, useColabHiveEvents } from '../lib/api';
+import { getPageCache, patchPageCache, setPageCache } from '../lib/pageCache';
+import { useSharedSecondTick } from '../lib/useSharedSecondTick';
 import { useI18n } from '../i18n';
 import {
   ActionButton,
@@ -51,20 +53,38 @@ import {
 } from '../components/terminal/workbenchMockData';
 
 export interface AgentRouterPageProps {
+  initialSessions?: RuntimeSession[];
+  initialAccounts?: Account[];
   onOpenConnect?: () => void;
   onNavigate?: (path: string) => void;
   deploymentMode?: 'local' | 'cloud';
   publicUrl?: string;
 }
 
-const GENERAL_WATERFALL: AcceleratorType[] = ['H100', 'G4', 'A100', 'L4', 'T4'];
-const LARGE_VRAM_WATERFALL: AcceleratorType[] = ['H100', 'G4'];
+const GENERAL_WATERFALL: AcceleratorType[] = ['A100', 'G4', 'H100', 'L4', 'T4'];
+const LARGE_VRAM_WATERFALL: AcceleratorType[] = ['A100', 'G4', 'H100'];
 
 const SETTINGS_PATH = '/cfg';
 
 type RouterTab = 'strategy' | 'sticky' | 'logs';
 
+/** Isolated 1-second leaf countdown so AgentRouterPage + topology SVG never re-render every second. */
+function StickyCountdownValue({
+  baseRemainingSec,
+  syncedAtMs,
+}: {
+  baseRemainingSec: number;
+  syncedAtMs: number;
+}) {
+  const nowMs = useSharedSecondTick(baseRemainingSec > 0);
+  const elapsedSec = Math.max(0, Math.floor((nowMs - syncedAtMs) / 1000));
+  const remainingSec = Math.max(0, baseRemainingSec - elapsedSec);
+  return <>{formatElapsedSec(remainingSec)}</>;
+}
+
 export function AgentRouterPage({
+  initialSessions,
+  initialAccounts,
   onNavigate,
   deploymentMode = 'local',
   publicUrl,
@@ -72,17 +92,49 @@ export function AgentRouterPage({
   const { locale, t, displayEmail, displayProxy, displaySecret } = useI18n();
   const isZh = locale === 'zh-CN';
 
-  const [policy, setPolicy] = useState<RouterPolicy>(DEMO_ROUTER_POLICY);
-  const [bindings, setBindings] = useState<RouteBinding[]>([]);
-  const [traces, setTraces] = useState<ToolTraceEvent[]>([]);
-  const [sessions, setSessions] = useState<RuntimeSession[]>([]);
-  const [accounts, setAccounts] = useState<Account[]>([]);
+  const initialCache = getPageCache('router');
+  const [policy, setPolicy] = useState<RouterPolicy>(
+    () => initialCache?.policy ?? DEMO_ROUTER_POLICY,
+  );
+  const [warmTtlDraft, setWarmTtlDraft] = useState<string>(() =>
+    String((initialCache?.policy ?? DEMO_ROUTER_POLICY).warm_pool_ttl_min ?? 20),
+  );
+  useEffect(() => {
+    const synced = Math.max(5, Math.min(120, Math.round(policy.warm_pool_ttl_min || 20)));
+    setWarmTtlDraft(String(synced));
+  }, [policy.warm_pool_ttl_min]);
+  const [bindings, setBindings] = useState<RouteBinding[]>(() => initialCache?.bindings ?? []);
+  const [bindingsSyncedAtMs, setBindingsSyncedAtMs] = useState<number>(
+    () => initialCache?.syncedAtMs ?? Date.now(),
+  );
+  const [traces, setTraces] = useState<ToolTraceEvent[]>(() => initialCache?.traces ?? []);
+  const [sessions, setSessions] = useState<RuntimeSession[]>(() =>
+    initialSessions && initialSessions.length > 0
+      ? initialSessions
+      : initialCache?.sessions ?? [],
+  );
+  const [accounts, setAccounts] = useState<Account[]>(() =>
+    initialAccounts && initialAccounts.length > 0
+      ? initialAccounts
+      : initialCache?.accounts ?? [],
+  );
 
-  const [loading, setLoading] = useState(true);
+  // Sync live App-level sessions/accounts into local view if they arrive after mount.
+  useEffect(() => {
+    if (initialSessions && initialSessions.length > 0) {
+      setSessions((prev) => (prev.length === 0 ? initialSessions : prev));
+    }
+  }, [initialSessions]);
+  useEffect(() => {
+    if (initialAccounts && initialAccounts.length > 0) {
+      setAccounts((prev) => (prev.length === 0 ? initialAccounts : prev));
+    }
+  }, [initialAccounts]);
+
+  const [loading, setLoading] = useState(() => !initialCache);
   const [isOfflineDemo, setIsOfflineDemo] = useState(false);
   const [savingPolicy, setSavingPolicy] = useState(false);
   const [policySavedFlash, setPolicySavedFlash] = useState(false);
-  const [contributorPreemptEnabled, setContributorPreemptEnabled] = useState(true);
   const [unbindingKey, setUnbindingKey] = useState<string | null>(null);
 
   const [streamPaused, setStreamPaused] = useState(false);
@@ -103,42 +155,64 @@ export function AgentRouterPage({
     setActiveTab(next);
   }, []);
 
-  // Live 1s countdown tick for the pinned-environment keep-warm timers
-  const [tickSec, setTickSec] = useState(0);
-  useEffect(() => {
-    const id = window.setInterval(() => setTickSec((s) => s + 1), 1000);
-    return () => window.clearInterval(id);
-  }, []);
-
   const activateDemoState = useCallback(() => {
     setIsOfflineDemo(true);
     setPolicy(DEMO_ROUTER_POLICY);
     setBindings(DEMO_STICKY_BINDINGS);
+    setBindingsSyncedAtMs(Date.now());
     setTraces(DEMO_TRACES);
     setSessions(DEMO_SESSIONS);
     setAccounts(DEMO_ACCOUNTS);
   }, []);
 
   const loadRouterState = useCallback(async () => {
-    try {
-      const [pol, stickyList, traceList, sessList, accList] = await Promise.all([
-        api.getRouterPolicy(),
-        api.listStickyBindings(),
-        api.listTraces(100),
-        api.listSessions().catch(() => [] as RuntimeSession[]),
-        api.listAccounts().catch(() => [] as Account[]),
-      ]);
+    // 1. Fetch ultra-fast control-plane trio (policy/sticky/traces: ~1-3ms) without blocking on sessions!
+    const fastPromise = Promise.all([
+      api.getRouterPolicy(),
+      api.listStickyBindings(),
+      api.listTraces(100),
+    ]);
+    // 2. Refresh active sessions (active_only=true skips 1,000+ historical rows) & accounts concurrently.
+    const auxPromise = Promise.all([
+      api.listSessions({ active_only: true }).catch(() => null),
+      api.listAccounts().catch(() => null),
+    ]);
 
+    try {
+      const [pol, stickyList, traceList] = await fastPromise;
+      const syncedNow = Date.now();
+      const safeBindings = Array.isArray(stickyList) ? stickyList : [];
+      const safeTraces = Array.isArray(traceList) ? traceList : [];
       if (pol) setPolicy(pol);
-      setBindings(Array.isArray(stickyList) ? stickyList : []);
-      setTraces(Array.isArray(traceList) ? traceList : []);
-      setSessions(Array.isArray(sessList) ? sessList : []);
-      setAccounts(Array.isArray(accList) ? accList : []);
+      setBindings(safeBindings);
+      setBindingsSyncedAtMs(syncedNow);
+      setTraces(safeTraces);
       setIsOfflineDemo(false);
-      setTickSec(0);
+      setLoading(false);
+
+      const prevCache = getPageCache('router');
+      if (pol) {
+        setPageCache('router', {
+          policy: pol,
+          bindings: safeBindings,
+          traces: safeTraces,
+          sessions: prevCache?.sessions,
+          accounts: prevCache?.accounts,
+          syncedAtMs: syncedNow,
+        });
+      }
+
+      const [sessList, accList] = await auxPromise;
+      if (Array.isArray(sessList)) {
+        setSessions(sessList);
+        patchPageCache('router', { sessions: sessList });
+      }
+      if (Array.isArray(accList)) {
+        setAccounts(accList);
+        patchPageCache('router', { accounts: accList });
+      }
     } catch {
       activateDemoState();
-    } finally {
       setLoading(false);
     }
   }, [activateDemoState]);
@@ -218,7 +292,10 @@ export function AgentRouterPage({
     try {
       if (!isOfflineDemo) {
         const saved = await api.updateRouterPolicy(next);
-        if (saved) setPolicy(saved);
+        if (saved) {
+          setPolicy(saved);
+          patchPageCache('router', { policy: saved, syncedAtMs: Date.now() });
+        }
       } else {
         await new Promise((r) => window.setTimeout(r, 180));
       }
@@ -312,7 +389,11 @@ export function AgentRouterPage({
       } else {
         await new Promise((r) => window.setTimeout(r, 220));
       }
-      setBindings((prev) => prev.filter((b) => b.sticky_key !== stickyKey));
+      setBindings((prev) => {
+        const nextBindings = prev.filter((b) => b.sticky_key !== stickyKey);
+        patchPageCache('router', { bindings: nextBindings, syncedAtMs: Date.now() });
+        return nextBindings;
+      });
     } finally {
       setUnbindingKey(null);
     }
@@ -363,14 +444,13 @@ export function AgentRouterPage({
 
   const fallbackChain = policy.fallback_chain || GENERAL_WATERFALL;
   const strictChainActive =
-    fallbackChain.length === 2 &&
-    fallbackChain.includes('H100') &&
-    fallbackChain.includes('G4');
+    fallbackChain.length > 0 &&
+    fallbackChain.length <= 3 &&
+    fallbackChain.every((t) => t === 'A100' || t === 'G4' || t === 'H100');
   const generalChainActive = !strictChainActive && policy.auto_fallback_enabled;
   const keepWarmMinutes = Math.round(policy.sticky_idle_ttl_sec / 60);
 
   const failoverLabel = isZh ? '自动换卡防报错' : 'Auto-switch GPU when out of stock';
-  const reserveLabel = isZh ? '好友共享保底保护' : 'Friend Share Reserve Protection';
   const keepWarmLabel = isZh ? '会话环境保持时长' : 'Session Environment Keep-Warm';
   const hungCleanupLabel = isZh ? '卡死任务自动清理' : 'Auto-Release Hung Tasks';
 
@@ -631,8 +711,8 @@ export function AgentRouterPage({
                   <div className="min-w-0">
                     <div className="text-[13px] font-semibold text-fg">
                       {isZh
-                        ? '自动换卡防报错（H100 缺卡自动切 G4/A100）'
-                        : 'Auto-Switch GPU When Out of Stock (H100 → G4/A100)'}
+                        ? '自动换卡防报错（A100 缺卡自动切 G4/H100/L4）'
+                        : 'Auto-Switch GPU When Out of Stock (A100 → G4/H100/L4)'}
                     </div>
                     <div className="mt-0.5 text-[12px] leading-relaxed text-fg-secondary">
                       {isZh ? (
@@ -658,8 +738,8 @@ export function AgentRouterPage({
                       aria-pressed={generalChainActive}
                       title={
                         isZh
-                          ? '按 H100 → G4 → A100 → L4 → T4 的顺序依次尝试，最大化成功率'
-                          : 'Tries H100 → G4 → A100 → L4 → T4 in order for the highest success rate'
+                          ? '按 A100 → G4 → H100 → L4 → T4 的顺序依次尝试，首跳直达高可用 A100 80GB'
+                          : 'Tries A100 → G4 → H100 → L4 → T4 in order, prioritizing reliable A100 80GB first'
                       }
                       onClick={() =>
                         void persistPolicy({
@@ -669,7 +749,7 @@ export function AgentRouterPage({
                         })
                       }
                     >
-                      {isZh ? '通用顺延 (H100→G4→A100→L4→T4)' : 'All GPUs (H100→G4→A100→L4→T4)'}
+                      {isZh ? '通用顺延 (A100→G4→H100→L4→T4)' : 'All GPUs (A100→G4→H100→L4→T4)'}
                     </ActionButton>
                     <ActionButton
                       size="xs"
@@ -681,8 +761,8 @@ export function AgentRouterPage({
                             ? '再次点击可取消大显存保护，恢复 5 档通用顺延'
                             : 'Click again to turn off ≥80GB protection and restore all 5 GPU tiers'
                           : isZh
-                            ? '大模型保护：只在 H100 (80GB) 与 G4 (96GB) 之间换卡，绝不降到 40GB 显卡导致爆显存'
-                            : 'Large-model protection: only switches between H100 (80GB) and G4 (96GB); never drops to a 40GB GPU'
+                            ? '大模型保护：只在 A100 (80GB)、G4 (96GB) 与 H100 (80GB) 之间换卡，绝不降到 L4/T4 (≤24GB) 导致爆显存'
+                            : 'Large-model protection: only switches among A100 (80GB), G4 (96GB), and H100 (80GB); never drops to L4/T4 (≤24GB)'
                       }
                       onClick={() =>
                         void persistPolicy({
@@ -691,10 +771,13 @@ export function AgentRouterPage({
                           fallback_chain: strictChainActive
                             ? GENERAL_WATERFALL
                             : LARGE_VRAM_WATERFALL,
+                          large_vram_fallback_chain: LARGE_VRAM_WATERFALL,
                         })
                       }
                     >
-                      {isZh ? '大显存保护 ≥80GB (仅 H100↔G4)' : '≥80GB VRAM Only (H100↔G4)'}
+                      {isZh
+                        ? '大显存保护 ≥80GB (仅 A100/G4/H100)'
+                        : '≥80GB VRAM Only (A100/G4/H100)'}
                     </ActionButton>
                     <Switch
                       checked={policy.auto_fallback_enabled}
@@ -799,8 +882,8 @@ export function AgentRouterPage({
                     <div className="inline-flex items-center gap-1.5 ml-1">
                       <StatusPill tone="amber" size="sm">
                         {isZh
-                          ? '大显存保护：绝不降到 40GB 以下防爆显存'
-                          : '≥80GB VRAM Protected (Prevents OOM)'}
+                          ? '大显存保护：绝不降到 L4/T4 (≤24GB) 防爆显存'
+                          : '≥80GB VRAM Protected (No L4/T4 OOM)'}
                       </StatusPill>
                       <button
                         type="button"
@@ -820,27 +903,10 @@ export function AgentRouterPage({
                 </div>
               </InsetWell>
 
-              {/* Well 2 — Reserve protection & session keep-warm */}
+              {/* Well 2 — Session keep-warm, hung-task cleanup & scarce GPU warm pool */}
               <InsetWell padding="md">
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 lg:gap-0 lg:divide-x lg:divide-line-faint">
-                  <div className="lg:pr-5">
-                    <SettingRow
-                      title={reserveLabel}
-                      note={
-                        isZh
-                          ? '在触及好友设定的保底额度前 5 分钟平滑迁移任务，并全程隔离 Google 云盘与登录凭据。'
-                          : "Smoothly migrates jobs 5 minutes before reaching a friend's safety reserve floor, keeping Drive & credential isolation active."
-                      }
-                    >
-                      <Switch
-                        checked={contributorPreemptEnabled}
-                        label={reserveLabel}
-                        onChange={setContributorPreemptEnabled}
-                      />
-                    </SettingRow>
-                  </div>
-
-                  <div className="space-y-4 lg:pl-5">
+                  <div className="space-y-4 lg:pr-5">
                     <SettingRow
                       title={
                         <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -915,6 +981,124 @@ export function AgentRouterPage({
                       />
                     </SettingRow>
                   </div>
+
+                  <div className="lg:pl-5">
+                    {/* Scarce Flagship GPU Warm Pool (`G4 / H100 / A100` on Colab only) */}
+                    {(() => {
+                      const warmEnabled = policy.warm_pool_scarce_gpus !== false;
+                      const warmTtlMin = Math.max(
+                        5,
+                        Math.min(120, Math.round(policy.warm_pool_ttl_min || 20)),
+                      );
+                      const warmPresets = [10, 20, 45, 60];
+                      const commitWarmTtl = (raw: number) => {
+                        const clamped = Math.max(5, Math.min(120, Math.round(raw || 20)));
+                        setWarmTtlDraft(String(clamped));
+                        void persistPolicy({ ...policy, warm_pool_ttl_min: clamped });
+                      };
+                      return (
+                        <div className="space-y-2.5">
+                          <SettingRow
+                            title={
+                              <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">
+                                <span>{t('router.warm_pool_title')}</span>
+                                <StatusPill
+                                  size="xs"
+                                  tone={warmEnabled ? 'amber' : 'neutral'}
+                                  mono
+                                >
+                                  {warmEnabled
+                                    ? isZh
+                                      ? `G4/H100/A100 · 保活 ${warmTtlMin}m`
+                                      : `G4/H100/A100 · ${warmTtlMin}m TTL`
+                                    : isZh
+                                      ? '已关闭'
+                                      : 'Off'}
+                                </StatusPill>
+                              </span>
+                            }
+                            note={t('router.warm_pool_note')}
+                          >
+                            <Switch
+                              checked={warmEnabled}
+                              label={t('router.warm_pool_title')}
+                              onChange={(next) =>
+                                void persistPolicy({
+                                  ...policy,
+                                  warm_pool_scarce_gpus: next,
+                                  warm_pool_ttl_min: warmTtlMin,
+                                })
+                              }
+                            />
+                          </SettingRow>
+
+                          <div
+                            className={cn(
+                              'flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-line-faint bg-surface-1/70 px-3 py-2 transition-opacity',
+                              !warmEnabled && 'opacity-55',
+                            )}
+                          >
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-[11.5px] font-medium text-fg-secondary mr-1">
+                                {t('router.warm_pool_ttl')}
+                              </span>
+                              {warmPresets.map((mins) => {
+                                const active = warmTtlMin === mins;
+                                return (
+                                  <button
+                                    key={mins}
+                                    type="button"
+                                    disabled={!warmEnabled}
+                                    onClick={() => commitWarmTtl(mins)}
+                                    className={cn(
+                                      'rounded-full px-2.5 py-0.5 text-[11px] ch-num font-semibold border transition-colors cursor-pointer disabled:cursor-not-allowed',
+                                      active
+                                        ? 'bg-[var(--amber-soft)] text-[var(--amber-text)] border-[var(--amber-border)]'
+                                        : 'bg-surface-2 text-fg-secondary border-line hover:border-line-strong hover:text-fg',
+                                    )}
+                                  >
+                                    {mins}m
+                                  </button>
+                                );
+                              })}
+                            </div>
+
+                            <div className="inline-flex items-center gap-1.5">
+                              <input
+                                type="number"
+                                min={5}
+                                max={120}
+                                step={1}
+                                disabled={!warmEnabled}
+                                aria-label={t('router.warm_pool_ttl')}
+                                value={warmTtlDraft}
+                                onChange={(e) => {
+                                  const nextVal = e.target.value;
+                                  if (nextVal === '' || /^\d{0,3}$/.test(nextVal)) {
+                                    setWarmTtlDraft(nextVal);
+                                  }
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    const v = parseInt(warmTtlDraft, 10);
+                                    commitWarmTtl(Number.isFinite(v) ? v : warmTtlMin);
+                                  }
+                                }}
+                                onBlur={() => {
+                                  const v = parseInt(warmTtlDraft, 10);
+                                  commitWarmTtl(Number.isFinite(v) ? v : warmTtlMin);
+                                }}
+                                className="ui-input ch-num w-[4.5rem] text-center disabled:opacity-50 disabled:cursor-not-allowed"
+                              />
+                              <span className="text-[11px] ch-num text-fg-muted">
+                                {isZh ? '分钟 (5–120)' : 'min (5–120)'}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </div>
                 </div>
               </InsetWell>
             </div>
@@ -975,7 +1159,6 @@ export function AgentRouterPage({
                       const linkedSession = sessionById.get(b.session_id);
                       const hfBytes = linkedSession?.resources?.hf_cache_bytes;
                       const hasHfCache = Boolean(hfBytes && hfBytes > 0);
-                      const remainingSec = Math.max(0, b.idle_ttl_remaining_sec - tickSec);
                       const sessionPath = `/exp/${encodeURIComponent(b.session_id)}`;
 
                       return (
@@ -1049,7 +1232,10 @@ export function AgentRouterPage({
 
                           <td className="py-3 px-3 ch-num whitespace-nowrap">
                             <div className="font-medium text-fg">
-                              {formatElapsedSec(remainingSec)}
+                              <StickyCountdownValue
+                                baseRemainingSec={b.idle_ttl_remaining_sec}
+                                syncedAtMs={bindingsSyncedAtMs}
+                              />
                             </div>
                             <div className="mt-0.5 text-[11px] text-fg-muted">
                               <AnimatedNumber value={b.active_calls} />{' '}

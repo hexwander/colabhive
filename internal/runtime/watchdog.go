@@ -275,7 +275,7 @@ func (e *Engine) SweepKeepaliveAndZombiesOnce(ctx context.Context, includeTunnel
 		}
 	}
 
-	now := time.Now().UTC()
+	now := warmPoolNow()
 	for _, sess := range sessions {
 		if sess == nil || sess.Status == models.SessionStopped || sess.Status == models.SessionLost || sess.Status == models.SessionZombieAlert {
 			continue
@@ -285,9 +285,103 @@ func (e *Engine) SweepKeepaliveAndZombiesOnce(ctx context.Context, includeTunnel
 			continue
 		}
 
-		// Enforce AgentAPIKey.IdleAutoKillMin and unbound sticky idle reaper on idle non-external sessions.
-		if e.shouldAutoReapIdleSession(ctx, sess, boundSessionIDs, stickyIdleTTL, now) {
-			_ = e.StopSession(ctx, sess.ID)
+		// Retry teardown for any session stuck in SessionDraining (e.g., after a transient
+		// UnassignRuntime failure during warm-pool TTL reaping or ForceDestroySession) and
+		// NEVER send tunnel keepalives to draining sessions.
+		if sess.Status == models.SessionDraining {
+			_ = e.ForceDestroyIfDraining(ctx, sess.ID)
+			continue
+		}
+
+		// Scarce GPU Warm Pool TTL reaper: if an abandoned grab-queue reservation expired while
+		// other agents are waiting for the same GPU, rescue & hand it off in 0ms instead of destroying!
+		// Otherwise atomically claim & ForceDestroySession so warm-pool GPUs NEVER leak CU indefinitely.
+		if sess.WarmPoolHeld {
+			if sess.WarmPoolUntil == nil || !now.Before(*sess.WarmPoolUntil) {
+				if strings.TrimSpace(sess.LeaseHolder) != "" && e.hasWaitingGrabTicketForGPU(sess.Accelerator, sess.APIKeyID) {
+					accWarm := e.lookupAccountBestEffort(ctx, sess.AccountID)
+					if isScarceColabWarmPoolEligible(sess, accWarm) && hasSufficientWarmPoolLifetime(sess, accWarm, now) {
+						extUntil := now.Add(5 * time.Minute)
+						expectedLeaseID := sess.LeaseID
+						e.warmPoolMu.Lock()
+						unreserved, _ := e.mutateSessionState(ctx, sess, false, func(cur *models.RuntimeSession) bool {
+							if !cur.WarmPoolHeld || cur.Status != models.SessionIdle || cur.LeaseID != expectedLeaseID || (cur.WarmPoolUntil != nil && now.Before(*cur.WarmPoolUntil)) {
+								return false
+							}
+							cur.LeaseID = ""
+							cur.LeaseHolder = ""
+							cur.LeaseTask = ""
+							cur.LeaseAcquiredAt = nil
+							cur.LeaseExpiresAt = nil
+							cur.LeaseState = models.LeaseStateWarmAvailable
+							cur.WarmPoolUntil = &extUntil
+							cur.UpdatedAt = now
+							return true
+						})
+						e.warmPoolMu.Unlock()
+						if unreserved != nil {
+							if _, _, handed := e.handoffWarmSessionToGrabQueue(ctx, unreserved); handed {
+								continue
+							}
+						}
+					}
+				}
+				e.reapExpiredWarmPoolSession(ctx, sess.ID, now)
+				continue
+			}
+		}
+
+		// Smart Multi-Agent Exclusive Lease Watchdog (3-way protection):
+		//   1. Active GPU compute (>= 8% GPU load or alive worker) past LeaseExpiresAt -> auto-extend +15m
+		//      so genuine long training/inference runs are NEVER interrupted.
+		//   2. Crashed agent / expired lease on idle GPU -> kill stray PIDs, clean VRAM, and hand off
+		//      in 0ms directly to the #1 waiting grab ticket (or park in Warm Pool / destroy paid pods).
+		//   3. Zero-work idle hogging (confirmed <= 3% GPU load for >= 15m while other agents are queued) ->
+		//      automatically reclaim, flush dead VRAM, and hand off in 0ms to the waiting agent.
+		if !sess.WarmPoolHeld && strings.TrimSpace(sess.LeaseHolder) != "" {
+			snapLeaseID := sess.LeaseID
+			leaseExpired := sess.LeaseExpiresAt != nil && !now.Before(*sess.LeaseExpiresAt)
+			if leaseExpired {
+				if isSessionGPUActivelyComputing(sess, now) {
+					extExp := now.Add(15 * time.Minute)
+					if extended, extErr := e.mutateSessionState(ctx, sess, false, func(cur *models.RuntimeSession) bool {
+						if cur.Status == models.SessionStopped || cur.Status == models.SessionLost || cur.Status == models.SessionDraining || cur.WarmPoolHeld {
+							return false
+						}
+						// CAS check: do not overwrite a newly acquired or already concurrently extended lease (R02).
+						if snapLeaseID != "" && cur.LeaseID != snapLeaseID {
+							return false
+						}
+						if cur.LeaseExpiresAt != nil && extExp.Before(*cur.LeaseExpiresAt) {
+							return false
+						}
+						cur.LeaseExpiresAt = &extExp
+						cur.LeaseState = models.LeaseStateLocked
+						cur.UpdatedAt = now
+						return true
+					}); extErr == nil && extended != nil {
+						e.publishEvent(models.WSEventSessionUpdated, extended)
+					}
+				} else if sess.Status == models.SessionIdle {
+					if _, reclaimed, relErr := e.ReclaimIdleOrExpiredLeaseConditional(ctx, sess.ID, snapLeaseID, true, 0); reclaimed && relErr == nil {
+						continue
+					}
+				}
+			} else if idleLeaseReclaimDur > 0 &&
+				sess.ExperimentID == "" &&
+				isSessionGPUConfirmedIdle(sess, now) &&
+				e.hasWaitingGrabTicketForGPU(sess.Accelerator, sess.APIKeyID) {
+				if lastAct := sessionLeaseLastActivity(sess); !lastAct.IsZero() && now.Sub(lastAct) >= idleLeaseReclaimDur {
+					if _, reclaimed, relErr := e.ReclaimIdleOrExpiredLeaseConditional(ctx, sess.ID, snapLeaseID, false, idleLeaseReclaimDur); reclaimed && relErr == nil {
+						continue
+					}
+				}
+			}
+		}
+
+		// Enforce AgentAPIKey.IdleAutoKillMin and unbound sticky idle reaper on idle non-warm-pool sessions.
+		if !sess.WarmPoolHeld && e.shouldAutoReapIdleSession(ctx, sess, boundSessionIDs, stickyIdleTTL, now) {
+			_ = e.ForceDestroySessionWithReason(ctx, sess.ID, models.TerminationIdleAutoKill, "Idle auto-kill timeout reached")
 			continue
 		}
 
@@ -298,6 +392,21 @@ func (e *Engine) SweepKeepaliveAndZombiesOnce(ctx context.Context, includeTunnel
 			_, _ = e.mutateSessionState(ctx, sess, false, func(cur *models.RuntimeSession) bool {
 				if !isOrphanedSticky {
 					cur.KeepaliveHealthy = true
+					cur.LastKeepaliveAt = &now
+				}
+				cur.UptimeSec = computeUptimeSec(cur)
+				return true
+			})
+			continue
+		}
+		if isExternalProvider(effectiveSessionProvider(sess, acc)) {
+			aliveSSH := false
+			if client := e.getSSHClient(sess.ID); client != nil && client.IsConnected() {
+				aliveSSH = true
+			}
+			_, _ = e.mutateSessionState(ctx, sess, false, func(cur *models.RuntimeSession) bool {
+				cur.KeepaliveHealthy = aliveSSH
+				if aliveSSH {
 					cur.LastKeepaliveAt = &now
 				}
 				cur.UptimeSec = computeUptimeSec(cur)
@@ -423,7 +532,7 @@ func (e *Engine) SweepKeepaliveAndZombiesOnce(ctx context.Context, includeTunnel
 			}
 			// For experiment shards, keep `SessionBusy` until `reconcileFinishedExperimentShard` persists
 			// the final checkpoint (preventing the background idle reaper from unassigning the VM early!).
-			if workerExited && sess.ExperimentID == "" && cur.Status == models.SessionBusy {
+			if workerExited && sess.ExperimentID == "" && cur.Status == models.SessionBusy && !e.sessionHasActiveExecutions(cur.ID) {
 				cur.Status = models.SessionIdle
 			}
 			if keepaliveOK {
@@ -438,7 +547,7 @@ func (e *Engine) SweepKeepaliveAndZombiesOnce(ctx context.Context, includeTunnel
 			readyForIdle := e.reconcileFinishedExperimentShard(ctx, sess, effectiveWorker, probeMeta, now)
 			if readyForIdle {
 				_, _ = e.mutateSessionState(ctx, sess, false, func(cur *models.RuntimeSession) bool {
-					if cur.Status == models.SessionBusy {
+					if cur.Status == models.SessionBusy && !e.sessionHasActiveExecutions(cur.ID) {
 						cur.Status = models.SessionIdle
 						return true
 					}
@@ -722,22 +831,29 @@ func (e *Engine) handleZombieDetected(ctx context.Context, sess *models.RuntimeS
 		pid = sess.Worker.PID
 	}
 	wCopy := sess.Worker
+	burnRate := sess.BurnRateCUHr
+	willAutoRelease := autoRelease && !sess.AdoptedExternal
 	transitioned := false
 	_, _ = e.mutateSessionState(ctx, sess, false, func(cur *models.RuntimeSession) bool {
+		if cur.Status == models.SessionStopped || cur.Status == models.SessionLost {
+			return false
+		}
 		if wCopy != nil {
 			cur.Worker = wCopy
 		}
-		cur.Status = models.SessionZombieAlert
+		if willAutoRelease {
+			// Persist DRAINING so if the initial remote unassign fails with 503, subsequent
+			// watchdog sweeps automatically retry tearing down the zombie VM (R04).
+			cur.Status = models.SessionDraining
+		} else {
+			cur.Status = models.SessionZombieAlert
+		}
 		cur.StatusMessage = fmt.Sprintf("Linux zombie (`Z`) detected on worker PID %d — CU drain aborted", pid)
 		cur.UpdatedAt = now
 		transitioned = true
 		return true
 	})
 	if transitioned && e.st != nil {
-		// Credit 1 hour of prevented silent zombie CU drain!
-		if sess.BurnRateCUHr > 0 {
-			_ = e.st.AddSavedWaste(ctx, sess.BurnRateCUHr, true)
-		}
 		if sess.ExperimentID != "" {
 			e.expMu.Lock()
 			if exp, gErr := e.st.GetExperiment(ctx, sess.ExperimentID); gErr == nil && exp != nil {
@@ -764,11 +880,14 @@ func (e *Engine) handleZombieDetected(ctx context.Context, sess *models.RuntimeS
 		"session_id":   sess.ID,
 		"session_name": sess.Name,
 		"pid":          pid,
-		"burn_rate":    sess.BurnRateCUHr,
+		"burn_rate":    burnRate,
 		"auto_release": autoRelease,
 	})
-	if autoRelease && !sess.AdoptedExternal {
-		_ = e.StopSession(ctx, sess.ID)
+	if willAutoRelease {
+		if dErr := e.ForceDestroySession(ctx, sess.ID); dErr == nil && transitioned && e.st != nil && burnRate > 0 {
+			// Book saved zombie CU waste ONLY after remote teardown is confirmed (R04).
+			_ = e.st.AddSavedWaste(ctx, burnRate, true)
+		}
 	}
 }
 
@@ -779,10 +898,17 @@ func (e *Engine) shouldAutoReapIdleSession(
 	stickyIdleTTL time.Duration,
 	now time.Time,
 ) bool {
-	if sess == nil || sess.AdoptedExternal || sess.Status != models.SessionIdle {
+	if sess == nil || sess.AdoptedExternal || sess.WarmPoolHeld || sess.Status != models.SessionIdle {
+		return false
+	}
+	if isServiceLeaseHolder(sess.LeaseHolder) && (sess.LeaseExpiresAt == nil || now.Before(*sess.LeaseExpiresAt)) {
 		return false
 	}
 	if sess.Worker != nil && sess.Worker.Alive && !sess.Worker.ZombieDetected {
+		return false
+	}
+	// Do not idle-reap a VM whose live GPU telemetry proves active compute (R03).
+	if isSessionGPUActivelyComputing(sess, now) {
 		return false
 	}
 	// Never idle-reap an experiment shard VM before its shard link and final checkpoint have been reconciled/saved!
@@ -860,42 +986,31 @@ func (e *Engine) PollResourcesAndGuardrailsOnce(ctx context.Context) {
 		return
 	}
 
-	stickyIdleTTL := 20 * time.Minute
-	boundSessionIDs := make(map[string]bool)
-	if e.rtr != nil {
-		if pol, pErr := e.rtr.GetPolicy(ctx); pErr == nil && pol != nil && pol.StickyIdleTTLSec > 0 {
-			stickyIdleTTL = time.Duration(pol.StickyIdleTTLSec) * time.Second
-		}
-		if bindings, bErr := e.rtr.ListStickyBindings(ctx); bErr == nil {
-			for _, b := range bindings {
-				if b.SessionID != "" {
-					boundSessionIDs[b.SessionID] = true
-				}
-			}
-		}
-	}
-
 	deltaHours := e.opts.ResourcePollInterval.Hours()
 	if deltaHours <= 0 {
 		deltaHours = 10.0 / 3600.0
 	}
 
-	now := time.Now().UTC()
 	for _, sess := range sessions {
 		if sess == nil || sess.Status == models.SessionStopped || sess.Status == models.SessionLost {
 			continue
 		}
-		if !sess.AdoptedExternal && e.shouldAutoReapIdleSession(ctx, sess, boundSessionIDs, stickyIdleTTL, now) {
-			_ = e.StopSession(ctx, sess.ID)
+		// Idle & warm-pool reaping is owned exclusively by SweepKeepaliveAndZombiesOnce (R03)
+		// so warm-pool sessions are never prematurely destroyed by a second idle reaper.
+		acc := e.lookupAccountBestEffort(ctx, sess.AccountID)
+		if sess.Status == models.SessionDraining && effectiveSessionProvider(sess, acc) == models.ProviderSSH {
 			continue
 		}
-		acc := e.lookupAccountBestEffort(ctx, sess.AccountID)
 
 		var newResources *models.VMResourceTelemetry
 		if e.isDemoSession(acc, sess) {
 			demoCopy := *sess
 			e.jitterDemoTelemetry(&demoCopy)
 			newResources = demoCopy.Resources
+		} else if isExternalProvider(effectiveSessionProvider(sess, acc)) {
+			// External SSH telemetry is collected on a single-flight lightweight cadence inside
+			// syncExternalSessions (no duplicate full ProbeNode call on the 10s watchdog tick).
+			newResources = nil
 		} else {
 			mem := e.getOrCreateMemState(sess.ID, sess.ProxyToken)
 			proxyTok, httpClient, _, pErr := e.prepareSessionProxyClient(ctx, acc, sess, mem)
@@ -914,13 +1029,16 @@ func (e *Engine) PollResourcesAndGuardrailsOnce(ctx context.Context) {
 		updatedAt := time.Now().UTC()
 		aliveAfterSave := false
 		_, _ = e.mutateSessionState(ctx, sess, false, func(cur *models.RuntimeSession) bool {
+			if cur.Status == models.SessionDraining && effectiveSessionProvider(cur, acc) == models.ProviderSSH {
+				return false
+			}
 			if newResources != nil {
 				cur.Resources = newResources
 			}
 			if cuDelta > 0 {
 				cur.AccumulatedCU = math.Round((cur.AccumulatedCU+cuDelta)*10000) / 10000
 			}
-			cur.UptimeSec = computeUptimeSec(cur)
+			PopulateSessionLifetime(cur, acc, updatedAt)
 			cur.UpdatedAt = updatedAt
 			aliveAfterSave = true
 			return true
@@ -943,7 +1061,7 @@ func (e *Engine) PollResourcesAndGuardrailsOnce(ctx context.Context) {
 						"api_key_id": sess.APIKeyID,
 						"reason":     reason,
 					})
-					_ = e.StopSession(ctx, sess.ID)
+					_ = e.ForceDestroySessionWithReason(ctx, sess.ID, models.TerminationGuardrailPreempted, reason)
 					continue
 				}
 			}
@@ -959,7 +1077,7 @@ func (e *Engine) PollResourcesAndGuardrailsOnce(ctx context.Context) {
 					"min_reserve_cu": acc.Guardrails.MinReserveCU,
 					"reason":         "Approaching contributor personal MinReserveCU floor — draining & unassigning VM",
 				})
-				_ = e.StopSession(ctx, sess.ID)
+				_ = e.ForceDestroySessionWithReason(ctx, sess.ID, models.TerminationGuardrailPreempted, "Approaching contributor MinReserveCU floor")
 				continue
 			}
 		}
@@ -1141,14 +1259,22 @@ func (e *Engine) LaunchShardedExperiment(
 				TargetRecords:    25,
 				StartupSelfCheck: "PENDING",
 			}
+			var expMissing bool
 			if e.st != nil {
 				if cur, gErr := e.st.GetExperiment(ctx, expID); gErr == nil && cur != nil {
 					cur.Shards[shardID] = exp.Shards[shardID]
 					_ = e.st.SaveExperiment(ctx, cur)
+				} else {
+					expMissing = true
 				}
 			}
 			shardMu.Unlock()
 			e.expMu.Unlock()
+			if expMissing {
+				// Experiment was deleted/cancelled while this shard was provisioning; destroy immediately to avoid orphan VM (R18).
+				_ = e.ForceDestroySession(context.Background(), sess.ID)
+				return
+			}
 
 			// Upload workspace files (local path or inline base64) and entrypoint script.
 			for _, uf := range req.UploadFiles {
@@ -1323,14 +1449,18 @@ func (e *Engine) LaunchShardedExperiment(
 	wg.Wait()
 	e.expMu.Lock()
 	if e.st != nil {
-		if cur, gErr := e.st.GetExperiment(ctx, expID); gErr == nil && cur != nil {
-			for i := range exp.Shards {
-				existingSt := cur.Shards[i].Status
-				if existingSt == "COMPLETED" || existingSt == "COMPLETED_AND_UNASSIGNED" || existingSt == "FAILED" || existingSt == "ZOMBIE_ABORTED" {
-					exp.Shards[i] = cur.Shards[i]
-				} else {
-					cur.Shards[i] = exp.Shards[i]
-				}
+		cur, gErr := e.st.GetExperiment(ctx, expID)
+		if gErr != nil || cur == nil {
+			// Do not resurrect an experiment that was deleted mid-launch (R18).
+			e.expMu.Unlock()
+			return nil, fmt.Errorf("experiment %q was deleted while provisioning", expID)
+		}
+		for i := range exp.Shards {
+			existingSt := cur.Shards[i].Status
+			if existingSt == "COMPLETED" || existingSt == "COMPLETED_AND_UNASSIGNED" || existingSt == "FAILED" || existingSt == "ZOMBIE_ABORTED" {
+				exp.Shards[i] = cur.Shards[i]
+			} else {
+				cur.Shards[i] = exp.Shards[i]
 			}
 		}
 	}
@@ -1593,11 +1723,22 @@ func (e *Engine) CollectAndTeardownExperiment(
 			if sess.Status != models.SessionStopped && sess.Status != models.SessionLost {
 				isTerminalShard := sh.Status == "COMPLETED" || sh.Status == "COMPLETED_AND_UNASSIGNED" ||
 					sh.Status == "FAILED" || sh.Status == "ZOMBIE_ABORTED"
-				if forceKill || (isTerminalShard && !downloadFailed) {
-					if stopErr := e.StopSession(ctx, sess.ID); stopErr != nil {
+				if forceKill {
+					// Explicit forceKill MUST destroy VMs directly instead of parking in warm pool (R18).
+					if stopErr := e.ForceDestroySession(ctx, sess.ID); stopErr != nil {
 						activeRemaining++
 					} else if sh.Status != "FAILED" && sh.Status != "ZOMBIE_ABORTED" {
 						sortedShards[idx].Status = "COMPLETED_AND_UNASSIGNED"
+					}
+				} else if isTerminalShard && !downloadFailed {
+					if stopErr := e.StopSession(ctx, sess.ID); stopErr != nil {
+						activeRemaining++
+					} else if sh.Status != "FAILED" && sh.Status != "ZOMBIE_ABORTED" {
+						if afterSess, aErr := e.GetSession(ctx, sess.ID); aErr == nil && afterSess != nil && afterSess.WarmPoolHeld {
+							sortedShards[idx].Status = "PARKED_WARM"
+						} else {
+							sortedShards[idx].Status = "COMPLETED_AND_UNASSIGNED"
+						}
 					}
 				} else {
 					activeRemaining++
@@ -1639,9 +1780,16 @@ func (e *Engine) CollectAndTeardownExperiment(
 	}
 	e.publishEvent(models.WSEventExperimentUpdated, exp)
 
+	parkedWarmCount := 0
+	for _, sh := range exp.Shards {
+		if sh.Status == "PARKED_WARM" {
+			parkedWarmCount++
+		}
+	}
+
 	return &models.ExperimentTeardownResult{
 		ExperimentID:       exp.ID,
-		AllVMsUnassigned:   activeRemaining == 0,
+		AllVMsUnassigned:   activeRemaining == 0 && parkedWarmCount == 0,
 		ActiveVMsRemaining: activeRemaining,
 		MergedJSONLPath:    mergedPath,
 		MergedRecordsCount: len(mergedLines),

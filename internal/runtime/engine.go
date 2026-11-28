@@ -32,6 +32,7 @@ import (
 	xproxy "golang.org/x/net/proxy"
 
 	"github.com/colabhive/colabhive/internal/models"
+	"github.com/colabhive/colabhive/internal/sshtunnel"
 )
 
 var (
@@ -59,9 +60,11 @@ type Options struct {
 	FallbackAssignTimeout  time.Duration
 	WSPreAcceptRetryDelay  time.Duration
 	WSProbeTimeout         time.Duration
+	DataDir                string
 	ArtifactsDir           string
 	DisableBackgroundLoops bool
 	HTTPClientFactory      func(proxyURL string) (*http.Client, *websocket.Dialer, error)
+	BlockPrivateLANSSH     bool
 }
 
 type sessionMemState struct {
@@ -75,6 +78,7 @@ type sessionMemState struct {
 	workerLog      strings.Builder
 	lastLogFile    string
 	lastLogByteLen int
+	activeExecs    int
 }
 
 // Engine implements models.RuntimeEngine depending solely on models interfaces.
@@ -85,17 +89,34 @@ type Engine struct {
 	hub  models.EventHub
 	opts Options
 
-	mu          sync.RWMutex
-	memState    map[string]*sessionMemState
-	sessMu      sync.Mutex
-	sessLocks   map[string]*sync.Mutex
-	inFlightMu   sync.Mutex
-	inFlightEps  map[string]map[string]bool
-	inFlightProv map[string]int
-	drainingAccs map[string]int
-	expMu       sync.Mutex
-	syncMu      sync.Mutex
-	localAcctMu sync.Mutex
+	mu               sync.RWMutex
+	memState         map[string]*sessionMemState
+	sshMu            sync.RWMutex
+	sshClients       map[string]*sshtunnel.Client
+	sshHostKeyFPs    map[string]string
+	sshHostPool      *sshtunnel.HostConnManager
+	sshAccProvMu     sync.Mutex
+	sshAccLocks      map[string]*sync.Mutex
+	sessMu           sync.Mutex
+	sessLocks        map[string]*sync.Mutex
+	drainMu          sync.Mutex
+	drainOwners      map[string]drainOwner
+	inFlightMu       sync.Mutex
+	inFlightEps      map[string]map[string]bool
+	inFlightProv     map[string]int
+	drainingAccs     map[string]int
+	expMu            sync.Mutex
+	syncMu           sync.Mutex
+	syncAsyncMu      sync.Mutex
+	syncAsyncRunning bool
+	syncAsyncPending bool
+	localAcctMu      sync.Mutex
+	warmPoolMu       sync.Mutex
+	warmClaiming     map[string]bool
+	warmQuarantine   map[string]time.Time
+	grabMu           sync.Mutex
+	grabPersistMu    sync.Mutex
+	grabQueue        *gpuGrabQueue
 
 	bgMu     sync.Mutex
 	bgClosed bool
@@ -162,18 +183,22 @@ func NewConcreteEngine(
 
 	ctx, cancel := context.WithCancel(context.Background())
 	eng := &Engine{
-		st:          st,
-		pool:        pool,
-		rtr:         rtr,
-		hub:         hub,
-		opts:        opts,
-		memState:     make(map[string]*sessionMemState),
-		sessLocks:    make(map[string]*sync.Mutex),
-		inFlightEps:  make(map[string]map[string]bool),
-		inFlightProv: make(map[string]int),
-		drainingAccs: make(map[string]int),
-		bgCtx:       ctx,
-		bgCancel:    cancel,
+		st:            st,
+		pool:          pool,
+		rtr:           rtr,
+		hub:           hub,
+		opts:          opts,
+		memState:      make(map[string]*sessionMemState),
+		sshClients:    make(map[string]*sshtunnel.Client),
+		sshHostKeyFPs: make(map[string]string),
+		sshHostPool:   sshtunnel.NewHostConnManager(),
+		sshAccLocks:   make(map[string]*sync.Mutex),
+		sessLocks:     make(map[string]*sync.Mutex),
+		inFlightEps:   make(map[string]map[string]bool),
+		inFlightProv:  make(map[string]int),
+		drainingAccs:  make(map[string]int),
+		bgCtx:         ctx,
+		bgCancel:      cancel,
 	}
 
 	if drainerSetter, ok := pool.(interface {
@@ -181,6 +206,8 @@ func NewConcreteEngine(
 	}); ok {
 		drainerSetter.SetSessionDrainer(eng.StopManagedSessionsForAccount)
 	}
+
+	eng.loadPersistedGrabQueue()
 
 	if !opts.DisableBackgroundLoops {
 		eng.startBackgroundLoops()
@@ -196,28 +223,56 @@ func (e *Engine) Close() error {
 		e.bgCancel()
 	}
 	e.bgMu.Unlock()
+	e.closeGrabQueue()
 	e.bgWg.Wait()
+	e.closeAllSSHClients()
+	if e.sshHostPool != nil {
+		e.sshHostPool.CloseAll()
+	}
 	return nil
 }
 
-// TriggerSyncAsync schedules a non-blocking SyncRemoteAssignments pass tracked by Engine's lifecycle WaitGroup.
+// TriggerSyncAsync schedules a coalesced non-blocking SyncRemoteAssignments pass tracked by Engine's
+// lifecycle WaitGroup so bursts of events collapse into at most one in-flight + one pending follow-up sync.
 func (e *Engine) TriggerSyncAsync() {
 	if e.opts.DemoMode {
+		return
+	}
+	e.syncAsyncMu.Lock()
+	if e.syncAsyncRunning {
+		e.syncAsyncPending = true
+		e.syncAsyncMu.Unlock()
 		return
 	}
 	e.bgMu.Lock()
 	if e.bgClosed || e.bgCtx == nil || e.bgCtx.Err() != nil {
 		e.bgMu.Unlock()
+		e.syncAsyncMu.Unlock()
 		return
 	}
+	e.syncAsyncRunning = true
+	e.syncAsyncPending = false
 	e.bgWg.Add(1)
 	e.bgMu.Unlock()
+	e.syncAsyncMu.Unlock()
 
 	go func() {
 		defer e.bgWg.Done()
-		syncCtx, cancel := context.WithTimeout(e.bgCtx, 15*time.Second)
-		defer cancel()
-		_, _ = e.SyncRemoteAssignments(syncCtx)
+		for {
+			syncCtx, cancel := context.WithTimeout(e.bgCtx, 15*time.Second)
+			_, _ = e.SyncRemoteAssignments(syncCtx)
+			cancel()
+
+			e.syncAsyncMu.Lock()
+			if !e.syncAsyncPending || e.bgCtx.Err() != nil {
+				e.syncAsyncRunning = false
+				e.syncAsyncPending = false
+				e.syncAsyncMu.Unlock()
+				return
+			}
+			e.syncAsyncPending = false
+			e.syncAsyncMu.Unlock()
+		}
 	}()
 }
 
@@ -290,7 +345,6 @@ func (e *Engine) ArtifactPath(sessionID string, filename string) (string, error)
 
 func (e *Engine) getOrCreateMemState(sessionID string, initialToken string) *sessionMemState {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	st, ok := e.memState[sessionID]
 	if !ok {
 		st = &sessionMemState{
@@ -298,8 +352,19 @@ func (e *Engine) getOrCreateMemState(sessionID string, initialToken string) *ses
 			virtualFiles: defaultDemoFiles(),
 		}
 		e.memState[sessionID] = st
-	} else if initialToken != "" && st.proxyToken == "" {
-		st.proxyToken = initialToken
+		e.mu.Unlock()
+		return st
+	}
+	e.mu.Unlock()
+
+	// Synchronize proxyToken reads/writes exclusively under st.mu so concurrent sync/refresh
+	// writers never race with getOrCreateMemState (R17).
+	if initialToken != "" {
+		st.mu.Lock()
+		if st.proxyToken == "" {
+			st.proxyToken = initialToken
+		}
+		st.mu.Unlock()
 	}
 	return st
 }
@@ -311,6 +376,18 @@ func (e *Engine) deleteMemState(sessionID string) {
 	e.mu.Lock()
 	delete(e.memState, sessionID)
 	e.mu.Unlock()
+}
+
+func (e *Engine) sessionHasActiveExecutions(sessionID string) bool {
+	e.mu.RLock()
+	mem := e.memState[sessionID]
+	e.mu.RUnlock()
+	if mem == nil {
+		return false
+	}
+	mem.mu.Lock()
+	defer mem.mu.Unlock()
+	return mem.activeExecs > 0
 }
 
 func (e *Engine) sessionMutex(sessionID string) *sync.Mutex {
@@ -336,9 +413,14 @@ func (e *Engine) deleteSessionMutex(sessionID string) {
 	e.sessMu.Unlock()
 }
 
+type sessionCASStore interface {
+	SaveSessionCAS(ctx context.Context, sess *models.RuntimeSession, prevUpdatedAt time.Time, allowTerminalOverwrite bool) error
+}
+
 // mutateSessionState serializes mutations per sessionID, reloads the latest persisted RuntimeSession
-// from SQLite before applying mutate, and refuses to resurrect terminal STOPPED/LOST sessions
-// when allowTerminalOverwrite is false.
+// from SQLite before applying mutate, fails closed on store read errors, enforces cross-process
+// optimistic CAS via SaveSessionCAS (retrying up to 4 times on concurrent version conflicts), and
+// refuses to resurrect terminal STOPPED/LOST sessions when allowTerminalOverwrite is false.
 func (e *Engine) mutateSessionState(
 	ctx context.Context,
 	fallback *models.RuntimeSession,
@@ -352,27 +434,51 @@ func (e *Engine) mutateSessionState(
 	mu.Lock()
 	defer mu.Unlock()
 
-	cur := fallback
-	if e.st != nil {
-		fresh, err := e.st.GetSession(ctx, fallback.ID)
-		if err == nil && fresh != nil {
-			cur = fresh
-		} else if errors.Is(err, sql.ErrNoRows) {
-			return fallback, err
-		}
-	}
+	casStore, hasCAS := e.st.(sessionCASStore)
 
-	if !allowTerminalOverwrite && (cur.Status == models.SessionStopped || cur.Status == models.SessionLost) {
+	const maxCASRetries = 4
+	for attempt := 0; attempt < maxCASRetries; attempt++ {
+		cur := fallback
+		var prevUpdatedAt time.Time
+		if e.st != nil {
+			fresh, err := e.st.GetSession(ctx, fallback.ID)
+			if err != nil {
+				return fallback, err
+			}
+			if fresh == nil {
+				return fallback, sql.ErrNoRows
+			}
+			cur = fresh
+			prevUpdatedAt = fresh.UpdatedAt
+		}
+
+		if !allowTerminalOverwrite && (cur.Status == models.SessionStopped || cur.Status == models.SessionLost) {
+			*fallback = *cur
+			return cur, nil
+		}
+
+		changed := mutate(cur)
+		if !changed || e.st == nil {
+			*fallback = *cur
+			return cur, nil
+		}
+
+		var saveErr error
+		if hasCAS && !prevUpdatedAt.IsZero() {
+			saveErr = casStore.SaveSessionCAS(ctx, cur, prevUpdatedAt, allowTerminalOverwrite)
+			if saveErr != nil && strings.Contains(strings.ToLower(saveErr.Error()), "version conflict") && attempt+1 < maxCASRetries {
+				continue
+			}
+		} else {
+			saveErr = e.st.SaveSession(ctx, cur)
+		}
+		if saveErr != nil {
+			return cur, saveErr
+		}
 		*fallback = *cur
 		return cur, nil
 	}
-
-	var saveErr error
-	if mutate(cur) && e.st != nil {
-		saveErr = e.st.SaveSession(ctx, cur)
-	}
-	*fallback = *cur
-	return cur, saveErr
+	return fallback, errors.New("runtime: session state update conflicted after retries")
 }
 
 func (e *Engine) beginAccountProvision(accountID string) error {
@@ -638,8 +744,45 @@ type httpStatusError struct {
 	Body       string
 }
 
+func sanitizeHTTPStatusBody(statusCode int, raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	lower := strings.ToLower(trimmed)
+	looksHTML := strings.Contains(lower, "<!doctype html") ||
+		strings.Contains(lower, "<html") ||
+		strings.Contains(lower, "<style>") ||
+		strings.Contains(lower, "</style>") ||
+		strings.Contains(lower, "www.google.com/images/errors/robot.png") ||
+		strings.Contains(lower, "<ins>that’s an error.") ||
+		strings.Contains(lower, "<ins>that's an error.")
+	if looksHTML {
+		title := ""
+		if start := strings.Index(lower, "<title>"); start >= 0 {
+			rest := trimmed[start+len("<title>"):]
+			if end := strings.Index(strings.ToLower(rest), "</title>"); end > 0 {
+				title = strings.TrimSpace(rest[:end])
+			}
+		}
+		if title != "" {
+			return fmt.Sprintf("%s (HTML error page omitted, %d bytes)", title, len(trimmed))
+		}
+		return fmt.Sprintf("HTTP %d upstream HTML error page omitted (%d bytes)", statusCode, len(trimmed))
+	}
+	collapsed := strings.Join(strings.Fields(trimmed), " ")
+	if len(collapsed) > 360 {
+		return collapsed[:357] + "..."
+	}
+	return collapsed
+}
+
 func (e *httpStatusError) Error() string {
-	return fmt.Sprintf("colab backend HTTP %d: %s", e.StatusCode, e.Body)
+	body := sanitizeHTTPStatusBody(e.StatusCode, e.Body)
+	if body == "" {
+		return fmt.Sprintf("colab backend HTTP %d", e.StatusCode)
+	}
+	return fmt.Sprintf("colab backend HTTP %d: %s", e.StatusCode, body)
 }
 
 type kernelBootstrapError struct {
@@ -738,6 +881,14 @@ func (e *Engine) CreateSession(ctx context.Context, req models.SessionAllocReque
 		}
 	}
 
+	// Zero-wait Scarce Flagship GPU Warm Pool handoff: claim an active warm Colab G4/H100/A100
+	// matching exact tier, account/contributor constraints, and tenant APIKeyID/limits BEFORE calling Google AssignRuntime.
+	if claimed, ok, claimErr := e.tryClaimWarmPoolSession(ctx, req, requestedAcc, sessName); claimErr != nil {
+		return nil, claimErr
+	} else if ok {
+		return claimed, nil
+	}
+
 	numAccounts := e.countEnabledAccounts(ctx)
 	if numAccounts < 1 {
 		numAccounts = 1
@@ -772,6 +923,7 @@ func (e *Engine) CreateSession(ctx context.Context, req models.SessionAllocReque
 
 	var lastErr error
 	triedPairs := make(map[string]bool)
+	slowAttempts := 0
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if ctx.Err() != nil {
@@ -808,16 +960,26 @@ func (e *Engine) CreateSession(ctx context.Context, req models.SessionAllocReque
 				if acctTag == "" {
 					acctTag = acc.ID
 				}
-				probeHintZh := ""
-				if fastFallbackProbe {
-					probeHintZh = "，若无库存将自动换档"
+				prov := acc.EffectiveProvider()
+				if isExternalProvider(prov) {
+					req.OnProgress(
+						fmt.Sprintf("Provisioning %s GPU on %s (%s)...", assignedTier, prov, acctTag),
+						fmt.Sprintf("正在向 %s 申请 %s 显卡（节点 %s）...", prov, assignedTier, acctTag),
+					)
+				} else {
+					probeHintZh := ""
+					if fastFallbackProbe {
+						probeHintZh = "，若无库存将自动换档"
+					}
+					req.OnProgress(
+						fmt.Sprintf("Requesting %s GPU on %s (attempt %d)...", assignedTier, acctTag, attempt+1),
+						fmt.Sprintf("正在向 Google Colab 申请 %s 显卡（账号 %s · 第 %d 次探测%s）...", assignedTier, acctTag, attempt+1, probeHintZh),
+					)
 				}
-				req.OnProgress(
-					fmt.Sprintf("Requesting %s GPU on %s (attempt %d)...", assignedTier, acctTag, attempt+1),
-					fmt.Sprintf("正在向 Google Colab 申请 %s 显卡（账号 %s · 第 %d 次探测%s）...", assignedTier, acctTag, attempt+1, probeHintZh),
-				)
 			}
+			provStart := time.Now()
 			sess, provErr := e.provisionOnAccount(ctx, acc, assignedTier, requestedAcc, sessName, req, fastFallbackProbe)
+			provDur := time.Since(provStart)
 			if provErr == nil {
 				retSess = sess
 				stopLoop = true
@@ -850,6 +1012,13 @@ func (e *Engine) CreateSession(ctx context.Context, req models.SessionAllocReque
 			}
 			lastErr = provErr
 			e.classifyAndRecordProvisionFailure(ctx, acc, assignedTier, pairKey, provErr, &req)
+			if req.MaxSlowAttempts > 0 && isSlowCapacityProbeFailure(provErr, provDur) {
+				slowAttempts++
+				if slowAttempts >= req.MaxSlowAttempts {
+					stopLoop = true
+					return
+				}
+			}
 		}()
 
 		if retSess != nil {
@@ -914,7 +1083,7 @@ func (e *Engine) classifyAndRecordProvisionFailure(
 			return
 
 		case stErr.StatusCode == http.StatusTooManyRequests:
-			e.markAccountHealthSafe(ctx, acc.ID, models.HealthCooldownRateLimit, fmt.Sprintf("HTTP 429 rate limited: %s", stErr.Body), 5*time.Minute)
+			e.markAccountHealthSafe(ctx, acc.ID, models.HealthCooldownRateLimit, fmt.Sprintf("HTTP 429 rate limited: %s", sanitizeHTTPStatusBody(stErr.StatusCode, stErr.Body)), 5*time.Minute)
 			req.ExcludedAccountIDs = appendUniqueStr(req.ExcludedAccountIDs, acc.ID)
 			return
 
@@ -928,7 +1097,14 @@ func (e *Engine) classifyAndRecordProvisionFailure(
 			req.ExcludedAccountTiers = appendUniqueStr(req.ExcludedAccountTiers, pairKey)
 			return
 
-		default: // 500, 502, 503, 504, 404, 409, etc.
+		case stErr.StatusCode == http.StatusServiceUnavailable:
+			// Colab A100/G4/H100 503 stockouts flicker open & closed within seconds; a 45s per-account
+			// cooldown prevents hammering any single account while recovering 2x faster than a 90s lockout.
+			e.markGPUEntitlementSafe(ctx, acc.ID, assignedTier, models.EntitlementCooldown, fmt.Sprintf("HTTP %d transient capacity/backend error", stErr.StatusCode), 45*time.Second)
+			req.ExcludedAccountTiers = appendUniqueStr(req.ExcludedAccountTiers, pairKey)
+			return
+
+		default: // 500, 502, 504, 404, 409, etc.
 			e.markGPUEntitlementSafe(ctx, acc.ID, assignedTier, models.EntitlementCooldown, fmt.Sprintf("HTTP %d transient capacity/backend error", stErr.StatusCode), 2*time.Minute)
 			req.ExcludedAccountTiers = appendUniqueStr(req.ExcludedAccountTiers, pairKey)
 			return
@@ -961,6 +1137,27 @@ func (e *Engine) classifyAndRecordProvisionFailure(
 	// 5. Fallback for malformed wire payloads / missing XSRF token -> 2m tier cooldown + exclude acc:tier.
 	e.markGPUEntitlementSafe(ctx, acc.ID, assignedTier, models.EntitlementCooldown, provErr.Error(), 2*time.Minute)
 	req.ExcludedAccountTiers = appendUniqueStr(req.ExcludedAccountTiers, pairKey)
+}
+
+func isSlowCapacityProbeFailure(err error, dur time.Duration) bool {
+	if err == nil {
+		return false
+	}
+	var capTimeoutErr *assignCapacityTimeoutError
+	if errors.As(err, &capTimeoutErr) {
+		return true
+	}
+	var stErr *httpStatusError
+	if errors.As(err, &stErr) {
+		if stErr.StatusCode == http.StatusServiceUnavailable {
+			return true
+		}
+		// Fast deterministic rejections (400/401/403/412/429) should immediately skip to the next account.
+		if stErr.StatusCode < 500 {
+			return false
+		}
+	}
+	return dur >= 5*time.Second
 }
 
 func isAuthFailureErr(err error) bool {
@@ -1090,15 +1287,79 @@ func (e *Engine) selectCandidate(ctx context.Context, req models.SessionAllocReq
 	for _, p := range req.ExcludedAccountTiers {
 		excludedPairs[strings.TrimSpace(p)] = true
 	}
+	matchAccount := func(accs []*models.Account) (*models.Account, bool) {
+		wantProv := models.ProviderType("")
+		if strings.TrimSpace(string(req.Provider)) != "" {
+			wantProv = models.NormalizeProviderType(string(req.Provider))
+		}
+		sel := strings.TrimSpace(req.AccountSelector)
+		matchesSelector := func(a *models.Account) bool {
+			if sel == "" {
+				return true
+			}
+			lowSel := strings.ToLower(sel)
+			if strings.HasPrefix(lowSel, "id:") {
+				return a.ID == strings.TrimSpace(sel[3:])
+			}
+			if strings.HasPrefix(lowSel, "tag:") {
+				wantTag := strings.TrimSpace(sel[4:])
+				for _, t := range a.Tags {
+					if strings.EqualFold(strings.TrimSpace(t), wantTag) {
+						return true
+					}
+				}
+				return false
+			}
+			return a.ID == sel || strings.EqualFold(a.Email, sel) || strings.EqualFold(a.Alias, sel)
+		}
+		eligible := func(a *models.Account) bool {
+			if a == nil || !a.Enabled || !a.Health.IsSchedulable() {
+				return false
+			}
+			if excluded[a.ID] || excludedPairs[a.ID+":"+string(req.Accelerator)] {
+				return false
+			}
+			if !matchesSelector(a) {
+				return false
+			}
+			if wantProv != "" && a.EffectiveProvider() != wantProv {
+				return false
+			}
+			return true
+		}
+		// Prefer Colab first unless caller explicitly requested a provider, pinned an account, or fell back.
+		if wantProv == "" && sel == "" {
+			for _, a := range accs {
+				if eligible(a) && a.EffectiveProvider() == models.ProviderColab {
+					return a, true
+				}
+			}
+			if req.AllowExternalFallback {
+				for _, p := range []models.ProviderType{models.ProviderSSH} {
+					for _, a := range accs {
+						if eligible(a) && a.EffectiveProvider() == p {
+							return a, true
+						}
+					}
+				}
+			}
+			return nil, false
+		}
+		for _, a := range accs {
+			if eligible(a) {
+				return a, true
+			}
+		}
+		return nil, false
+	}
+
 	if e.pool != nil {
 		accs, err := e.pool.ListAccounts(ctx)
 		if err != nil {
 			return nil, "", err
 		}
-		for _, a := range accs {
-			if a != nil && a.Enabled && a.Health.IsSchedulable() && !excluded[a.ID] && !excludedPairs[a.ID+":"+string(req.Accelerator)] {
-				return a, req.Accelerator, nil
-			}
+		if a, ok := matchAccount(accs); ok {
+			return a, req.Accelerator, nil
 		}
 	}
 	if e.st != nil {
@@ -1106,10 +1367,8 @@ func (e *Engine) selectCandidate(ctx context.Context, req models.SessionAllocReq
 		if err != nil {
 			return nil, "", err
 		}
-		for _, a := range accs {
-			if a != nil && a.Enabled && a.Health.IsSchedulable() && !excluded[a.ID] && !excludedPairs[a.ID+":"+string(req.Accelerator)] {
-				return a, req.Accelerator, nil
-			}
+		if a, ok := matchAccount(accs); ok {
+			return a, req.Accelerator, nil
 		}
 	}
 	if e.opts.DemoMode {
@@ -1147,6 +1406,10 @@ func (e *Engine) provisionOnAccount(
 
 	if e.isDemoSession(acc, nil) {
 		return e.provisionDemoSession(ctx, acc, tier, requestedTier, shape, spec, sessName, nbh, req)
+	}
+
+	if prov := acc.EffectiveProvider(); isExternalProvider(prov) {
+		return e.provisionExternalSession(ctx, acc, prov, tier, requestedTier, shape, spec, sessName, req)
 	}
 
 	if err := e.beginAccountProvision(acc.ID); err != nil {
@@ -1217,12 +1480,25 @@ func (e *Engine) provisionOnAccount(
 
 		if postErr != nil {
 			if ctx.Err() != nil {
+				// Parent context was cancelled/timed out AFTER POST /tun/m/assign was dispatched!
+				// Reconcile once on the same `nbh` using a short detached context; if Google actually
+				// committed an endpoint right at the cancel boundary, immediately unassign it so no
+				// orphan billing VM leaks (R07).
+				go func(accID, aURL, aTok string, hc *http.Client) {
+					recCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					recon, rErr := e.doColabAssignStep(recCtx, hc, http.MethodGet, aURL, aTok, "")
+					if rErr == nil && recon != nil && strings.TrimSpace(recon.Endpoint) != "" {
+						_ = e.unassignEndpoint(recCtx, hc, aTok, strings.TrimSpace(recon.Endpoint))
+					}
+				}(acc.ID, assignURL, accessToken, httpClient)
 				return nil, ctx.Err()
 			}
-			// On 502/503/504 or probe timeout, reconcile ONCE with a fast GET using the exact same `nbh`
-			// so a VM that finished committing right at the boundary is adopted instead of double-billed!
+			// On network/timeout errors or 502/504 gateway ambiguity, reconcile ONCE with a fast GET using
+			// the exact same `nbh` so a VM that finished committing right at the boundary is adopted
+			// instead of double-billed. Skip on explicit HTTP 503 where Google explicitly rejected assign.
 			var stErr *httpStatusError
-			if !errors.As(postErr, &stErr) || stErr.StatusCode >= 500 {
+			if !errors.As(postErr, &stErr) || stErr.StatusCode == http.StatusBadGateway || stErr.StatusCode == http.StatusGatewayTimeout {
 				reconTimeout := 8 * time.Second
 				if !fastFallbackProbe {
 					reconTimeout = 12 * time.Second
@@ -1376,6 +1652,10 @@ func (e *Engine) persistNewSessionAndBind(
 	sess *models.RuntimeSession,
 	req models.SessionAllocRequest,
 ) error {
+	if holder := DeriveLeaseHolder(req.LeaseHolder, req.CallerName, req.StickyKey); holder != "" {
+		now := warmPoolNow()
+		setNewSessionLease(sess, holder, req.LeaseTask, serviceAwareLeaseTTL(holder, time.Duration(req.LeaseTTLMin)*time.Minute), now)
+	}
 	if e.st != nil {
 		if acc != nil && acc.ID != "" {
 			if freshAcc := e.lookupAccountBestEffort(ctx, acc.ID); freshAcc == nil ||
@@ -1397,8 +1677,14 @@ func (e *Engine) persistNewSessionAndBind(
 				}
 			}
 		}
-		if err := e.st.SaveSession(ctx, sess); err != nil {
-			return err
+		var saveErr error
+		if ledger, ok := e.st.(atomicSSHSessionStore); ok && sess.Provider == models.ProviderSSH {
+			saveErr = ledger.SaveSSHSessionWithReservations(ctx, sess)
+		} else {
+			saveErr = e.st.SaveSession(ctx, sess)
+		}
+		if saveErr != nil {
+			return saveErr
 		}
 		e.syncAccountSessionRollup(ctx, acc.ID, time.Now().UTC())
 	}
@@ -1569,7 +1855,7 @@ func (e *Engine) GetSession(ctx context.Context, idOrName string) (*models.Runti
 	}
 	sess, err := e.st.GetSession(ctx, key)
 	if err == nil && sess != nil {
-		sess.UptimeSec = computeUptimeSec(sess)
+		e.enrichSessionLifetime(ctx, sess)
 		return sess, nil
 	}
 	if err != nil && !isStoreRowNotFound(err) {
@@ -1578,7 +1864,7 @@ func (e *Engine) GetSession(ctx context.Context, idOrName string) (*models.Runti
 
 	sess, err = e.st.GetSessionByName(ctx, key)
 	if err == nil && sess != nil {
-		sess.UptimeSec = computeUptimeSec(sess)
+		e.enrichSessionLifetime(ctx, sess)
 		return sess, nil
 	}
 	if err != nil && !isStoreRowNotFound(err) {
@@ -1591,11 +1877,35 @@ func (e *Engine) GetSession(ctx context.Context, idOrName string) (*models.Runti
 	}
 	for _, item := range all {
 		if item != nil && (item.Endpoint == key || strings.EqualFold(item.Name, key)) {
-			item.UptimeSec = computeUptimeSec(item)
+			e.enrichSessionLifetime(ctx, item)
 			return item, nil
 		}
 	}
 	return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, key)
+}
+
+type filteredSessionLister interface {
+	ListSessionsFiltered(ctx context.Context, filter models.SessionFilter) ([]*models.RuntimeSession, error)
+}
+
+func (e *Engine) listAccountsByIDBestEffort(ctx context.Context) map[string]*models.Account {
+	var accs []*models.Account
+	if e.pool != nil {
+		accs, _ = e.pool.ListAccounts(ctx)
+	}
+	if len(accs) == 0 && e.st != nil {
+		accs, _ = e.st.ListAccounts(ctx)
+	}
+	if len(accs) == 0 {
+		return nil
+	}
+	byID := make(map[string]*models.Account, len(accs))
+	for _, a := range accs {
+		if a != nil && a.ID != "" {
+			byID[a.ID] = a
+		}
+	}
+	return byID
 }
 
 // ListSessions lists runtime sessions matching filter, optionally reconciling against `/tun/m/assignments`.
@@ -1606,10 +1916,24 @@ func (e *Engine) ListSessions(ctx context.Context, filter models.SessionFilter) 
 	if filter.SyncBackend && !e.opts.DemoMode {
 		_, _ = e.SyncRemoteAssignments(ctx)
 	}
-	all, err := e.st.ListSessions(ctx)
+	var (
+		all []*models.RuntimeSession
+		err error
+	)
+	if fl, ok := e.st.(filteredSessionLister); ok {
+		all, err = fl.ListSessionsFiltered(ctx, filter)
+	} else {
+		all, err = e.st.ListSessions(ctx)
+	}
 	if err != nil {
 		return nil, err
 	}
+	// Batch-load accounts once instead of issuing N+1 GetAccount SQLite lookups per session row.
+	var accountsByID map[string]*models.Account
+	if len(all) > 0 {
+		accountsByID = e.listAccountsByIDBestEffort(ctx)
+	}
+	now := warmPoolNow()
 	out := make([]*models.RuntimeSession, 0, len(all))
 	for _, s := range all {
 		if s == nil {
@@ -1624,7 +1948,11 @@ func (e *Engine) ListSessions(ctx context.Context, filter models.SessionFilter) 
 		if filter.ActiveOnly && (s.Status == models.SessionStopped || s.Status == models.SessionLost) {
 			continue
 		}
-		s.UptimeSec = computeUptimeSec(s)
+		var acc *models.Account
+		if accountsByID != nil && strings.TrimSpace(s.AccountID) != "" {
+			acc = accountsByID[s.AccountID]
+		}
+		PopulateSessionLifetime(s, acc, now)
 		out = append(out, s)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -1633,32 +1961,39 @@ func (e *Engine) ListSessions(ctx context.Context, filter models.SessionFilter) 
 	return out, nil
 }
 
-// StopManagedSessionsForAccount unassigns all active non-AdoptedExternal sessions (plus any in-flight
-// provisioning endpoints) belonging to accountID.
-// Wired into pool.Service.SetSessionDrainer so contributor revocation and account deletion never leak live VMs.
-func (e *Engine) StopManagedSessionsForAccount(ctx context.Context, accountID string) error {
+func (e *Engine) BeginAccountMaintenance(accountID string) func() {
 	targetAcc := strings.TrimSpace(accountID)
-	if targetAcc == "" || e.st == nil {
-		return nil
+	if targetAcc == "" {
+		return func() {}
 	}
-
-	// Block new `beginAccountProvision` calls on targetAcc and wait for any in-flight `provisionOnAccount`
-	// (including its rollback `unassignEndpoint` defer!) to complete before draining persisted sessions!
 	e.inFlightMu.Lock()
 	if e.drainingAccs == nil {
 		e.drainingAccs = make(map[string]int)
 	}
 	e.drainingAccs[targetAcc]++
 	e.inFlightMu.Unlock()
-	defer func() {
-		e.inFlightMu.Lock()
-		if e.drainingAccs[targetAcc] <= 1 {
-			delete(e.drainingAccs, targetAcc)
-		} else {
-			e.drainingAccs[targetAcc]--
-		}
-		e.inFlightMu.Unlock()
-	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			e.inFlightMu.Lock()
+			if e.drainingAccs[targetAcc] <= 1 {
+				delete(e.drainingAccs, targetAcc)
+			} else {
+				e.drainingAccs[targetAcc]--
+			}
+			e.inFlightMu.Unlock()
+		})
+	}
+}
+
+// StopManagedSessionsForAccount unassigns active managed sessions and waits for in-flight provisioners.
+func (e *Engine) StopManagedSessionsForAccount(ctx context.Context, accountID string) error {
+	targetAcc := strings.TrimSpace(accountID)
+	if targetAcc == "" || e.st == nil {
+		return nil
+	}
+	release := e.BeginAccountMaintenance(targetAcc)
+	defer release()
 
 	waitDeadline := time.Now().Add(20 * time.Second)
 	for {
@@ -1692,7 +2027,7 @@ func (e *Engine) StopManagedSessionsForAccount(ctx context.Context, accountID st
 				e.deleteMemState(sess.ID)
 				continue
 			}
-			if sErr := e.StopSession(ctx, sess.ID); sErr != nil && firstErr == nil {
+			if sErr := e.ForceDestroySession(ctx, sess.ID); sErr != nil && firstErr == nil {
 				firstErr = sErr
 			}
 		}
@@ -1747,11 +2082,98 @@ func (e *Engine) StopManagedSessionsForAccount(ctx context.Context, accountID st
 	return firstErr
 }
 
-// StopSession performs the zero-leak teardown sequence:
-// (a) best-effort DELETE /api/kernels/{id},
-// (b) 2-step XSRF GET + POST /tun/m/unassign/{endpoint} (verifying HTTP 2xx or 404),
-// (c) unbinds sticky routing, cleans in-memory state, & records saved idle-waste CUs.
+// StopSession stops a runtime session. By default it tears down immediately via ForceDestroySession.
+// When RouterPolicy.WarmPoolScarceGPUs is enabled and the session is a scarce Google Colab flagship GPU
+// (G4, H100, A100) not already parked in the warm pool, StopSession parks it in the warm pool via
+// ReleaseToWarmPool (falling back to ForceDestroySession if cleanup/restart fails).
+// Paid RunPod/Vast.ai instances and SSH sessions ALWAYS terminate immediately via ForceDestroySession.
 func (e *Engine) StopSession(ctx context.Context, idOrName string) error {
+	target := strings.TrimSpace(idOrName)
+	if target == "" {
+		return ErrSessionNotFound
+	}
+	sess, err := e.GetSession(ctx, target)
+	if err != nil {
+		return err
+	}
+	if sess.Status == models.SessionStopped {
+		e.closeAndDeleteSSHClient(sess.ID)
+		e.deleteMemState(sess.ID)
+		return nil
+	}
+	acc := e.lookupAccountBestEffort(ctx, sess.AccountID)
+	if e.shouldParkInWarmPoolOnStop(ctx, sess, acc) {
+		if _, wErr := e.ReleaseToWarmPool(ctx, sess.ID, 0); wErr == nil {
+			return nil
+		}
+	}
+	return e.ForceDestroySession(ctx, idOrName)
+}
+
+func (e *Engine) StopSessionIfLease(ctx context.Context, idOrName, expectedLeaseID string) error {
+	if expectedLeaseID == "" {
+		return e.StopSession(ctx, idOrName)
+	}
+	sess, err := e.GetSession(ctx, idOrName)
+	if err != nil {
+		return err
+	}
+	opID, err := e.beginSessionDrain(ctx, sess, expectedLeaseID, false, models.TerminationUserStopped, nil)
+	if err != nil || opID == "" {
+		return err
+	}
+	defer e.endSessionDrain(sess.ID, opID)
+	acc := e.lookupAccountBestEffort(ctx, sess.AccountID)
+	if e.shouldParkInWarmPoolOnStop(ctx, sess, acc) {
+		if _, err := e.releaseToWarmPoolInternal(ctx, sess.ID, 0, true, opID); err == nil {
+			return nil
+		}
+	}
+	return e.destroyDrainingSession(ctx, sess, models.TerminationUserStopped, "", nil)
+}
+
+func (e *Engine) ForceDestroySessionIfLease(ctx context.Context, idOrName, expectedLeaseID string) error {
+	if expectedLeaseID == "" {
+		return e.ForceDestroySession(ctx, idOrName)
+	}
+	sess, err := e.GetSession(ctx, idOrName)
+	if err != nil {
+		return err
+	}
+	opID, err := e.beginSessionDrain(ctx, sess, expectedLeaseID, false, models.TerminationUserStopped, nil)
+	if err != nil || opID == "" {
+		return err
+	}
+	defer e.endSessionDrain(sess.ID, opID)
+	return e.destroyDrainingSession(ctx, sess, models.TerminationUserStopped, "", nil)
+}
+
+// ForceDestroySession performs the immediate zero-leak teardown sequence (NEVER parks in warm pool):
+// (a) best-effort DELETE /api/kernels/{id},
+// (b) 2-step XSRF GET + POST /tun/m/unassign/{endpoint} (verifying HTTP 2xx or 404) or TerminatePod/DestroyInstance,
+// (c) unbinds sticky routing, cleans in-memory state, & records saved idle-waste CUs.
+func (e *Engine) ForceDestroySession(ctx context.Context, idOrName string) error {
+	return e.ForceDestroySessionWithReason(ctx, idOrName, models.TerminationUserStopped, "")
+}
+
+// ForceDestroySessionWithReason immediately tears down a session (never parking in warm pool)
+// and stamps TerminationReason (preserving an existing reason such as WARM_POOL_TTL if already set).
+func (e *Engine) ForceDestroySessionWithReason(ctx context.Context, idOrName string, reason models.TerminationReason, statusMsg string) error {
+	return e.forceDestroySession(ctx, idOrName, reason, statusMsg, false, false)
+}
+
+// ForceDestroySessionUnverified performs an explicit operator force-stop: if a remote SSH node is
+// unreachable or fails cleanup verification, it abandons local reservations and marks the session STOPPED
+// with an explicit warning so dead/decommissioned SSH hosts never remain stuck in DRAINING forever.
+func (e *Engine) ForceDestroySessionUnverified(ctx context.Context, idOrName string) error {
+	return e.forceDestroySession(ctx, idOrName, models.TerminationUserStopped, "", false, true)
+}
+
+func (e *Engine) ForceDestroyIfDraining(ctx context.Context, id string) error {
+	return e.forceDestroySession(ctx, id, models.TerminationUserStopped, "", true, false)
+}
+
+func (e *Engine) forceDestroySession(ctx context.Context, idOrName string, reason models.TerminationReason, statusMsg string, onlyDraining bool, allowUnverifiedExternal bool) error {
 	target := strings.TrimSpace(idOrName)
 	if target == "" {
 		return ErrSessionNotFound
@@ -1763,18 +2185,48 @@ func (e *Engine) StopSession(ctx context.Context, idOrName string) error {
 	if sess.AdoptedExternal && target != sess.ID && target != sess.Name && target != sess.Endpoint {
 		return fmt.Errorf("refusing to stop external Colab runtime %q (%s) without exact session ID, name, or endpoint", sess.Name, sess.ID)
 	}
-	if sess.Status == models.SessionStopped {
-		e.deleteMemState(sess.ID)
-		return nil
+	opID, err := e.beginSessionDrain(ctx, sess, "", onlyDraining, reason, nil)
+	if err != nil || opID == "" {
+		return err
 	}
+	defer e.endSessionDrain(sess.ID, opID)
+	return e.destroyDrainingSessionWithOptions(ctx, sess, reason, statusMsg, nil, allowUnverifiedExternal)
+}
 
+func (e *Engine) destroyDrainingSession(ctx context.Context, sess *models.RuntimeSession, reason models.TerminationReason, statusMsg string, vramCleaned *bool) error {
+	return e.destroyDrainingSessionWithOptions(ctx, sess, reason, statusMsg, vramCleaned, false)
+}
+
+func (e *Engine) destroyDrainingSessionWithOptions(ctx context.Context, sess *models.RuntimeSession, reason models.TerminationReason, statusMsg string, vramCleaned *bool, allowUnverifiedExternal bool) error {
 	acc := e.lookupAccountBestEffort(ctx, sess.AccountID)
+	prov := effectiveSessionProvider(sess, acc)
+	isLegacyUnsupported := prov != "" && prov != models.ProviderColab && !isExternalProvider(prov)
+
 	mem := e.getOrCreateMemState(sess.ID, sess.ProxyToken)
 	mem.mu.Lock()
 	proxyTok := firstNonEmpty(mem.proxyToken, sess.ProxyToken)
 	mem.mu.Unlock()
 
-	if !e.isDemoSession(acc, sess) && sess.Endpoint != "" {
+	if isLegacyUnsupported {
+		// Archived legacy external provider (e.g., runpod/vastai from pre-v1.2 DB):
+		// NEVER route to Google Colab `/tun/m/unassign`! Mark locally stopped with explicit notice.
+		if statusMsg == "" {
+			statusMsg = fmt.Sprintf("Archived legacy provider %q is unmanaged locally; verify instance status directly in cloud console", prov)
+		}
+	} else if isExternalProvider(prov) && !e.isDemoSession(acc, sess) {
+		clean, extErr := e.stopExternalSessionVerified(ctx, acc, sess, prov)
+		if extErr != nil {
+			if !allowUnverifiedExternal {
+				return extErr
+			}
+			e.releaseExternalSessionUnverified(ctx, sess.ID)
+			if statusMsg == "" {
+				statusMsg = fmt.Sprintf("Force-stopped locally (remote SSH cleanup unverified: %v)", extErr)
+			}
+		} else if vramCleaned != nil {
+			*vramCleaned = clean
+		}
+	} else if !e.isDemoSession(acc, sess) && sess.Endpoint != "" {
 		accessTok, proxyURL, cErr := e.acquireCredentialsForTeardown(ctx, acc)
 		if cErr != nil {
 			return fmt.Errorf("failed to acquire credentials to unassign %s: %w", sess.Endpoint, cErr)
@@ -1793,7 +2245,7 @@ func (e *Engine) StopSession(ctx context.Context, idOrName string) error {
 
 	now := time.Now().UTC()
 	alreadyTerminal := false
-	_, _ = e.mutateSessionState(ctx, sess, true, func(cur *models.RuntimeSession) bool {
+	_, saveTermErr := e.mutateSessionState(ctx, sess, true, func(cur *models.RuntimeSession) bool {
 		if cur.Status == models.SessionStopped {
 			alreadyTerminal = true
 			return false
@@ -1801,13 +2253,34 @@ func (e *Engine) StopSession(ctx context.Context, idOrName string) error {
 		if cur.Status == models.SessionLost {
 			alreadyTerminal = true
 		}
+		cur.WarmPoolHeld = false
+		cur.WarmPoolUntil = nil
+		cur.LeaseID = ""
+		cur.LeaseHolder = ""
+		cur.LeaseTask = ""
+		cur.LeaseAcquiredAt = nil
+		cur.LeaseExpiresAt = nil
+		cur.LeaseState = ""
 		cur.Status = models.SessionStopped
+		if cur.TerminationReason == "" {
+			if reason != "" {
+				cur.TerminationReason = reason
+			} else {
+				cur.TerminationReason = models.TerminationUserStopped
+			}
+		}
+		if strings.TrimSpace(statusMsg) != "" {
+			cur.StatusMessage = strings.TrimSpace(statusMsg)
+		}
 		cur.StoppedAt = &now
 		cur.ProxyToken = ""
 		cur.UpdatedAt = now
-		cur.UptimeSec = computeUptimeSec(cur)
+		PopulateSessionLifetime(cur, acc, now)
 		return true
 	})
+	if saveTermErr != nil && !errors.Is(saveTermErr, sql.ErrNoRows) {
+		return fmt.Errorf("failed to persist terminal STOPPED state for session %s: %w", sess.ID, saveTermErr)
+	}
 
 	e.deleteMemState(sess.ID)
 
@@ -1895,7 +2368,7 @@ func (e *Engine) RestartKernel(ctx context.Context, idOrName string) error {
 	acc := e.lookupAccountBestEffort(ctx, sess.AccountID)
 	mem := e.getOrCreateMemState(sess.ID, sess.ProxyToken)
 
-	if e.isDemoSession(acc, sess) {
+	if e.isDemoSession(acc, sess) || isExternalProvider(effectiveSessionProvider(sess, acc)) {
 		mem.mu.Lock()
 		mem.execCount = 0
 		mem.mu.Unlock()
@@ -1928,7 +2401,7 @@ func (e *Engine) InterruptKernel(ctx context.Context, idOrName string) error {
 	acc := e.lookupAccountBestEffort(ctx, sess.AccountID)
 	mem := e.getOrCreateMemState(sess.ID, sess.ProxyToken)
 
-	if !e.isDemoSession(acc, sess) {
+	if !e.isDemoSession(acc, sess) && !isExternalProvider(effectiveSessionProvider(sess, acc)) {
 		proxyTok, httpClient, _, pErr := e.prepareSessionProxyClient(ctx, acc, sess, mem)
 		if pErr != nil {
 			return pErr
@@ -2521,6 +2994,11 @@ func (e *Engine) markAccountHealthSafe(
 func (e *Engine) publishEvent(evType models.WSEventType, payload any) {
 	if e.hub == nil {
 		return
+	}
+	if sess, ok := payload.(*models.RuntimeSession); ok && sess != nil {
+		copy := *sess
+		PopulateSessionLeaseState(&copy, warmPoolNow())
+		payload = &copy
 	}
 	e.hub.Publish(models.WSEvent{
 		Type:      evType,

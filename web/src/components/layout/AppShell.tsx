@@ -52,6 +52,21 @@ import {
   type WSConnectionState,
 } from '../../lib/api';
 import { IS_STATIC_DEMO_BUILD } from '../../lib/demoSiteAdapter';
+import {
+  filterSupportedPoolAccounts,
+  formatSSHGpuSummaryPill,
+  formatUSD,
+  getAccountPrimaryTitle,
+  getAccountProvider,
+  getSSHRentalExpiryStatus,
+  getSSHSlotCounts,
+  isAccountHealthCritical,
+} from '../../lib/providers';
+import { getSSHNodeDisplayState } from '../../lib/sshNodeState';
+import {
+  computeAccountCycleTotal as resolveAccountCycleCap,
+  computeAccountRemainPct,
+} from '../../lib/quota';
 import { getFriendlySessionDisplay } from '../../lib/sessionLabels';
 import {
   isStudioPinnedToSidebar,
@@ -59,6 +74,7 @@ import {
 } from '../../lib/pluginSdk';
 import { useI18n } from '../../i18n';
 import { getObservatoryHomePath, type AppSection, type ParsedRoute } from './navigation';
+import { preloadDevToolsGroup, preloadRouteSection } from '../../lib/routePreload';
 import { ShareQuotaModal } from './ShareQuotaModal';
 import { DEMO_ACCOUNTS } from './telemetryUi';
 import {
@@ -163,34 +179,22 @@ function ringToneTextColor(tone: QuotaRingTone): string {
   return 'var(--emerald-text)';
 }
 
-function resolveAccountCycleCap(acc: Account): number {
-  const tierDefault =
-    acc.subscription_tier === 'AI_ULTRA'
-      ? 2500
-      : acc.subscription_tier === 'PRO_PLUS'
-        ? 500
-        : 100;
-  return Math.max(acc.reference_cycle_cu || tierDefault, acc.paid_cu_balance || 0, 1);
-}
-
 function computeAccountPct(acc: Account): number {
-  if (acc.subscription_tier === 'FREE' && acc.paid_cu_balance <= 0) {
-    const freeCu = Math.max(0, acc.free_quota?.remaining_free_cu ?? 0);
-    return Math.max(0, Math.min(100, Math.round((freeCu / 15) * 100)));
-  }
-  const usable = acc.is_contributor ? acc.schedulable_cu : acc.paid_cu_balance;
-  const cap = resolveAccountCycleCap(acc);
-  if (cap <= 0) return 0;
-  return Math.max(0, Math.min(100, Math.round((usable / cap) * 100)));
+  return Math.round(computeAccountRemainPct(acc));
 }
 
 function deriveAccountRingTone(acc: Account, pct: number): QuotaRingTone {
-  if (
-    acc.health === 'AUTH_EXPIRED' ||
-    acc.health === 'PROXY_ERROR' ||
-    acc.health === 'QUARANTINED_DENYLIST' ||
-    pct <= 15
-  ) {
+  const prov = getAccountProvider(acc);
+  if (prov === 'ssh') {
+    return getSSHNodeDisplayState(acc, false).ringTone;
+  }
+  if (prov === 'unknown') {
+    return 'neutral';
+  }
+  if (isAccountHealthCritical(acc.health)) {
+    return 'coral';
+  }
+  if (pct <= 15) {
     return 'coral';
   }
   if (pct <= 38 || acc.expiring_soon_cu > 0) {
@@ -203,6 +207,14 @@ function deriveAccountRingTone(acc: Account, pct: number): QuotaRingTone {
 }
 
 function deriveShortAccountBaseLabel(acc: Account, zh: boolean, privacyMask: boolean): string {
+  const prov = getAccountProvider(acc);
+  if (prov === 'ssh') {
+    if (!privacyMask) {
+      const tag = acc.provider_meta?.remote_vendor?.trim();
+      if (tag) return tag.length > 8 ? `${tag.slice(0, 7)}…` : tag;
+    }
+    return 'SSH';
+  }
   if (acc.is_contributor) {
     if (privacyMask) return zh ? '共享' : 'Shared';
     const rawName = acc.alias?.replace(/^Contrib-/i, '').trim();
@@ -244,6 +256,10 @@ function deriveShortAccountLabel(
 }
 
 function deriveAccountHealthBadge(acc: Account, zh: boolean): string | undefined {
+  const h = acc.health as string;
+  if (h === 'UNREACHABLE') return zh ? '主机失联' : 'Unreachable';
+  if (h === 'EXPIRED') return zh ? '租期到期' : 'Expired';
+  if (h === 'DEPLETED') return zh ? '余额耗尽' : 'Depleted';
   if (acc.health === 'AUTH_EXPIRED') return zh ? '需重新登录' : 'Re-auth';
   if (acc.health === 'PROXY_ERROR') return zh ? '代理异常' : 'Proxy err';
   if (acc.health === 'QUARANTINED_DENYLIST') return zh ? '已隔离' : 'Quarantined';
@@ -304,6 +320,19 @@ function buildLiveTaskRows(
       sess.status === 'RECONNECTING'
     ) {
       const disp = getFriendlySessionDisplay(sess, zh);
+      const gpus = sess.resources?.gpus ?? [];
+      let maxUtil = 0;
+      let vramBytes = 0;
+      for (const g of gpus) {
+        const u = g.gpu_utilization > 1 ? g.gpu_utilization / 100 : g.gpu_utilization;
+        if (u > maxUtil) maxUtil = u;
+        if (g.memory_used_bytes > 0) vramBytes += g.memory_used_bytes;
+      }
+      const gpuPct = Math.round(maxUtil * 100);
+      const vramGB = vramBytes / (1024 * 1024 * 1024);
+      const isWarmFree = Boolean(sess.warm_pool_held && !(sess.lease_holder || '').trim());
+      const isLocked = sess.lease_state === 'LOCKED' || Boolean((sess.lease_holder || '').trim() && !isWarmFree);
+      const isComputing = sess.status === 'BUSY' || gpuPct >= 8 || Boolean(sess.worker?.alive);
       rows.push({
         id: sess.id,
         title: disp.isLLM ? disp.prefixedTitle : sess.notebook_name || sess.name || sess.id,
@@ -315,12 +344,28 @@ function buildLiveTaskRows(
             ? zh
               ? `云端在跑实例（已自动同步） · ${formatCU(sess.burn_rate_cu_hr)} CU/h`
               : `Synced Cloud VM · ${formatCU(sess.burn_rate_cu_hr)} CU/h`
-            : zh
-              ? `${sess.status === 'BUSY' ? '执行中' : '在线保活'} · Keepalive ${sess.keepalive_healthy ? '正常' : '重连'}`
-              : `${sess.status === 'BUSY' ? 'Busy' : 'Keepalive ready'} · ${formatCU(sess.burn_rate_cu_hr)} CU/h`,
+            : isComputing
+              ? zh
+                ? `${gpuPct >= 8 ? `计算中 ${gpuPct}%` : '执行中'}${vramGB >= 1 ? ` · 显存 ${vramGB.toFixed(0)}G` : ''}`
+                : `${gpuPct >= 8 ? `Computing ${gpuPct}%` : 'Busy'}${vramGB >= 1 ? ` · ${vramGB.toFixed(0)}G VRAM` : ''}`
+              : isWarmFree
+                ? zh
+                  ? '温池待领 · 排队可秒接管'
+                  : 'Warm Pool · 0ms claim ready'
+                : isLocked
+                  ? zh
+                    ? `已锁占用${vramGB >= 1 ? ` · 显存 ${vramGB.toFixed(0)}G` : ' · 独占中'}`
+                    : `Locked${vramGB >= 1 ? ` · ${vramGB.toFixed(0)}G VRAM` : ''}`
+                  : zh
+                    ? `空闲可复用 · Keepalive ${sess.keepalive_healthy ? '正常' : '重连'}`
+                    : `Idle · ${formatCU(sess.burn_rate_cu_hr)} CU/h`,
         gpuTag: sess.accelerator,
         href: disp.isLLM ? '/apps/llm' : `/exp/${encodeURIComponent(sess.id)}`,
-        tone: disp.isLLM ? 'amber' : sess.status === 'BUSY' && !sess.adopted_external ? 'coral' : 'emerald',
+        tone: disp.isLLM
+          ? 'amber'
+          : isComputing && !sess.adopted_external
+            ? 'coral'
+            : 'emerald',
       });
     }
   }
@@ -394,20 +439,77 @@ function buildWatchlistNotices(
 ): WatchlistNotice[] {
   const notices: WatchlistNotice[] = [];
 
-  // 1. Critical health / low balance
+  // 1. Critical health, SSH rental expiry, or low Colab CU (skip unsupported legacy rows, P1-7 / D-4)
   for (let i = 0; i < accounts.length; i += 1) {
     const acc = accounts[i];
+    const prov = getAccountProvider(acc);
+    if (prov === 'unknown') continue;
     const pct = computeAccountPct(acc);
     const name = deriveShortAccountLabel(acc, i, zh, privacyMask, accounts);
-    if (acc.health === 'AUTH_EXPIRED' || acc.health === 'PROXY_ERROR') {
+
+    const h = acc.health as string;
+    if (
+      h === 'AUTH_EXPIRED' ||
+      h === 'PROXY_ERROR' ||
+      h === 'UNREACHABLE' ||
+      h === 'EXPIRED'
+    ) {
+      const sshState = prov === 'ssh' ? getSSHNodeDisplayState(acc, zh) : null;
       notices.push({
         id: `crit-${acc.id}`,
-        title: zh ? `${name} · 凭证或代理需处理` : `${name} · Sign-in / proxy check needed`,
-        subtitle: zh ? '点击前往账号池一键修复' : 'Open Account Pool to reconnect',
+        title:
+          h === 'UNREACHABLE'
+            ? zh
+              ? `${name} · ${sshState?.isHostKeyMismatch ? 'SSH 主机指纹已变更' : 'SSH 主机无法连接'}`
+              : `${name} · ${sshState?.isHostKeyMismatch ? 'SSH host key changed' : 'SSH host unreachable'}`
+            : h === 'EXPIRED'
+              ? zh
+                ? `${name} · 租期已到期`
+                : `${name} · Rental expired`
+              : prov === 'ssh'
+                ? zh
+                  ? `${name} · SSH 连接异常`
+                  : `${name} · SSH connection check needed`
+                : zh
+                  ? `${name} · 凭证或代理需处理`
+                  : `${name} · Sign-in / proxy check needed`,
+        subtitle:
+          acc.health_reason?.trim()
+            ? acc.health_reason.trim()
+            : h === 'EXPIRED'
+              ? zh
+                ? '建议清理远端工作目录并移除到期节点'
+                : 'Wipe remote workspace and remove expired node'
+              : zh
+                ? '点击前往账号池一键修复'
+                : 'Open Account Pool to reconnect',
         tone: 'coral',
         href: '/pool',
       });
-    } else if (pct <= 18) {
+      continue;
+    }
+
+    if (prov === 'ssh') {
+      const exp = getSSHRentalExpiryStatus(acc.provider_meta?.rental_expires_at, zh);
+      if (exp.hasExpiry && (exp.expired || exp.warning)) {
+        notices.push({
+          id: `ssh-exp-${acc.id}`,
+          title: `${name} · ${exp.badgeText}`,
+          subtitle: exp.expired
+            ? zh
+              ? '建议立即退租并一键清理远端工作目录'
+              : 'Wipe remote workspace and remove expired node'
+            : zh
+              ? '退租前可在账号池一键清理远端缓存'
+              : 'Use Pre-Checkout Wipe in Account Pool before expiry',
+          tone: exp.expired || exp.urgent ? 'coral' : 'amber',
+          href: '/pool',
+        });
+      }
+      continue;
+    }
+
+    if (pct <= 18) {
       notices.push({
         id: `low-${acc.id}`,
         title: zh
@@ -420,11 +522,11 @@ function buildWatchlistNotices(
     }
   }
 
-  // 2. Expiring batch quota notice (e.g. Pro+ #2 · 118 CU 剩N天到期)
+  // 2. Expiring Colab batch quota notice (e.g. Pro+ #2 · 118 CU 剩N天到期)
   for (let i = 0; i < accounts.length; i += 1) {
-    if (notices.length >= 2) break;
+    if (notices.length >= 3) break;
     const acc = accounts[i];
-    if (acc.expiring_soon_cu > 0) {
+    if (getAccountProvider(acc) === 'colab' && acc.expiring_soon_cu > 0) {
       const days = daysUntilIso(acc.earliest_batch_expires_at) ?? 4;
       const name = deriveShortAccountLabel(acc, i, zh, privacyMask, accounts);
       notices.push({
@@ -443,7 +545,7 @@ function buildWatchlistNotices(
 
   // 3. Contributor safety floor notice (e.g. Alice 共享 · 60 CU 保底保护中)
   for (let i = 0; i < accounts.length; i += 1) {
-    if (notices.length >= 2) break;
+    if (notices.length >= 3) break;
     const acc = accounts[i];
     if (acc.is_contributor) {
       const floor = Math.round(acc.guardrails?.min_reserve_cu ?? 50);
@@ -465,19 +567,33 @@ function buildWatchlistNotices(
   // Fallback if custom pool has neither expiring nor contributor accounts
   if (notices.length === 0 && accounts[0]) {
     const first = accounts[0];
+    const prov = getAccountProvider(first);
     const pct = computeAccountPct(first);
-    notices.push({
-      id: `ok-${first.id}`,
-      title: zh
-        ? `主力卡池充裕 · 剩余 ${Math.round(first.schedulable_cu)} CU (${pct}%)`
-        : `Primary pool healthy · ${Math.round(first.schedulable_cu)} CU (${pct}%)`,
-      subtitle: zh ? '全部账号节奏健康，无临期风险' : 'All pooled accounts are on a healthy pace',
-      tone: 'emerald',
-      href: '/pool',
-    });
+    if (prov === 'ssh') {
+      const slots = getSSHSlotCounts(first);
+      notices.push({
+        id: `ok-${first.id}`,
+        title: zh
+          ? `SSH 节点在线 · ${slots.free}/${slots.total} 卡空闲`
+          : `SSH GPU node online · ${slots.free}/${slots.total} GPUs free`,
+        subtitle: zh ? '多卡算力随时可调度，无临期风险' : 'Multi-GPU slots ready with no expiry alerts',
+        tone: 'emerald',
+        href: '/pool',
+      });
+    } else {
+      notices.push({
+        id: `ok-${first.id}`,
+        title: zh
+          ? `主力卡池充裕 · 剩余 ${Math.round(first.schedulable_cu)} CU (${pct}%)`
+          : `Primary pool healthy · ${Math.round(first.schedulable_cu)} CU (${pct}%)`,
+        subtitle: zh ? '全部账号节奏健康，无临期风险' : 'All pooled accounts are on a healthy pace',
+        tone: 'emerald',
+        href: '/pool',
+      });
+    }
   }
 
-  return notices.slice(0, 2);
+  return notices.slice(0, 3);
 }
 
 // ============================================================================
@@ -1379,16 +1495,28 @@ export function AppShell({
   const poolCuText = `${Math.round(summary.total_available_cu).toLocaleString('en-US')} CU`;
   const activeLabel = `${summary.active_vms} ${zh ? '运行中' : 'Running'}`;
 
-  // Pooled account ring chips (all accounts for scrollable popover; max 3 inline in Header & Sidebar)
-  const allAccountRingChips: AccountRingChipData[] = accounts.map((acc, idx) => {
+  // Pooled account ring chips (only supported executable providers; max 3 inline in Header & Sidebar)
+  const supportedAccounts = filterSupportedPoolAccounts(accounts);
+  const allAccountRingChips: AccountRingChipData[] = supportedAccounts.map((acc, idx) => {
+    const prov = getAccountProvider(acc);
     const pct = computeAccountPct(acc);
     const cap = resolveAccountCycleCap(acc);
     const usable = acc.is_contributor ? acc.schedulable_cu : acc.paid_cu_balance;
     const tone = deriveAccountRingTone(acc, pct);
-    const identityLabel = acc.alias ? `${acc.alias} · ${displayEmail(acc.email)}` : displayEmail(acc.email);
+    const identityLabel =
+      prov === 'colab'
+        ? acc.alias
+          ? `${acc.alias} · ${displayEmail(acc.email)}`
+          : displayEmail(acc.email)
+        : getAccountPrimaryTitle(acc, displayEmail);
     let quotaText: string;
     let fullLabel: string;
-    if (acc.subscription_tier === 'FREE' && acc.paid_cu_balance <= 0) {
+    if (prov === 'ssh') {
+      const slots = getSSHSlotCounts(acc);
+      const exp = getSSHRentalExpiryStatus(acc.provider_meta?.rental_expires_at, zh);
+      quotaText = `${slots.free}/${slots.total} GPU`;
+      fullLabel = `${identityLabel} · ${slots.free}/${slots.total} ${zh ? '空闲 GPU' : 'free GPUs'}${exp.hasExpiry ? ` · ${exp.badgeText}` : ''}`;
+    } else if (acc.subscription_tier === 'FREE' && acc.paid_cu_balance <= 0) {
       const freeCu = Math.max(0, acc.free_quota?.remaining_free_cu ?? 0);
       quotaText = `${formatCU(freeCu, 0)} CU`;
       fullLabel = `${identityLabel} · ${zh ? '免费额度' : 'Free'} ${formatCU(freeCu)} CU (${pct}%)`;
@@ -1398,7 +1526,7 @@ export function AppShell({
     }
     return {
       id: acc.id,
-      shortLabel: deriveShortAccountLabel(acc, idx, zh, privacyMask, accounts),
+      shortLabel: deriveShortAccountLabel(acc, idx, zh, privacyMask, supportedAccounts),
       identityLabel,
       quotaText,
       fullLabel,
@@ -1457,8 +1585,17 @@ export function AppShell({
     () =>
       sessions.some((s) => {
         if (!s || s.status === 'STOPPED' || s.status === 'LOST' || s.status === 'ERROR') return false;
-        const name = (s.name || '').toLowerCase();
-        return name.startsWith('app-wangp-') || name.startsWith('app-media-');
+        const name = (s.name || '').trim().toLowerCase();
+        const holder = (s.lease_holder || '').trim().toLowerCase();
+        return (
+          name.startsWith('app-wangp-') ||
+          name.startsWith('app-media-') ||
+          holder === 'appstore:wangp' ||
+          holder.startsWith('appstore:wangp:') ||
+          holder.startsWith('appstore:media') ||
+          holder === 'appstore:comfyui' ||
+          holder.startsWith('appstore:comfyui:')
+        );
       }),
     [sessions],
   );
@@ -1634,14 +1771,18 @@ export function AppShell({
       icon: <Sparkles />,
       onSelect: handleOpenGuide,
     },
-    ...accounts.map((acc) => {
+    ...supportedAccounts.map((acc) => {
+      const prov = getAccountProvider(acc);
       const pct = computeAccountPct(acc);
       const tone = deriveAccountRingTone(acc, pct);
-      const subtitle = `${acc.subscription_tier} · ${formatCU(acc.schedulable_cu)} CU ${zh ? '可用' : 'usable'}`;
+      const subtitle =
+        prov === 'ssh'
+          ? `SSH · ${formatSSHGpuSummaryPill(acc, zh)}`
+          : `${acc.subscription_tier} · ${formatCU(acc.schedulable_cu)} CU ${zh ? '可用' : 'usable'}`;
       return {
         id: `acc-${acc.id}`,
         group: zh ? '账号池' : 'Account',
-        title: acc.alias || displayEmail(acc.email),
+        title: getAccountPrimaryTitle(acc, displayEmail),
         subtitle,
         badge: <CircularQuotaRing value={pct} size={28} strokeWidth={2.8} tone={tone} />,
         icon: <Users />,
@@ -1819,6 +1960,8 @@ export function AppShell({
           data-active={active}
           aria-current={active ? 'page' : undefined}
           title={collapsed ? item.label : undefined}
+          onMouseEnter={() => preloadRouteSection(item.section)}
+          onFocus={() => preloadRouteSection(item.section)}
           className={rowClass}
         >
           {inner}
@@ -1970,7 +2113,14 @@ export function AppShell({
                 <button
                   type="button"
                   aria-expanded={devToolsOpen}
-                  onClick={() => setDevToolsOpen((v) => !v)}
+                  onMouseEnter={() => preloadDevToolsGroup(true)}
+                  onFocus={() => preloadDevToolsGroup(false)}
+                  onClick={() => {
+                    if (!devToolsOpen) {
+                      preloadDevToolsGroup(true);
+                    }
+                    setDevToolsOpen((v) => !v);
+                  }}
                   className="flex items-center justify-between gap-2 w-full px-1.5 py-1.5 rounded-lg text-left text-[11px] font-semibold tracking-wide text-fg-muted hover:text-fg hover:bg-[var(--hover-fill)] transition-colors cursor-pointer bg-transparent border-0"
                 >
                   <span className="flex items-center gap-1.5 min-w-0">
@@ -2430,35 +2580,49 @@ export function AppShell({
 
             <nav
               aria-label={zh ? '当前位置' : 'Breadcrumb'}
-              className="flex items-center gap-2 min-w-0 text-[13px]"
+              className="flex items-center gap-2 min-w-0 whitespace-nowrap text-[13px]"
             >
               <Sparkles
                 className="hidden sm:block w-3.5 h-3.5 shrink-0"
                 style={{ color: 'var(--coral)' }}
                 aria-hidden="true"
               />
-              <span className="hidden sm:inline text-fg-muted">{currentGroupLabel}</span>
-              <span className="hidden sm:inline text-fg-muted opacity-45">/</span>
+              <span
+                className={cn(
+                  'shrink-0 whitespace-nowrap text-fg-muted',
+                  route.experimentId ? 'hidden xl:inline' : 'hidden sm:inline',
+                )}
+              >
+                {currentGroupLabel}
+              </span>
+              <span
+                className={cn(
+                  'shrink-0 text-fg-muted opacity-45',
+                  route.experimentId ? 'hidden xl:inline' : 'hidden sm:inline',
+                )}
+              >
+                /
+              </span>
               {route.section === 'chat' ? (
                 <>
                   <a
                     href="/apps"
-                    className="shrink-0 no-underline text-fg-secondary transition-colors hover:text-fg"
+                    className="shrink-0 whitespace-nowrap no-underline text-fg-secondary transition-colors hover:text-fg"
                   >
                     {t('nav.apps')}
                   </a>
-                  <span className="text-fg-muted opacity-45">/</span>
+                  <span className="shrink-0 text-fg-muted opacity-45">/</span>
                   <span className="min-w-0 truncate font-semibold text-fg">{t('nav.chat')}</span>
                 </>
               ) : route.experimentId ? (
                 <>
                   <a
                     href="/exp"
-                    className="shrink-0 no-underline text-fg-secondary transition-colors hover:text-fg"
+                    className="shrink-0 whitespace-nowrap no-underline text-fg-secondary transition-colors hover:text-fg"
                   >
                     {currentPageLabel}
                   </a>
-                  <span className="text-fg-muted opacity-45">/</span>
+                  <span className="shrink-0 text-fg-muted opacity-45">/</span>
                   <span className="ch-num min-w-0 truncate text-[13px] font-semibold text-fg">
                     {route.experimentId}
                   </span>

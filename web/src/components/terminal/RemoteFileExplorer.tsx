@@ -11,14 +11,17 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type { KernelExecResult, RemoteFileEntry } from '../../types';
+import type { KernelExecResult, ProviderType, RemoteFileEntry } from '../../types';
 import { api, formatBytes } from '../../lib/api';
+import { isDemoSiteMode } from '../../lib/demoSiteAdapter';
 import { useI18n } from '../../i18n';
 import { ActionButton, EmptyState, IconButton, InsetWell, StatusPill, cn } from '../ui';
 import { DEMO_REMOTE_FILES, formatDurationMs } from './workbenchMockData';
 
 export interface RemoteFileExplorerProps {
   sessionId?: string;
+  provider?: ProviderType;
+  remoteWorkDir?: string;
   isOfflineDemo?: boolean;
   onPushStreamText?: (stream: 'stdout' | 'stderr' | 'colab', text: string) => void;
 }
@@ -63,14 +66,25 @@ const PACKAGE_BUNDLES = [
 
 export function RemoteFileExplorer({
   sessionId,
+  provider,
+  remoteWorkDir,
   isOfflineDemo = false,
   onPushStreamText,
 }: RemoteFileExplorerProps) {
   const { locale } = useI18n();
   const isZh = locale === 'zh-CN';
+  const useDemoFiles = isOfflineDemo && isDemoSiteMode();
+  const defaultRootPath =
+    remoteWorkDir && remoteWorkDir.trim()
+      ? remoteWorkDir.trim()
+      : provider === 'ssh'
+        ? '.'
+        : '/content';
 
-  const [currentPath, setCurrentPath] = useState('/content');
-  const [entries, setEntries] = useState<RemoteFileEntry[]>(DEMO_REMOTE_FILES);
+  const [currentPath, setCurrentPath] = useState(defaultRootPath);
+  const [entries, setEntries] = useState<RemoteFileEntry[]>(() =>
+    useDemoFiles ? DEMO_REMOTE_FILES : [],
+  );
   const [loadingFiles, setLoadingFiles] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [downloadingPath, setDownloadingPath] = useState<string | null>(null);
@@ -87,9 +101,16 @@ export function RemoteFileExplorer({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Reset directory & clear stale file list whenever the active session changes (P2-14).
+  useEffect(() => {
+    setCurrentPath(defaultRootPath);
+    setEntries(useDemoFiles ? DEMO_REMOTE_FILES : []);
+    setStatusBanner(null);
+  }, [sessionId, defaultRootPath, useDemoFiles]);
+
   const loadDirectory = useCallback(
     async (targetPath: string) => {
-      if (!sessionId || isOfflineDemo) {
+      if (useDemoFiles) {
         if (targetPath === '/content') {
           setEntries(DEMO_REMOTE_FILES);
         } else if (targetPath.includes('checkpoints')) {
@@ -125,19 +146,24 @@ export function RemoteFileExplorer({
         }
         return;
       }
+      if (!sessionId) {
+        setEntries([]);
+        return;
+      }
 
       setLoadingFiles(true);
       try {
         const list = await api.listFiles(sessionId, targetPath);
         setEntries(Array.isArray(list) ? list : []);
       } catch (err) {
+        setEntries([]);
         const msg = err instanceof Error ? err.message : String(err);
         setStatusBanner({ kind: 'err', message: msg });
       } finally {
         setLoadingFiles(false);
       }
     },
-    [sessionId, isOfflineDemo],
+    [sessionId, useDemoFiles],
   );
 
   useEffect(() => {

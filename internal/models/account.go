@@ -240,6 +240,7 @@ type Account struct {
 	ProxyID                string                                  `json:"proxy_id,omitempty"`
 	Proxy                  *ProxyConfig                            `json:"proxy,omitempty"`
 	MaxConcurrentVMs         int                                     `json:"max_concurrent_vms"`
+	CustomMaxConcurrentVMs   bool                                    `json:"custom_max_concurrent_vms,omitempty"`
 	ActiveAssignments        int                                     `json:"active_assignments"`
 	UpstreamAssignmentsCount int                                     `json:"upstream_assignments_count,omitempty"`
 	UpstreamUnadoptedCount   int                                     `json:"upstream_unadopted_count,omitempty"`
@@ -284,6 +285,52 @@ func (a *Account) EffectiveProvider() ProviderType {
 		return ProviderColab
 	}
 	return NormalizeProviderType(string(a.Provider))
+}
+
+// TierDefaultMaxVMs returns the canonical default concurrent VM capacity for a Colab subscription tier.
+func TierDefaultMaxVMs(tier SubscriptionTier) int {
+	switch tier {
+	case TierAIUltra, TierProPlus:
+		return 5
+	case TierPro, TierPAYG:
+		return 2
+	default:
+		return 1
+	}
+}
+
+// EffectiveMaxConcurrentVMs returns the single canonical concurrency cap across Pool, Router, and GrabQueue,
+// honoring manual overrides (CustomMaxConcurrentVMs), SSH GPUCount defaults, and contributor guardrails.
+func (a *Account) EffectiveMaxConcurrentVMs() int {
+	if a == nil {
+		return 1
+	}
+	prov := a.EffectiveProvider()
+	var capVal int
+	if a.CustomMaxConcurrentVMs && a.MaxConcurrentVMs > 0 {
+		capVal = a.MaxConcurrentVMs
+	} else if prov == ProviderSSH {
+		if a.MaxConcurrentVMs > 0 {
+			capVal = a.MaxConcurrentVMs
+		} else if a.ProviderMeta != nil && a.ProviderMeta.GPUCount > 0 {
+			capVal = a.ProviderMeta.GPUCount
+		} else {
+			capVal = 1
+		}
+	} else {
+		if a.MaxConcurrentVMs > 0 {
+			capVal = a.MaxConcurrentVMs
+		} else {
+			capVal = TierDefaultMaxVMs(a.SubscriptionTier)
+		}
+	}
+	if a.IsContributor && a.Guardrails.MaxConcurrentVMs > 0 && a.Guardrails.MaxConcurrentVMs < capVal {
+		capVal = a.Guardrails.MaxConcurrentVMs
+	}
+	if capVal < 1 {
+		return 1
+	}
+	return capVal
 }
 
 // IsZeroCostFreeAvailable reports whether this account currently has $0 free GPU quota ready to spend.
@@ -409,6 +456,10 @@ type PortableAccountOAuth struct {
 type PortableAccountEntry struct {
 	Email            string                `json:"email,omitempty"`
 	Alias            string                `json:"alias,omitempty"`
+	Notes            string                `json:"notes,omitempty"`
+	Provider         ProviderType          `json:"provider,omitempty"`
+	ProviderMeta     *ProviderAccountMeta  `json:"provider_meta,omitempty"`
+	SSHSecretJSON    string                `json:"ssh_secret_json,omitempty"`
 	SubscriptionTier SubscriptionTier      `json:"subscription_tier,omitempty"`
 	Groups           []string              `json:"groups,omitempty"`
 	Tags             []string              `json:"tags,omitempty"`
@@ -464,18 +515,20 @@ type CredentialExportRequest struct {
 
 // AccountPatch updates mutable administrative fields on a pooled account.
 type AccountPatch struct {
-	Alias            *string                `json:"alias,omitempty"`
-	Notes            *string                `json:"notes,omitempty"`
-	Enabled          *bool                  `json:"enabled,omitempty"`
-	Priority         *int                   `json:"priority,omitempty"`
-	Groups           []string               `json:"groups,omitempty"`
-	Tags             []string               `json:"tags,omitempty"`
-	ProxyID          *string                `json:"proxy_id,omitempty"`
-	MaxConcurrentVMs *int                   `json:"max_concurrent_vms,omitempty"`
-	SubscriptionTier *SubscriptionTier      `json:"subscription_tier,omitempty"`
-	ReferenceCycleCU *float64               `json:"reference_cycle_cu,omitempty"`
-	ProviderMeta     *ProviderAccountMeta   `json:"provider_meta,omitempty"`
-	Guardrails       *ContributorGuardrails `json:"guardrails,omitempty"`
+	Alias             *string                `json:"alias,omitempty"`
+	Notes             *string                `json:"notes,omitempty"`
+	Enabled           *bool                  `json:"enabled,omitempty"`
+	Priority          *int                   `json:"priority,omitempty"`
+	Groups            []string               `json:"groups,omitempty"`
+	Tags              []string               `json:"tags,omitempty"`
+	ProxyID           *string                `json:"proxy_id,omitempty"`
+	MaxConcurrentVMs  *int                   `json:"max_concurrent_vms,omitempty"`
+	SubscriptionTier  *SubscriptionTier      `json:"subscription_tier,omitempty"`
+	ReferenceCycleCU  *float64               `json:"reference_cycle_cu,omitempty"`
+	HourlyRate        *HourlyRateSpec        `json:"hourly_rate,omitempty"`
+	ProviderMetaPatch *ProviderMetaPatch     `json:"provider_meta_patch,omitempty"`
+	ProviderMeta      *ProviderAccountMeta   `json:"provider_meta,omitempty"`
+	Guardrails        *ContributorGuardrails `json:"guardrails,omitempty"`
 }
 
 // ============================================================================

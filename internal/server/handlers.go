@@ -77,6 +77,8 @@ func mapServiceErrorStatus(err error) int {
 	}
 	msg := strings.ToLower(err.Error())
 	switch {
+	case errors.Is(err, models.ErrUnsupportedProvider):
+		return http.StatusBadRequest
 	case strings.Contains(msg, "already exists"):
 		return http.StatusConflict
 	case strings.Contains(msg, "revoked"),
@@ -89,6 +91,7 @@ func mapServiceErrorStatus(err error) int {
 		strings.Contains(msg, "cannot overwrite an owner account"):
 		return http.StatusForbidden
 	case errors.Is(err, runtime.ErrSessionNotFound),
+		errors.Is(err, models.ErrSessionNotFound),
 		errors.Is(err, runtime.ErrExperimentNotFound),
 		strings.Contains(msg, "not found"):
 		return http.StatusNotFound
@@ -96,12 +99,18 @@ func mapServiceErrorStatus(err error) int {
 		strings.Contains(msg, "unauthorized"):
 		return http.StatusUnauthorized
 	case errors.Is(err, router.ErrAPIKeyBudgetExceeded),
+		errors.Is(err, router.ErrAPIKeyConcurrencyFull),
 		errors.Is(err, router.ErrNoEligibleAccount),
 		strings.Contains(msg, "precondition"),
 		strings.Contains(msg, "http 412"),
 		strings.Contains(msg, "budget"):
 		return http.StatusPreconditionFailed
-	case strings.Contains(msg, "unsupported accelerator"),
+	case errors.Is(err, runtime.ErrWarmPoolIneligible),
+		strings.Contains(msg, "unsupported accelerator"),
+		strings.Contains(msg, "unsupported provider"),
+		strings.Contains(msg, "provider_meta"),
+		strings.Contains(msg, "hourly_rate"),
+		strings.Contains(msg, "currency"),
 		strings.Contains(msg, "invalid"),
 		strings.Contains(msg, "required"),
 		strings.Contains(msg, "http 400"):
@@ -109,6 +118,14 @@ func mapServiceErrorStatus(err error) int {
 	default:
 		return http.StatusInternalServerError
 	}
+}
+
+func writeDecodeJSONError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errRequestBodyTooLarge) {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
+	writeJSONError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 }
 
 func decodeJSONBody(r *http.Request, dst any) error {
@@ -424,6 +441,12 @@ func (s *Server) inferServerBaseURL(r *http.Request) string {
 	return fmt.Sprintf("%s://%s", scheme, host)
 }
 
+// isCallerAuthenticatedOnHealthProbe decides whether a `/api/v1/health` caller may see operational
+// counters. Anonymous probes stay constant-work (no DB). Token-bearing probes are rate-limited
+// symmetrically with authenticated endpoints (CLAUDE-09): once an IP exceeds the auth-failure budget,
+// no DB API-key lookup is performed (the probe is simply treated as unauthenticated), and every
+// invalid non-empty token is recorded as an auth failure so `/api/v1/health` cannot be used as an
+// unthrottled brute-force oracle.
 func (s *Server) isCallerAuthenticatedOnHealthProbe(r *http.Request) bool {
 	if !s.isAuthRequired() {
 		return true
@@ -432,14 +455,22 @@ func (s *Server) isCallerAuthenticatedOnHealthProbe(r *http.Request) bool {
 	if tok == "" {
 		return false
 	}
+	// Valid admin token: constant-time, zero DB cost, never locked out by NAT neighbours.
 	adminTok := strings.TrimSpace(s.cfg.AdminToken)
 	if adminTok != "" && constantTimeTokenEqual(tok, adminTok) {
 		return true
+	}
+	ip := s.clientIP(r)
+	if s.authFailLimiter != nil && s.authFailLimiter.isExceeded(ip) {
+		return false
 	}
 	if strings.HasPrefix(tok, "ch_sk_") && s.router != nil {
 		if _, err := s.router.AuthenticateAPIKey(r.Context(), tok); err == nil {
 			return true
 		}
+	}
+	if s.authFailLimiter != nil {
+		s.authFailLimiter.record(ip)
 	}
 	return false
 }
@@ -493,9 +524,10 @@ func (s *Server) handleGetHealth(w http.ResponseWriter, r *http.Request) {
 		UptimeSec:             int64(time.Since(s.startedAt).Seconds()),
 		KeepaliveLoopSec:      s.cfg.KeepaliveIntervalSec,
 		ResourcePollSec:       s.cfg.ResourcePollSec,
-		AntiZombieArmed:       true,
-		ContributorFirewallOn: true,
-		ActiveSessions:        activeSess,
+		AntiZombieArmed:         true,
+		ContributorFirewallOn:   true,
+		SupportsAppSessionReuse: true,
+		ActiveSessions:          activeSess,
 		ActiveExperiments:     activeExps,
 		ConnectedWSClients:    wsClients,
 		Timestamp:             time.Now().UTC(),
@@ -571,26 +603,34 @@ func (s *Server) buildScopedQuotaSummary(ctx context.Context, key *models.AgentA
 		if a == nil || a.Health == models.HealthRevokedByUser {
 			continue
 		}
+		prov := a.EffectiveProvider()
+		if prov != models.ProviderColab && prov != models.ProviderSSH {
+			// Exclude archived legacy unsupported providers from scoped quota totals (M08).
+			continue
+		}
 		if !accountInAllowedGroupsREST(a, key.AllowedGroups) {
 			continue
 		}
 		eligibleCount++
 		eligibleAccIDs[a.ID] = true
 		out.AccountsTotal++
-		if a.Health.IsSchedulable() && a.Enabled {
+		isSched := a.Health.IsSchedulable() && a.Enabled
+		if isSched {
 			out.AccountsHealthy++
 		}
-		out.TotalAvailableCU += a.PaidCUBalance
-		sched := a.SchedulableCU
-		if sched <= 0 && a.PaidCUBalance > a.Guardrails.MinReserveCU {
-			sched = a.PaidCUBalance - a.Guardrails.MinReserveCU
+		if prov == models.ProviderColab {
+			out.TotalAvailableCU += a.PaidCUBalance
+			if isSched {
+				sched := a.SchedulableCU
+				if sched <= 0 && a.PaidCUBalance > a.Guardrails.MinReserveCU {
+					sched = a.PaidCUBalance - a.Guardrails.MinReserveCU
+				}
+				out.SchedulableCU += sched
+			}
 		}
-		out.SchedulableCU += sched
-		slots := a.MaxConcurrentVMs
-		if slots <= 0 {
-			slots = 2
+		if isSched {
+			out.TotalVMSlots += a.EffectiveMaxConcurrentVMs()
 		}
-		out.TotalVMSlots += slots
 	}
 	if eligibleCount > 0 && key.MaxConcurrentVMs > 0 && (out.TotalVMSlots == 0 || key.MaxConcurrentVMs < out.TotalVMSlots) {
 		out.TotalVMSlots = key.MaxConcurrentVMs
@@ -603,9 +643,35 @@ func (s *Server) buildScopedQuotaSummary(ctx context.Context, key *models.AgentA
 			out.SchedulableCU = rem
 		}
 	}
+	if key.MaxBudgetCUDaily > 0 {
+		usedToday := key.UsedCUToday
+		today := time.Now().UTC().Format("2006-01-02")
+		if key.DailyUsageDate != "" && key.DailyUsageDate != today {
+			usedToday = 0
+		}
+		remDaily := math.Max(0, math.Round((key.MaxBudgetCUDaily-usedToday)*100)/100)
+		if remDaily < out.SchedulableCU {
+			out.SchedulableCU = remDaily
+		}
+	}
 	for _, spec := range models.HardwareCatalog {
 		if !gpuInAllowedGPUsREST(spec.Accelerator, key.AllowedGPUs) {
 			continue
+		}
+		eligibleForTier := 0
+		slotsForTier := 0
+		for _, a := range accs {
+			if a == nil || !eligibleAccIDs[a.ID] || !a.Enabled || !a.Health.IsSchedulable() {
+				continue
+			}
+			if ent, hasEnt := a.GPUEntitlements[spec.Accelerator]; hasEnt && (ent.Status == models.EntitlementIneligible || ent.Status == models.EntitlementTierRestricted) {
+				continue
+			}
+			eligibleForTier++
+			slotsForTier += a.EffectiveMaxConcurrentVMs()
+		}
+		if key.MaxConcurrentVMs > 0 && slotsForTier > key.MaxConcurrentVMs {
+			slotsForTier = key.MaxConcurrentVMs
 		}
 		rate := spec.DefaultBurnRateCUHr
 		availHrs := 0.0
@@ -623,8 +689,8 @@ func (s *Server) buildScopedQuotaSummary(ctx context.Context, key *models.AgentA
 			CalibrationSource: models.CalibrationReference,
 			AvailableHours:    availHrs,
 			SchedulableHours:  schedHrs,
-			EligibleAccounts:  out.AccountsHealthy,
-			MaxParallelSlots:  out.TotalVMSlots,
+			EligibleAccounts:  eligibleForTier,
+			MaxParallelSlots:  slotsForTier,
 		}
 	}
 	if s.runtime != nil {
@@ -878,8 +944,8 @@ func (s *Server) handleGetAccount(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var patch models.AccountPatch
-	if err := decodeJSONBody(r, &patch); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+	if err := decodeJSONBodyLimit(r, &patch, 2<<20); err != nil {
+		writeDecodeJSONError(w, err)
 		return
 	}
 	if s.pool != nil {
@@ -944,13 +1010,26 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if patch.MaxConcurrentVMs != nil {
-			acc.MaxConcurrentVMs = *patch.MaxConcurrentVMs
+			if *patch.MaxConcurrentVMs > 0 {
+				v := *patch.MaxConcurrentVMs
+				if v > 16 {
+					v = 16
+				}
+				acc.MaxConcurrentVMs = v
+				acc.CustomMaxConcurrentVMs = true
+			} else {
+				acc.CustomMaxConcurrentVMs = false
+				acc.MaxConcurrentVMs = 0
+			}
 		}
 		if patch.Guardrails != nil {
 			acc.Guardrails = *patch.Guardrails
 		}
 		acc.UpdatedAt = time.Now().UTC()
-		_ = s.st.SaveAccount(r.Context(), acc)
+		if err := s.st.SaveAccount(r.Context(), acc); err != nil {
+			writeJSONError(w, mapServiceErrorStatus(err), err.Error())
+			return
+		}
 		writeJSON(w, http.StatusOK, acc)
 		return
 	}
@@ -965,7 +1044,10 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else if s.st != nil {
-		_ = s.st.DeleteAccount(r.Context(), id)
+		if err := s.st.DeleteAccount(r.Context(), id); err != nil {
+			writeJSONError(w, mapServiceErrorStatus(err), err.Error())
+			return
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -973,6 +1055,13 @@ func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRefreshAccountQuota(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if s.pool != nil {
+		if cur, gErr := s.pool.GetAccount(r.Context(), id); gErr == nil && cur != nil {
+			prov := cur.EffectiveProvider()
+			if prov != models.ProviderColab && prov != models.ProviderSSH {
+				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("unsupported_provider: legacy provider %q is read-only and cannot be refreshed", prov))
+				return
+			}
+		}
 		acc, err := s.pool.RefreshAccountQuota(r.Context(), id)
 		if err != nil {
 			writeJSONError(w, mapServiceErrorStatus(err), err.Error())
@@ -984,9 +1073,17 @@ func (s *Server) handleRefreshAccountQuota(w http.ResponseWriter, r *http.Reques
 	}
 	if s.st != nil {
 		if acc, err := s.st.GetAccount(r.Context(), id); err == nil && acc != nil {
+			prov := acc.EffectiveProvider()
+			if prov != models.ProviderColab && prov != models.ProviderSSH {
+				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("unsupported_provider: legacy provider %q is read-only and cannot be refreshed", prov))
+				return
+			}
 			now := time.Now().UTC()
 			acc.LastPolledAt = &now
-			_ = s.st.SaveAccount(r.Context(), acc)
+			if err := s.st.SaveAccount(r.Context(), acc); err != nil {
+				writeJSONError(w, mapServiceErrorStatus(err), err.Error())
+				return
+			}
 			s.triggerAsyncSessionSync()
 			writeJSON(w, http.StatusOK, acc)
 			return
@@ -1355,6 +1452,33 @@ func (s *Server) handleVerifyAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil || acc == nil {
 		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("account %q not found", id))
+		return
+	}
+
+	// Reject archived legacy unsupported providers early without probing Google OAuth (H05).
+	if prov := acc.EffectiveProvider(); prov != models.ProviderColab && prov != models.ProviderSSH {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error":      "unsupported_provider",
+			"provider":   string(prov),
+			"message":    fmt.Sprintf("Legacy provider %q is no longer supported; remove this archived node when convenient", prov),
+			"overall_ok": false,
+		})
+		return
+	}
+
+	// Dedicated live SSH diagnostics (TCP/TOFU handshake, Auth, GPU/CPU/RAM/Disk probe, optional Python/CUDA smoke).
+	if acc.EffectiveProvider() == models.ProviderSSH {
+		v12Pool, ok := s.v12ProviderPool()
+		if !ok {
+			writeJSONError(w, http.StatusServiceUnavailable, "SSH verification service not configured")
+			return
+		}
+		res, vErr := v12Pool.VerifySSHAccount(ctx, acc.ID, req.RunKernelSmoke)
+		if vErr != nil {
+			writeJSONError(w, mapV12ProviderErrorStatus(vErr), vErr.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 		return
 	}
 
@@ -2145,17 +2269,6 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	accID := firstVal(q.Get("account_id"), q.Get("account"))
 	key := s.requestAPIKey(r)
-	filter := models.SessionFilter{
-		AccountID:    accID,
-		ExperimentID: q.Get("experiment_id"),
-		ActiveOnly:   q.Get("active_only") == "true",
-		SyncBackend:  q.Get("sync") == "true" && key == nil,
-	}
-	list, err := s.runtime.ListSessions(r.Context(), filter)
-	if err != nil {
-		writeJSONError(w, mapServiceErrorStatus(err), err.Error())
-		return
-	}
 	// Keep 100% of active sessions while bounding historical (STOPPED/LOST) rows
 	// by default so dashboards & Workbench stay fast even with hundreds of past runs.
 	// Callers can pass ?all=true or ?limit=0 for full history, or ?limit=N to tune.
@@ -2166,6 +2279,20 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		if n, parseErr := strconv.Atoi(rawLim); parseErr == nil && n >= 0 {
 			historyLimit = n
 		}
+	}
+	filter := models.SessionFilter{
+		AccountID:    accID,
+		ExperimentID: q.Get("experiment_id"),
+		ActiveOnly:   q.Get("active_only") == "true",
+		SyncBackend:  q.Get("sync") == "true" && key == nil,
+	}
+	if key == nil && accID == "" && !filter.ActiveOnly && historyLimit > 0 {
+		filter.HistoryLimit = historyLimit
+	}
+	list, err := s.runtime.ListSessions(r.Context(), filter)
+	if err != nil {
+		writeJSONError(w, mapServiceErrorStatus(err), err.Error())
+		return
 	}
 	if key != nil {
 		scoped := make([]*models.RuntimeSession, 0, len(list))
@@ -2302,17 +2429,112 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.prepareSessionForResponse(r, sess))
 }
 
+type sessionForceDestroyer interface {
+	ForceDestroySession(ctx context.Context, idOrName string) error
+}
+
+type sessionUnverifiedForceDestroyer interface {
+	ForceDestroySessionUnverified(ctx context.Context, idOrName string) error
+}
+
+type sessionWarmPoolReleaser interface {
+	ReleaseToWarmPool(ctx context.Context, idOrName string, ttl time.Duration) (*models.RuntimeSession, error)
+}
+
+func isTruthyQueryParam(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) handleStopSession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if _, status, err := s.authorizeSessionForAPIKey(r.Context(), r, id); err != nil {
 		writeJSONError(w, status, err.Error())
 		return
 	}
-	if err := s.runtime.StopSession(r.Context(), id); err != nil {
-		writeJSONError(w, mapServiceErrorStatus(err), err.Error())
+	force := isTruthyQueryParam(r.URL.Query().Get("force"))
+	var stopErr error
+	if force {
+		if ufd, ok := s.runtime.(sessionUnverifiedForceDestroyer); ok {
+			stopErr = ufd.ForceDestroySessionUnverified(r.Context(), id)
+		} else if fd, ok := s.runtime.(sessionForceDestroyer); ok {
+			stopErr = fd.ForceDestroySession(r.Context(), id)
+		} else {
+			stopErr = s.runtime.StopSession(r.Context(), id)
+		}
+	} else {
+		stopErr = s.runtime.StopSession(r.Context(), id)
+	}
+	if stopErr != nil {
+		msg := stopErr.Error()
+		if s.requestAPIKey(r) != nil {
+			msg = redactEmailsInServerText(msg, "")
+		}
+		writeJSONError(w, mapServiceErrorStatus(stopErr), msg)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"session": id, "unassigned": true})
+
+	resp := map[string]any{
+		"session":        id,
+		"unassigned":     true,
+		"warm_pool_held": false,
+	}
+	if !force {
+		if updated, gErr := s.runtime.GetSession(r.Context(), id); gErr == nil && updated != nil && updated.WarmPoolHeld {
+			resp["unassigned"] = false
+			resp["warm_pool_held"] = true
+			resp["warm_pool_until"] = updated.WarmPoolUntil
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleReleaseSessionToWarmPool(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, status, err := s.authorizeSessionForAPIKey(r.Context(), r, id); err != nil {
+		writeJSONError(w, status, err.Error())
+		return
+	}
+	var body struct {
+		TTLMin int `json:"ttl_min"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if body.TTLMin < 0 {
+		writeJSONError(w, http.StatusBadRequest, "ttl_min must be >= 0")
+		return
+	}
+	releaser, ok := s.runtime.(sessionWarmPoolReleaser)
+	if !ok {
+		writeJSONError(w, http.StatusNotImplemented, "warm pool release is unavailable on this runtime engine")
+		return
+	}
+	var ttl time.Duration
+	if body.TTLMin > 0 {
+		ttl = time.Duration(body.TTLMin) * time.Minute
+	}
+	updated, err := releaser.ReleaseToWarmPool(r.Context(), id, ttl)
+	if err != nil {
+		msg := err.Error()
+		if s.requestAPIKey(r) != nil {
+			msg = redactEmailsInServerText(msg, "")
+		}
+		status := mapServiceErrorStatus(err)
+		if errors.Is(err, runtime.ErrWarmPoolIneligible) {
+			status = http.StatusBadRequest
+		} else if errors.Is(err, runtime.ErrSessionNotFound) || errors.Is(err, models.ErrSessionNotFound) {
+			status = http.StatusNotFound
+		}
+		writeJSONError(w, status, msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.prepareSessionForResponse(r, updated))
 }
 
 func (s *Server) handleRestartKernel(w http.ResponseWriter, r *http.Request) {
@@ -2668,16 +2890,24 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Support bounded multi-chunk upload protocol (`chunk`: 1..N, -1 for final chunk)
-	// keyed by canonical `sess.ID + "\x00" + dest` (plus optional `upload_id`).
+	// keyed by canonical `sess.ID + "\x00" + dest` (plus optional/server-issued `upload_id`) (H04).
 	if body.Chunk != 0 {
+		uploadID := strings.TrimSpace(body.UploadID)
+		if uploadID == "" && body.Chunk == 1 {
+			uploadID = models.NewPrefixedID("upl_")
+		}
 		bufKey := sess.ID + "\x00" + dest
-		if strings.TrimSpace(body.UploadID) != "" {
-			bufKey += "\x00" + strings.TrimSpace(body.UploadID)
+		if uploadID != "" {
+			bufKey += "\x00" + uploadID
 		}
 		curLen, completeData, cErr := s.chunks.handleChunk(bufKey, body.Chunk, data)
 		if cErr != nil {
 			if errors.Is(cErr, errUploadChunkLimitExceeded) {
 				writeJSONError(w, http.StatusRequestEntityTooLarge, cErr.Error())
+				return
+			}
+			if errors.Is(cErr, errUploadChunkSequence) {
+				writeJSONError(w, http.StatusConflict, cErr.Error())
 				return
 			}
 			writeJSONError(w, http.StatusBadRequest, cErr.Error())
@@ -2687,6 +2917,7 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"uploaded":    false,
 				"chunk":       body.Chunk,
+				"upload_id":   uploadID,
 				"remote_path": dest,
 				"bytes":       curLen,
 			})
@@ -3095,10 +3326,31 @@ func (s *Server) handleGetRouterPolicy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateRouterPolicy(w http.ResponseWriter, r *http.Request) {
+	cur, _ := s.router.GetPolicy(r.Context())
 	var pol models.RouterPolicy
+	if r.Method == http.MethodPatch && cur != nil {
+		pol = *cur
+	}
 	if err := decodeJSONBody(r, &pol); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if pol.WarmPoolTTLMin < 0 {
+		writeJSONError(w, http.StatusBadRequest, "warm_pool_ttl_min must be >= 0")
+		return
+	}
+	if pol.WarmPoolTTLMin == 0 {
+		if cur != nil && cur.WarmPoolTTLMin >= 5 && cur.WarmPoolTTLMin <= 120 {
+			pol.WarmPoolTTLMin = cur.WarmPoolTTLMin
+		} else {
+			pol.WarmPoolTTLMin = models.DefaultRouterPolicy().WarmPoolTTLMin
+		}
+	} else {
+		if pol.WarmPoolTTLMin < 5 {
+			pol.WarmPoolTTLMin = 5
+		} else if pol.WarmPoolTTLMin > 120 {
+			pol.WarmPoolTTLMin = 120
+		}
 	}
 	updated, err := s.router.UpdatePolicy(r.Context(), pol)
 	if err != nil {
@@ -3183,10 +3435,13 @@ func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRevokeAPIKey(w http.ResponseWriter, r *http.Request) {
-	if err := s.router.RevokeAPIKey(r.Context(), r.PathValue("id")); err != nil {
+	keyID := r.PathValue("id")
+	if err := s.router.RevokeAPIKey(r.Context(), keyID); err != nil {
 		writeJSONError(w, mapServiceErrorStatus(err), err.Error())
 		return
 	}
+	// Immediately revoke any pending WS tickets and close active WS streams for this key (H02).
+	s.revokeAPIKeyStreams(keyID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -3318,10 +3573,16 @@ func (s *Server) handleGetDesktopState(w http.ResponseWriter, r *http.Request) {
 	s.desktopMu.RUnlock()
 
 	baseURL := s.inferServerBaseURL(r)
+	// Expose the resolved SPA bundle directory on local control planes only (never leak host paths in cloud mode).
+	localWebDir := ""
+	if !s.isCloudMode() {
+		localWebDir = strings.TrimSpace(s.cfg.WebDir)
+	}
 	if bridge == nil || s.isCloudMode() {
 		writeJSON(w, http.StatusOK, DesktopState{
 			DesktopShell: false,
 			ServerURL:    baseURL,
+			WebDir:       localWebDir,
 		})
 		return
 	}
@@ -3332,6 +3593,9 @@ func (s *Server) handleGetDesktopState(w http.ResponseWriter, r *http.Request) {
 	}
 	if st.ServerURL == "" {
 		st.ServerURL = baseURL
+	}
+	if st.WebDir == "" {
+		st.WebDir = localWebDir
 	}
 	writeJSON(w, http.StatusOK, st)
 }

@@ -17,25 +17,36 @@ import {
   type Experiment,
   type ExperimentLaunchRequest,
   type ExperimentTeardownResult,
+  type GPUGrabTicket,
   type KernelExecRequest,
   type KernelExecResult,
   type NotebookCell,
   type OAuthAuthMode,
   type OAuthPendingSession,
   type OAuthStartRequest,
+  type ProviderType,
+  type ProviderWipeResult,
   type ProxyConfig,
   type ProxyProbeResult,
   type QuotaSummary,
   type RemoteFileEntry,
+  type RemoteGPUSlot,
   type RouteBinding,
   type RouterPolicy,
   type RuntimeSession,
   type SavingsReceiptStats,
   type SessionAllocRequest,
+  type SSHConnectRequest,
+  type SSHProbeResult,
   type SystemSelfTestResult,
   type ToolTraceEvent,
   type WSEvent,
 } from '../types';
+import {
+  getAccountProvider,
+  isScarceColabWarmPoolEligible,
+  parseSSHCommand,
+} from './providers';
 import {
   buildFallbackClientConfigs,
   DEMO_API_KEYS,
@@ -345,6 +356,192 @@ function createInitialAccounts(): Account[] {
       created_at: now,
       updated_at: now,
     },
+    {
+      id: 'acc_ssh_autodl_05',
+      email: 'ssh://root@gpu-node-01.autodl.example:34567',
+      display_name: 'AutoDL / Xianyu 8x A100',
+      alias: 'AutoDL / Xianyu 8x A100',
+      notes: '8× NVIDIA A100-SXM4-80GB · AutoDL / Shared Multi-GPU Rig · Pre-checkout wipe ready',
+      provider: 'ssh',
+      provider_meta: {
+        ssh_host: 'gpu-node-01.autodl.example',
+        ssh_port: 34567,
+        ssh_user: 'root',
+        ssh_auth_mode: 'password',
+        ssh_host_key_fp: 'SHA256:k9mP4xR7vT2nQ8wB1cL5jH3fD6sG0aE9yU4iO2pM8rK',
+        ssh_work_dir: '/root/autodl-tmp/.colabhive_work',
+        hostname: 'autodl-a100-node01',
+        os_info: 'Ubuntu 22.04.4 LTS',
+        arch: 'x86_64',
+        cuda_version: '12.6',
+        driver_version: '560.35.03',
+        cpu_cores: 64,
+        cpu_model: 'AMD EPYC 9554 64-Core Processor',
+        load_avg_1m: 4.2,
+        ram_total_gb: 512,
+        ram_used_gb: 94.5,
+        ram_free_gb: 417.5,
+        disk_total_gb: 800,
+        disk_used_gb: 371.5,
+        disk_free_gb: 428.5,
+        recommended_work_dir: '/root/autodl-tmp/.colabhive_work',
+        disks: [
+          {
+            mount_point: '/root/autodl-tmp',
+            filesystem: 'ext4',
+            total_gb: 800,
+            used_gb: 371.5,
+            free_gb: 428.5,
+            used_pct: 46.4,
+            writable: true,
+            recommended: true,
+          },
+          {
+            mount_point: '/',
+            filesystem: 'overlay',
+            total_gb: 30,
+            used_gb: 14.2,
+            free_gb: 15.8,
+            used_pct: 47.3,
+          },
+        ],
+        python_path: '/root/miniconda3/bin/python3',
+        python_version: '3.11.11',
+        has_jupyter: true,
+        has_pytorch: true,
+        has_uv: true,
+        has_docker: true,
+        has_ollama: true,
+        last_latency_ms: 34,
+        gpu_count: 8,
+        free_gpu_count: 6,
+        gpu_slots: [
+          {
+            index: 0,
+            name: 'NVIDIA A100-SXM4-80GB',
+            tier: 'A100',
+            vram_total_mb: 81920,
+            vram_used_mb: 71420,
+            utilization_pct: 88,
+            temp_c: 64,
+            idle: false,
+          },
+          {
+            index: 1,
+            name: 'NVIDIA A100-SXM4-80GB',
+            tier: 'A100',
+            vram_total_mb: 81920,
+            vram_used_mb: 64512,
+            utilization_pct: 81,
+            temp_c: 61,
+            idle: false,
+          },
+          {
+            index: 2,
+            name: 'NVIDIA A100-SXM4-80GB',
+            tier: 'A100',
+            vram_total_mb: 81920,
+            vram_used_mb: 412,
+            utilization_pct: 0,
+            temp_c: 35,
+            idle: true,
+          },
+          {
+            index: 3,
+            name: 'NVIDIA A100-SXM4-80GB',
+            tier: 'A100',
+            vram_total_mb: 81920,
+            vram_used_mb: 396,
+            utilization_pct: 0,
+            temp_c: 34,
+            idle: true,
+          },
+          {
+            index: 4,
+            name: 'NVIDIA A100-SXM4-80GB',
+            tier: 'A100',
+            vram_total_mb: 81920,
+            vram_used_mb: 410,
+            utilization_pct: 0,
+            temp_c: 35,
+            idle: true,
+          },
+          {
+            index: 5,
+            name: 'NVIDIA A100-SXM4-80GB',
+            tier: 'A100',
+            vram_total_mb: 81920,
+            vram_used_mb: 388,
+            utilization_pct: 0,
+            temp_c: 33,
+            idle: true,
+          },
+          {
+            index: 6,
+            name: 'NVIDIA A100-SXM4-80GB',
+            tier: 'A100',
+            vram_total_mb: 81920,
+            vram_used_mb: 404,
+            utilization_pct: 0,
+            temp_c: 36,
+            idle: true,
+          },
+          {
+            index: 7,
+            name: 'NVIDIA A100-SXM4-80GB',
+            tier: 'A100',
+            vram_total_mb: 81920,
+            vram_used_mb: 392,
+            utilization_pct: 0,
+            temp_c: 34,
+            idle: true,
+          },
+        ],
+        rental_expires_at: futureIso(5 * 24 + 3),
+        cost_usd_per_hr: 18.5,
+        currency: 'CNY',
+        auto_terminate_idle: false,
+        remote_vendor: 'AutoDL',
+        default_gpu_name: 'NVIDIA A100-SXM4-80GB',
+      },
+      subscription_tier: 'PAYG',
+      health: 'HEALTHY',
+      enabled: true,
+      priority: 88,
+      groups: ['ssh-cluster', 'high-vram'],
+      tags: ['8x-a100', 'autodl', 'ssh'],
+      max_concurrent_vms: 8,
+      active_assignments: 2,
+      sticky_agent_count: 0,
+      paid_cu_balance: 0,
+      reference_cycle_cu: 0,
+      schedulable_cu: 0,
+      live_burn_rate_cu_hr: 0,
+      expiring_soon_cu: 0,
+      gpu_entitlements: {
+        A100: { accelerator: 'A100', status: 'AVAILABLE' },
+        L4: { accelerator: 'L4', status: 'AVAILABLE' },
+        T4: { accelerator: 'T4', status: 'AVAILABLE' },
+        CPU: { accelerator: 'CPU', status: 'AVAILABLE' },
+      },
+      public_api_supported: false,
+      tunnel_api_supported: true,
+      is_contributor: false,
+      guardrails: {
+        min_reserve_cu: 0,
+        donated_cu_used_total: 0,
+        donated_cu_used_today: 0,
+        allow_paid_cu_burn: true,
+        allowed_gpus: ['A100', 'L4', 'T4', 'CPU'],
+        max_concurrent_vms: 8,
+        block_drive_propagation: false,
+        mask_email_in_dashboard: false,
+        paused: false,
+      },
+      last_polled_at: now,
+      created_at: now,
+      updated_at: now,
+    },
   ];
 }
 
@@ -643,6 +840,60 @@ function createInitialSessions(): RuntimeSession[] {
         has_fatal_trace: false,
         log_offset: 71840,
         last_checked_at: pastIso(3),
+      },
+    },
+    {
+      id: 'sess_demo_workbench_a100',
+      name: 'workbench-a100-warm',
+      notebook_name: 'workbench-a100-warm.ipynb',
+      account_id: 'acc_proplus_02',
+      account_email: 'alex.chen@stanford-ai.example',
+      backend: 'public',
+      runtime_name: 'runtimes/r-ampere-a100-80g-warm',
+      endpoint: 'gpu-a100-w-11c48e',
+      notebook_hash: 'nbh_V29ya2JlbmNoX0ExMDBfODBHX1dhcm1Qb29s',
+      proxy_url: 'https://8080-gpu-a100-w-11c48e.us-east1.colab.googleusercontent.com',
+      variant: 'GPU',
+      requested_accelerator: 'A100',
+      accelerator: 'A100',
+      fallback_applied: false,
+      shape: 'HIGH_RAM',
+      status: 'IDLE',
+      status_message: 'Workbench GPU Ready · 0s Reuse Enabled (A100 80GB)',
+      kernel_id: 'e91b2200-4411-48bc-a4f1-112233445566',
+      burn_rate_cu_hr: 10.6,
+      accumulated_cu: 0.42,
+      colab_web_url: 'https://colab.research.google.com/',
+      keepalive_healthy: true,
+      last_keepalive_at: pastIso(2),
+      zmq_reconnect_count: 0,
+      uptime_sec: 180,
+      created_at: pastIso(180),
+      updated_at: now,
+      warm_pool_held: true,
+      warm_pool_until: futureIso(0.35),
+      lease_holder: 'workbench-ui',
+      lease_state: 'WARM_AVAILABLE',
+      reuse_eligible: true,
+      resources: {
+        memory_total_bytes: 179_314_778_112,
+        memory_free_bytes: 166_000_000_000,
+        memory_used_bytes: 13_314_778_112,
+        disk_total_bytes: 253_055_090_688,
+        disk_used_bytes: 28_400_000_000,
+        sampled_at: now,
+        gpus: [
+          {
+            name: 'NVIDIA A100-SXM4-80GB',
+            memory_used_bytes: 1_073_741_824,
+            memory_total_bytes: 85_899_345_920,
+            gpu_utilization: 0.01,
+            memory_utilization: 0.01,
+            temperature_c: 34,
+            power_watts: 52,
+            ever_used: false,
+          },
+        ],
       },
     },
   ];
@@ -1010,6 +1261,7 @@ function createInitialTraces(): ToolTraceEvent[] {
 interface DemoStoreState {
   accounts: Account[];
   sessions: RuntimeSession[];
+  grabTickets: GPUGrabTicket[];
   experiments: Experiment[];
   clients: AgentClientConfigStatus[];
   policy: RouterPolicy;
@@ -1028,6 +1280,7 @@ interface DemoStoreState {
 const store: DemoStoreState = {
   accounts: createInitialAccounts(),
   sessions: createInitialSessions(),
+  grabTickets: [],
   experiments: createInitialExperiments(),
   clients: createInitialAgentClients(),
   policy: { ...DEMO_ROUTER_POLICY },
@@ -1066,8 +1319,14 @@ function broadcastWs(evt: WSEvent): void {
 function recomputeAccountAssignments(): void {
   const active = store.sessions.filter((s) => s.status !== 'STOPPED' && s.status !== 'LOST');
   store.accounts = store.accounts.map((acc) => {
+    const prov = getAccountProvider(acc);
     const mySessions = active.filter((s) => s.account_id === acc.id);
     const burn = mySessions.reduce((sum, s) => sum + (s.burn_rate_cu_hr || 0), 0);
+    const sshBusyCount =
+      prov === 'ssh' && acc.provider_meta?.gpu_slots
+        ? acc.provider_meta.gpu_slots.filter((g) => !g.idle).length
+        : 0;
+    const effectiveActive = Math.max(mySessions.length, sshBusyCount);
     const nextHealth =
       !acc.enabled || acc.guardrails?.paused
         ? 'PAUSED_MANUAL'
@@ -1078,7 +1337,7 @@ function recomputeAccountAssignments(): void {
             : 'HEALTHY';
     return {
       ...acc,
-      active_assignments: mySessions.length,
+      active_assignments: effectiveActive,
       live_burn_rate_cu_hr: Number(burn.toFixed(2)),
       health: nextHealth,
       updated_at: new Date().toISOString(),
@@ -1235,12 +1494,19 @@ function runSyntheticTick(): void {
     const gpu = sess.resources?.gpus?.[0];
     if (gpu) {
       const wave = Math.sin(store.tickSeq * 0.9 + sess.uptime_sec * 0.05) * 0.035;
-      const base =
-        sess.accelerator === 'G4' ? 0.92 : sess.accelerator === 'A100' ? 0.87 : 0.79;
-      gpu.gpu_utilization = Number(Math.max(0.62, Math.min(0.99, base + wave)).toFixed(2));
-      if (gpu.temperature_c) {
-        const tempBase = sess.accelerator === 'G4' ? 65 : sess.accelerator === 'A100' ? 59 : 56;
-        gpu.temperature_c = Math.round(tempBase + wave * 35);
+      if (sess.status === 'IDLE') {
+        gpu.gpu_utilization = 0.01;
+        if (gpu.temperature_c) {
+          gpu.temperature_c = 34;
+        }
+      } else {
+        const base =
+          sess.accelerator === 'G4' ? 0.92 : sess.accelerator === 'A100' ? 0.87 : 0.79;
+        gpu.gpu_utilization = Number(Math.max(0.62, Math.min(0.99, base + wave)).toFixed(2));
+        if (gpu.temperature_c) {
+          const tempBase = sess.accelerator === 'G4' ? 65 : sess.accelerator === 'A100' ? 59 : 56;
+          gpu.temperature_c = Math.round(tempBase + wave * 35);
+        }
       }
       sess.resources!.sampled_at = nowIso;
     }
@@ -1381,10 +1647,93 @@ export function getDemoSnapshot() {
     summary: computeDemoQuotaSummary(),
     accounts: [...store.accounts],
     sessions: [...store.sessions],
+    grabTickets: [...store.grabTickets],
     experiments: [...store.experiments],
     clients: [...store.clients],
     traces: [...store.traces],
   };
+}
+
+/** Attaches an existing demo session for 0s reuse (App Store / LLM Deployer demo parity). */
+export function attachDemoSessionForReuse(
+  sessionId: string,
+  holder: string,
+  task?: string,
+): RuntimeSession | null {
+  const target = store.sessions.find((s) => s.id === sessionId || s.name === sessionId);
+  if (!target || target.status !== 'IDLE') return null;
+  const nowIso = new Date().toISOString();
+  const leaseId = `lease_demo_${Date.now().toString(36)}`;
+  const updated: RuntimeSession = {
+    ...target,
+    warm_pool_held: false,
+    warm_pool_until: undefined,
+    lease_id: leaseId,
+    lease_holder: holder,
+    lease_task: task || holder,
+    lease_acquired_at: nowIso,
+    lease_expires_at: futureIso(3),
+    lease_state: 'LOCKED',
+    reuse_eligible: false,
+    reuse_block_reason: `Bound to ${holder}`,
+    updated_at: nowIso,
+  };
+  store.sessions = store.sessions.map((s) => (s.id === target.id ? updated : s));
+  broadcastWs({
+    type: 'session_updated',
+    timestamp: nowIso,
+    payload: { ...updated },
+  });
+  notifyStateChanged();
+  return { ...updated };
+}
+
+/** Detaches a reused demo session (keeps GPU idle for Workbench unless releaseGpu is true). */
+export function detachDemoSessionFromReuse(
+  sessionId: string,
+  releaseGpu = false,
+): RuntimeSession | null {
+  const target = store.sessions.find((s) => s.id === sessionId);
+  if (!target) return null;
+  const nowIso = new Date().toISOString();
+  const updated: RuntimeSession = releaseGpu
+    ? {
+        ...target,
+        status: 'STOPPED',
+        warm_pool_held: false,
+        warm_pool_until: undefined,
+        lease_id: undefined,
+        lease_holder: undefined,
+        lease_task: undefined,
+        lease_expires_at: undefined,
+        lease_state: 'FREE',
+        reuse_eligible: false,
+        stopped_at: nowIso,
+        updated_at: nowIso,
+      }
+    : {
+        ...target,
+        status: 'IDLE',
+        lease_id: undefined,
+        lease_holder: 'workbench-ui',
+        lease_task: undefined,
+        lease_expires_at: undefined,
+        lease_state: 'WARM_AVAILABLE',
+        warm_pool_held: true,
+        warm_pool_until: futureIso(0.35),
+        reuse_eligible: true,
+        reuse_block_reason: undefined,
+        updated_at: nowIso,
+      };
+  store.sessions = store.sessions.map((s) => (s.id === target.id ? updated : s));
+  recomputeAccountAssignments();
+  broadcastWs({
+    type: 'session_updated',
+    timestamp: nowIso,
+    payload: { ...updated },
+  });
+  notifyStateChanged();
+  return { ...updated };
 }
 
 // ============================================================================
@@ -1425,6 +1774,7 @@ export async function handleDemoApiRequest<T>(
       resource_poll_sec: 10,
       anti_zombie_armed: true,
       contributor_firewall_on: true,
+      supports_app_session_reuse: true,
       active_sessions: activeSessions.length,
       active_experiments: store.experiments.filter((e) => e.status === 'RUNNING').length,
       connected_ws_clients: Math.max(1, wsSubscribers.size),
@@ -1513,8 +1863,64 @@ export async function handleDemoApiRequest<T>(
     const accId = decodeURIComponent(accVerifyMatch[1]);
     const reqBody = parseJsonBody<AccountVerifyRequest>(init.body);
     const acc = store.accounts.find((a) => a.id === accId) ?? store.accounts[0];
+    const prov = getAccountProvider(acc);
     await delay(reqBody.run_kernel_smoke ? 380 : 160);
-    const smokeGpu = reqBody.accelerator || 'G4';
+    const smokeGpu = reqBody.accelerator || (prov === 'ssh' ? 'A100' : 'G4');
+
+    if (prov === 'ssh') {
+      const slots = acc.provider_meta?.gpu_slots ?? [];
+      const freeCount = acc.provider_meta?.free_gpu_count ?? slots.filter((s) => s.idle).length;
+      const totalCount = acc.provider_meta?.gpu_count ?? slots.length;
+      const result: AccountVerifyResult = {
+        account_id: acc.id,
+        email: acc.email,
+        overall_ok: true,
+        checked_at: new Date().toISOString(),
+        total_duration_ms: reqBody.run_kernel_smoke ? 310 : 124,
+        account: { ...acc, last_polled_at: new Date().toISOString() },
+        kernel_stdout: reqBody.run_kernel_smoke
+          ? `SSH Smoke OK on ${acc.provider_meta?.ssh_host || 'ssh-node'} | NVIDIA A100-SXM4-80GB | CUDA 12.6 | Free GPUs: ${freeCount}/${totalCount}\n`
+          : undefined,
+        steps: [
+          {
+            id: 'egress',
+            title_zh: 'SSH TCP 连接与 TOFU 指纹校验',
+            title_en: 'SSH Handshake & TOFU Host Key Verification',
+            status: 'ok',
+            duration_ms: 34,
+            summary: `${acc.provider_meta?.ssh_user || 'root'}@${acc.provider_meta?.ssh_host || 'ssh-node'}:${acc.provider_meta?.ssh_port || 22} verified · ${acc.provider_meta?.ssh_host_key_fp || 'SHA256:pinned'}`,
+          },
+          {
+            id: 'oauth',
+            title_zh: 'SSH 凭证解密与免密隧道就绪',
+            title_en: 'SSH Auth & Reverse/Local Tunnel Ready',
+            status: 'ok',
+            duration_ms: 38,
+            summary: `Encrypted ${acc.provider_meta?.ssh_auth_mode || 'password'} auth verified · Workdir ${acc.provider_meta?.ssh_work_dir || '~/.colabhive_work'} writable`,
+          },
+          {
+            id: 'quota',
+            title_zh: '远端 nvidia-smi 多卡实时槽位探测',
+            title_en: 'Remote nvidia-smi Multi-GPU Slot Probe',
+            status: 'ok',
+            duration_ms: 52,
+            summary: `${totalCount}× ${acc.provider_meta?.default_gpu_name || 'GPU'} detected · ${freeCount}/${totalCount} idle slots ready`,
+          },
+          {
+            id: 'kernel_smoke',
+            title_zh: '远端 Python / CUDA 探针试跑',
+            title_en: 'Remote Python / CUDA Smoke Probe',
+            status: reqBody.run_kernel_smoke ? 'ok' : 'skipped',
+            duration_ms: reqBody.run_kernel_smoke ? 186 : 0,
+            summary: reqBody.run_kernel_smoke
+              ? 'Executed remote CUDA check via SSH tunnel cleanly'
+              : 'Read-only SSH GPU probe completed.',
+          },
+        ],
+      };
+      return result as unknown as T;
+    }
+
     const result: AccountVerifyResult = {
       account_id: acc.id,
       email: acc.email,
@@ -1565,6 +1971,340 @@ export async function handleDemoApiRequest<T>(
       ],
     };
     return result as unknown as T;
+  }
+
+  // 2b. v1.2 Multi-Provider SSH Probe / Connect, Cloud Connect, Live Offers & Pre-Checkout Wipe
+  if (pathname === '/api/v1/providers/ssh/probe' && method === 'POST') {
+    await delay(260);
+    const req = parseJsonBody<SSHConnectRequest>(init.body);
+    const parsed = req.ssh_command ? parseSSHCommand(req.ssh_command) : null;
+    const host = (req.host?.trim() || parsed?.host || '').trim();
+    const port = req.port || parsed?.port || 22;
+    const user = (req.user?.trim() || parsed?.user || 'root').trim();
+    if (!host) {
+      const fail: SSHProbeResult = {
+        reachable: false,
+        host: '',
+        port,
+        user,
+        has_jupyter: false,
+        gpu_count: 0,
+        free_gpu_count: 0,
+        latency_ms: 0,
+        error: 'Missing SSH host or command (e.g. ssh -p 34567 root@host)',
+        checked_at: new Date().toISOString(),
+      };
+      return fail as unknown as T;
+    }
+
+    const hostLow = `${host} ${req.remote_vendor || ''} ${req.alias || ''}`.toLowerCase();
+    let gpus: RemoteGPUSlot[];
+    if (hostLow.includes('6000') || hostLow.includes('blackwell') || hostLow.includes('g4')) {
+      gpus = [
+        {
+          index: 0,
+          name: 'NVIDIA RTX PRO 6000 Blackwell',
+          tier: 'G4',
+          vram_total_mb: 98304,
+          vram_used_mb: 512,
+          utilization_pct: 0,
+          temp_c: 36,
+          idle: true,
+        },
+      ];
+    } else if (hostLow.includes('4090') || hostLow.includes('home') || hostLow.includes('lab')) {
+      gpus = Array.from({ length: 4 }, (_, idx) => ({
+        index: idx,
+        name: 'NVIDIA GeForce RTX 4090',
+        tier: 'L4',
+        vram_total_mb: 24576,
+        vram_used_mb: idx === 0 ? 18420 : 320,
+        utilization_pct: idx === 0 ? 79 : 0,
+        temp_c: idx === 0 ? 63 : 35,
+        idle: idx !== 0,
+      }));
+    } else {
+      gpus = Array.from({ length: 8 }, (_, idx) => ({
+        index: idx,
+        name: 'NVIDIA A100-SXM4-80GB',
+        tier: 'A100',
+        vram_total_mb: 81920,
+        vram_used_mb: idx < 2 ? 68400 - idx * 4200 : 390 + idx * 4,
+        utilization_pct: idx < 2 ? 86 - idx * 6 : 0,
+        temp_c: idx < 2 ? 63 - idx * 2 : 34,
+        idle: idx >= 2,
+      }));
+    }
+
+    const freeCount = gpus.filter((g) => g.idle).length;
+    const probeRes: SSHProbeResult = {
+      reachable: true,
+      host,
+      port,
+      user,
+      auth_mode_used: req.auth_mode || (req.private_key || req.private_key_path ? 'key' : 'password'),
+      host_key_fp: 'SHA256:k9mP4xR7vT2nQ8wB1cL5jH3fD6sG0aE9yU4iO2pM8rK',
+      hostname: host.split('.')[0] || 'gpu-worker',
+      os_info: 'Ubuntu 22.04.4 LTS',
+      arch: 'x86_64',
+      cuda_version: '12.6',
+      driver_version: '560.35.03',
+      python_path: '/root/miniconda3/bin/python3',
+      python_version: '3.11.11',
+      has_jupyter: true,
+      has_pytorch: true,
+      has_uv: true,
+      has_docker: true,
+      has_ollama: true,
+      work_dir: req.work_dir?.trim() || '~/.colabhive_work',
+      recommended_work_dir: '/root/autodl-tmp/.colabhive_work',
+      disk_free_gb: 428.5,
+      disk_used_gb: 371.5,
+      disk_total_gb: 800,
+      disks: [
+        {
+          mount_point: '/root/autodl-tmp',
+          filesystem: 'ext4',
+          total_gb: 800,
+          used_gb: 371.5,
+          free_gb: 428.5,
+          used_pct: 46.4,
+          writable: true,
+          recommended: true,
+        },
+        {
+          mount_point: '/',
+          filesystem: 'overlay',
+          total_gb: 30,
+          used_gb: 14.2,
+          free_gb: 15.8,
+          used_pct: 47.3,
+        },
+      ],
+      ram_total_gb: 512,
+      ram_used_gb: 94.5,
+      ram_free_gb: 417.5,
+      cpu_cores: 64,
+      cpu_model: 'AMD EPYC 9554 64-Core Processor',
+      load_avg_1m: 4.2,
+      gpu_count: gpus.length,
+      free_gpu_count: freeCount,
+      gpus,
+      latency_ms: 34,
+      checked_at: new Date().toISOString(),
+    };
+    return probeRes as unknown as T;
+  }
+
+  if (pathname === '/api/v1/providers/ssh/local-keys' && method === 'GET') {
+    await delay(60);
+    return {
+      ssh_dir: '~/.ssh',
+      keys: [
+        {
+          name: 'id_ed25519',
+          display_path: '~/.ssh/id_ed25519',
+          key_type: 'ED25519',
+          encrypted: false,
+          fingerprint: 'SHA256:demoKeyEd25519Fingerprint0001',
+          size_bytes: 411,
+        },
+        {
+          name: 'id_rsa_lab',
+          display_path: '~/.ssh/id_rsa_lab',
+          key_type: 'RSA',
+          encrypted: true,
+          fingerprint: 'SHA256:demoKeyRsaFingerprint0002',
+          size_bytes: 3389,
+        },
+      ],
+      config_hosts: [
+        {
+          alias: 'autodl-a100',
+          host: 'connect.bjb1.seetacloud.com',
+          port: 34567,
+          user: 'root',
+          identity_file: '~/.ssh/id_ed25519',
+          matched_key_name: 'id_ed25519',
+        },
+      ],
+    } as unknown as T;
+  }
+
+  if (pathname === '/api/v1/providers/ssh/connect' && method === 'POST') {
+    await delay(240);
+    const req = parseJsonBody<SSHConnectRequest>(init.body);
+    const parsed = req.ssh_command ? parseSSHCommand(req.ssh_command) : null;
+    const existingAcc = req.account_id ? store.accounts.find((a) => a.id === req.account_id) : undefined;
+    const host = (req.host?.trim() || parsed?.host || existingAcc?.provider_meta?.ssh_host || 'gpu-node.example').trim();
+    const port = req.port || parsed?.port || existingAcc?.provider_meta?.ssh_port || 22;
+    const user = (req.user?.trim() || parsed?.user || existingAcc?.provider_meta?.ssh_user || 'root').trim();
+    const probeRes = await handleDemoApiRequest<SSHProbeResult>('/api/v1/providers/ssh/probe', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+    const slots = probeRes.gpus ?? [];
+    const nowIso = new Date().toISOString();
+    const primaryTier = slots[0]?.tier ?? 'A100';
+    const label =
+      req.alias?.trim() ||
+      existingAcc?.alias ||
+      `${req.remote_vendor?.trim() || 'SSH'} ${slots.length || 1}x ${primaryTier}`;
+    const created: Account = {
+      id: existingAcc?.id || `acc_ssh_${Date.now().toString(36)}`,
+      email: `ssh://${user}@${host}:${port}`,
+      display_name: label,
+      alias: label,
+      notes: req.notes?.trim() || existingAcc?.notes || `${slots.length}× ${slots[0]?.name || 'GPU'} via SSH`,
+      provider: 'ssh',
+      provider_meta: {
+        ssh_host: host,
+        ssh_port: port,
+        ssh_user: user,
+        ssh_auth_mode: req.auth_mode || (req.private_key || req.private_key_path ? 'key' : 'password'),
+        ssh_key_name: req.private_key_path ? req.private_key_path.split('/').pop() : req.private_key ? 'custom-key' : existingAcc?.provider_meta?.ssh_key_name,
+        ssh_host_key_fp: req.expected_host_key_fp || probeRes.host_key_fp,
+        ssh_work_dir: req.work_dir?.trim() || '~/.colabhive_work',
+        hostname: probeRes.hostname,
+        os_info: probeRes.os_info,
+        arch: probeRes.arch,
+        cuda_version: probeRes.cuda_version,
+        driver_version: probeRes.driver_version,
+        cpu_cores: probeRes.cpu_cores,
+        cpu_model: probeRes.cpu_model,
+        load_avg_1m: probeRes.load_avg_1m,
+        ram_total_gb: probeRes.ram_total_gb,
+        ram_used_gb: probeRes.ram_used_gb,
+        ram_free_gb: probeRes.ram_free_gb,
+        disk_total_gb: probeRes.disk_total_gb,
+        disk_used_gb: probeRes.disk_used_gb,
+        disk_free_gb: probeRes.disk_free_gb,
+        disks: probeRes.disks,
+        recommended_work_dir: probeRes.recommended_work_dir,
+        python_path: probeRes.python_path,
+        python_version: probeRes.python_version,
+        has_jupyter: probeRes.has_jupyter,
+        has_pytorch: probeRes.has_pytorch,
+        has_uv: probeRes.has_uv,
+        has_docker: probeRes.has_docker,
+        has_ollama: probeRes.has_ollama,
+        last_latency_ms: probeRes.latency_ms,
+        gpu_count: probeRes.gpu_count,
+        free_gpu_count: probeRes.free_gpu_count,
+        gpu_slots: slots,
+        rental_expires_at: req.rental_expires_at || undefined,
+        cost_usd_per_hr: req.price_per_hr || undefined,
+        currency: req.currency || 'CNY',
+        auto_terminate_idle: Boolean(req.auto_terminate_idle),
+        remote_vendor: req.remote_vendor?.trim() || 'SSH',
+        default_gpu_name: slots[0]?.name || 'NVIDIA GPU',
+      },
+      subscription_tier: 'PAYG',
+      health: 'HEALTHY',
+      enabled: existingAcc ? existingAcc.enabled : true,
+      priority: existingAcc?.priority ?? 85,
+      groups: req.groups && req.groups.length > 0 ? req.groups : existingAcc?.groups ?? ['ssh-cluster'],
+      tags: req.tags && req.tags.length > 0 ? req.tags : existingAcc?.tags ?? ['ssh'],
+      max_concurrent_vms: Math.max(1, probeRes.gpu_count),
+      active_assignments: Math.max(0, probeRes.gpu_count - probeRes.free_gpu_count),
+      sticky_agent_count: 0,
+      paid_cu_balance: 0,
+      reference_cycle_cu: 0,
+      schedulable_cu: 0,
+      live_burn_rate_cu_hr: 0,
+      expiring_soon_cu: 0,
+      gpu_entitlements: {
+        [primaryTier]: { accelerator: primaryTier, status: 'AVAILABLE' },
+        CPU: { accelerator: 'CPU', status: 'AVAILABLE' },
+      },
+      public_api_supported: false,
+      tunnel_api_supported: true,
+      is_contributor: false,
+      guardrails: {
+        min_reserve_cu: 0,
+        donated_cu_used_total: 0,
+        donated_cu_used_today: 0,
+        allow_paid_cu_burn: true,
+        allowed_gpus: [primaryTier, 'CPU'],
+        max_concurrent_vms: Math.max(1, probeRes.gpu_count),
+        block_drive_propagation: false,
+        mask_email_in_dashboard: false,
+        paused: false,
+      },
+      last_polled_at: nowIso,
+      created_at: existingAcc?.created_at || nowIso,
+      updated_at: nowIso,
+    };
+    if (existingAcc) {
+      store.accounts = store.accounts.map((a) => (a.id === existingAcc.id ? created : a));
+    } else {
+      store.accounts = [...store.accounts, created];
+    }
+    broadcastWs({ type: 'account_updated', timestamp: nowIso, payload: created });
+    broadcastWs({ type: 'provider_updated', timestamp: nowIso, payload: created });
+    notifyStateChanged();
+    return created as unknown as T;
+  }
+
+  const accWipeMatch = pathname.match(/^\/api\/v1\/accounts\/([^/]+)\/wipe$/);
+  if (accWipeMatch && method === 'POST') {
+    const accId = decodeURIComponent(accWipeMatch[1]);
+    await delay(420);
+    const acc = store.accounts.find((a) => a.id === accId);
+    const prov = getAccountProvider(acc);
+    const nowIso = new Date().toISOString();
+
+    if (prov === 'ssh') {
+      store.accounts = store.accounts.map((a) => {
+        if (a.id !== accId || !a.provider_meta) return a;
+        const cleanedSlots = (a.provider_meta.gpu_slots ?? []).map((s) => ({
+          ...s,
+          vram_used_mb: 320,
+          utilization_pct: 0,
+          idle: true,
+        }));
+        return {
+          ...a,
+          active_assignments: 0,
+          provider_meta: {
+            ...a.provider_meta,
+            gpu_slots: cleanedSlots,
+            free_gpu_count: cleanedSlots.length || a.provider_meta.gpu_count,
+          },
+          updated_at: nowIso,
+        };
+      });
+      notifyStateChanged();
+      const res: ProviderWipeResult = {
+        account_id: accId,
+        provider: 'ssh',
+        success: true,
+        wiped_paths: [
+          acc?.provider_meta?.ssh_work_dir || '~/.colabhive_work',
+          '/tmp/colabhive_tunnels',
+          '~/.cache/colabhive_tmp',
+        ],
+        killed_processes: 2,
+        bytes_freed: 1_845_493_760,
+        duration_ms: 418,
+        completed_at: nowIso,
+      };
+      return res as unknown as T;
+    }
+
+    const res: ProviderWipeResult = {
+      account_id: accId,
+      provider: prov,
+      success: true,
+      terminated_instance: false,
+      wiped_paths: [],
+      killed_processes: 0,
+      bytes_freed: 0,
+      duration_ms: 360,
+      completed_at: nowIso,
+    };
+    notifyStateChanged();
+    return res as unknown as T;
   }
 
   const accRefreshMatch = pathname.match(/^\/api\/v1\/accounts\/([^/]+)\/refresh$/);
@@ -1793,15 +2533,53 @@ export async function handleDemoApiRequest<T>(
         DEFAULT_HARDWARE_CATALOG.find((h) => h.accelerator === req.accelerator) ??
         DEFAULT_HARDWARE_CATALOG[0];
       const chosenAcc =
-        store.accounts.find((a) => a.id === req.account_selector) ?? store.accounts[0];
+        store.accounts.find((a) => a.id === req.account_selector) ??
+        (req.provider
+          ? store.accounts.find((a) => getAccountProvider(a) === req.provider)
+          : undefined) ??
+        store.accounts[0];
+      const chosenProv = getAccountProvider(chosenAcc);
       const nowIso = new Date().toISOString();
+
+      // Zero-wait Scarce Flagship GPU Warm Pool handoff in demo mode
+      if (chosenProv === 'colab') {
+        const warmMatch = store.sessions.find(
+          (s) =>
+            s.warm_pool_held &&
+            isScarceColabWarmPoolEligible(s) &&
+            s.accelerator === spec.accelerator &&
+            (!req.account_selector || s.account_id === req.account_selector) &&
+            (!s.warm_pool_until || Date.parse(s.warm_pool_until) > Date.now()),
+        );
+        if (warmMatch) {
+          const reclaimed: RuntimeSession = {
+            ...warmMatch,
+            name: req.name?.trim() || warmMatch.name,
+            status: 'IDLE',
+            status_message: '0ms Warm Pool Lease Handoff (Weights Preserved)',
+            warm_pool_held: false,
+            warm_pool_until: undefined,
+            warm_pool_reused_count: (warmMatch.warm_pool_reused_count ?? 0) + 1,
+            updated_at: nowIso,
+          };
+          store.sessions = store.sessions.map((s) => (s.id === warmMatch.id ? reclaimed : s));
+          notifyStateChanged();
+          return { ...reclaimed } as unknown as T;
+        }
+      }
       const created: RuntimeSession = {
         id: `sess_${spec.accelerator.toLowerCase()}_${Date.now().toString(36)}`,
         name: req.name?.trim() || `${spec.accelerator.toLowerCase()}-interactive`,
         notebook_name: `${req.name?.trim() || `${spec.accelerator.toLowerCase()}-interactive`}.ipynb`,
         account_id: chosenAcc.id,
         account_email: chosenAcc.email,
-        backend: 'public',
+        provider: chosenProv,
+        gpu_indices: req.gpu_indices,
+        ssh_host: chosenAcc.provider_meta?.ssh_host,
+        ssh_port: chosenAcc.provider_meta?.ssh_port,
+        remote_work_dir: chosenAcc.provider_meta?.ssh_work_dir,
+        hourly_cost_usd: chosenAcc.provider_meta?.cost_usd_per_hr,
+        backend: chosenProv === 'colab' ? 'public' : 'tunnel',
         endpoint: `gpu-${spec.accelerator.toLowerCase()}-${Math.random().toString(36).slice(2, 7)}`,
         notebook_hash: 'nbh_Q29sYWJIaXZlX0RlbW9fU2FuZGJveF9TZXNzaW9u',
         proxy_url: 'https://8080-gpu.colab.googleusercontent.com',
@@ -1995,6 +2773,141 @@ export async function handleDemoApiRequest<T>(
     return { restarted: true } as unknown as T;
   }
 
+  if (pathname === '/api/v1/grab-queue' && method === 'GET') {
+    return { tickets: store.grabTickets.map((t) => ({ ...t })) } as unknown as T;
+  }
+  if (pathname === '/api/v1/grab-queue' && method === 'POST') {
+    const body = parseJsonBody<{
+      accelerator?: string;
+      name?: string;
+      provider?: ProviderType;
+      account_selector?: string;
+      max_wait_min?: number;
+      hold_warm_min?: number;
+      strict_gpu?: boolean;
+      auto_fallback?: boolean;
+      priority?: 'high' | 'normal' | 'low';
+      lease_holder?: string;
+      lease_task?: string;
+    }>(init.body);
+    const nowIso = new Date().toISOString();
+    const maxMin = Math.max(1, Math.min(180, Math.round(body.max_wait_min || 30)));
+    const activeCount = store.grabTickets.filter(
+      (t) => t.status === 'QUEUED' || t.status === 'PROBING',
+    ).length;
+    const ticket: GPUGrabTicket = {
+      id: `grab_demo_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+      name: body.name?.trim() || undefined,
+      accelerator: (body.accelerator || 'A100') as GPUGrabTicket['accelerator'],
+      provider: body.provider,
+      account_selector: body.account_selector?.trim() || undefined,
+      strict_gpu: body.strict_gpu,
+      auto_fallback: body.auto_fallback,
+      priority: body.priority || 'normal',
+      lease_holder: body.lease_holder || 'workbench-ui',
+      lease_task: body.lease_task,
+      status: 'QUEUED',
+      status_message: 'Demo queued grab ticket · probing pool capacity',
+      attempts: 1,
+      queue_position: activeCount + 1,
+      next_probe_at: new Date(Date.now() + 15_000).toISOString(),
+      next_probe_in_sec: 15,
+      recommended_poll_after_sec: 15,
+      max_wait_min: maxMin,
+      hold_warm_min: Math.max(5, Math.min(60, Math.round(body.hold_warm_min || 20))),
+      created_at: nowIso,
+      updated_at: nowIso,
+      expires_at: new Date(Date.now() + maxMin * 60_000).toISOString(),
+    };
+    store.grabTickets = [ticket, ...store.grabTickets];
+    notifyStateChanged();
+    return { ticket: { ...ticket }, deduplicated: false } as unknown as T;
+  }
+  const grabDeleteMatch = pathname.match(/^\/api\/v1\/grab-queue\/([^/]+)$/);
+  if (grabDeleteMatch && method === 'DELETE') {
+    const ticketId = decodeURIComponent(grabDeleteMatch[1]);
+    const nowIso = new Date().toISOString();
+    const existing = store.grabTickets.find((t) => t.id === ticketId);
+    const cancelled: GPUGrabTicket = existing
+      ? {
+          ...existing,
+          status: 'CANCELLED',
+          status_message: 'Cancelled by user in demo mode',
+          updated_at: nowIso,
+          completed_at: nowIso,
+        }
+      : {
+          id: ticketId,
+          accelerator: 'A100',
+          status: 'CANCELLED',
+          status_message: 'Cancelled in demo',
+          attempts: 0,
+          max_wait_min: 30,
+          created_at: nowIso,
+          updated_at: nowIso,
+          expires_at: nowIso,
+          completed_at: nowIso,
+        };
+    if (existing) {
+      store.grabTickets = store.grabTickets.map((t) => (t.id === ticketId ? cancelled : t));
+      notifyStateChanged();
+    }
+    return { ticket: { ...cancelled } } as unknown as T;
+  }
+
+  const delExpMatch = pathname.match(/^\/api\/v1\/experiments\/([^/]+)$/);
+  if (delExpMatch && method === 'DELETE') {
+    const expId = decodeURIComponent(delExpMatch[1]);
+    store.experiments = store.experiments.filter((e) => e.id !== expId);
+    return { deleted: true, id: expId } as unknown as T;
+  }
+
+  const unlockMatch = pathname.match(/^\/api\/v1\/sessions\/([^/]+)\/unlock$/);
+  if (unlockMatch && method === 'POST') {
+    const sessId = decodeURIComponent(unlockMatch[1]);
+    const target = store.sessions.find((s) => s.id === sessId);
+    if (!target) {
+      throw new Error('session not found');
+    }
+    target.lease_id = undefined;
+    target.lease_holder = undefined;
+    target.lease_task = undefined;
+    target.lease_expires_at = undefined;
+    target.lease_state = target.warm_pool_held ? 'WARM_AVAILABLE' : 'FREE';
+    return { ...target } as unknown as T;
+  }
+
+  const releaseWarmMatch = pathname.match(/^\/api\/v1\/sessions\/([^/]+)\/release-warm$/);
+  if (releaseWarmMatch && method === 'POST') {
+    const sessId = decodeURIComponent(releaseWarmMatch[1]);
+    const body = parseJsonBody<{ ttl_min?: number }>(init.body);
+    await delay(120);
+    const target = store.sessions.find((s) => s.id === sessId);
+    if (!target) {
+      throw new Error('session not found');
+    }
+    if (!isScarceColabWarmPoolEligible(target)) {
+      throw new Error(
+        'warm pool only supports active Google Colab scarce GPUs (G4 / H100 / A100); paid cloud pods are always terminated immediately',
+      );
+    }
+    const rawTtl = body.ttl_min && body.ttl_min > 0 ? body.ttl_min : store.policy.warm_pool_ttl_min || 20;
+    const clampedTtl = Math.max(5, Math.min(120, Math.round(rawTtl)));
+    const now = Date.now();
+    const updated: RuntimeSession = {
+      ...target,
+      status: 'IDLE',
+      status_message: `Parked in Scarce GPU Warm Pool (${clampedTtl}m TTL)`,
+      warm_pool_held: true,
+      warm_pool_until: new Date(now + clampedTtl * 60_000).toISOString(),
+      updated_at: new Date(now).toISOString(),
+    };
+    store.sessions = store.sessions.map((s) => (s.id === sessId ? updated : s));
+    recomputeAccountAssignments();
+    notifyStateChanged();
+    return { ...updated } as unknown as T;
+  }
+
   const singleSessMatch = pathname.match(/^\/api\/v1\/sessions\/([^/]+)$/);
   if (singleSessMatch) {
     const sessId = decodeURIComponent(singleSessMatch[1]);
@@ -2004,9 +2917,44 @@ export async function handleDemoApiRequest<T>(
     }
     if (method === 'DELETE') {
       await delay(140);
+      const force = qs.get('force') === 'true' || qs.get('force') === '1';
+      const target = store.sessions.find((s) => s.id === sessId);
+      if (
+        !force &&
+        target &&
+        store.policy.warm_pool_scarce_gpus &&
+        target.status !== 'ZOMBIE_ALERT' &&
+        isScarceColabWarmPoolEligible(target) &&
+        !target.warm_pool_held
+      ) {
+        const clampedTtl = Math.max(5, Math.min(120, Math.round(store.policy.warm_pool_ttl_min || 20)));
+        const now = Date.now();
+        store.sessions = store.sessions.map((s) =>
+          s.id === sessId
+            ? {
+                ...s,
+                status: 'IDLE',
+                status_message: `Parked in Scarce GPU Warm Pool (${clampedTtl}m TTL)`,
+                warm_pool_held: true,
+                warm_pool_until: new Date(now + clampedTtl * 60_000).toISOString(),
+                updated_at: new Date(now).toISOString(),
+              }
+            : s,
+        );
+        recomputeAccountAssignments();
+        notifyStateChanged();
+        return undefined as unknown as T;
+      }
       store.sessions = store.sessions.map((s) =>
         s.id === sessId
-          ? { ...s, status: 'STOPPED', stopped_at: new Date().toISOString(), burn_rate_cu_hr: 0 }
+          ? {
+              ...s,
+              status: 'STOPPED',
+              stopped_at: new Date().toISOString(),
+              burn_rate_cu_hr: 0,
+              warm_pool_held: false,
+              warm_pool_until: undefined,
+            }
           : s,
       );
       store.savedWasteCu = Number((store.savedWasteCu + 4.8).toFixed(1));
@@ -2113,9 +3061,18 @@ export async function handleDemoApiRequest<T>(
 
   // 8. Router Policy, Sticky Bindings, Traces, Keys & 8-IDE Agent Config Switches
   if (pathname === '/api/v1/router/policy') {
-    if (method === 'PUT') {
+    if (method === 'PUT' || method === 'PATCH') {
       const next = parseJsonBody<RouterPolicy>(init.body);
-      store.policy = { ...store.policy, ...next, updated_at: new Date().toISOString() };
+      const clampedWarmTtl =
+        next.warm_pool_ttl_min != null && next.warm_pool_ttl_min > 0
+          ? Math.max(5, Math.min(120, Math.round(next.warm_pool_ttl_min)))
+          : store.policy.warm_pool_ttl_min ?? 20;
+      store.policy = {
+        ...store.policy,
+        ...next,
+        warm_pool_ttl_min: clampedWarmTtl,
+        updated_at: new Date().toISOString(),
+      };
       notifyStateChanged();
     }
     return { ...store.policy } as unknown as T;
@@ -2292,11 +3249,17 @@ export async function handleDemoApiRequest<T>(
     (pathname === '/api/v1/stats/savings-card' || pathname === '/api/v1/savings/receipt') &&
     method === 'GET'
   ) {
+    const provSet = new Set<string>();
+    for (const a of store.accounts) {
+      const p = getAccountProvider(a);
+      if (p === 'ssh') provSet.add('SSH GPU');
+      else provSet.add('Google Colab');
+    }
     const receipt: SavingsReceiptStats = {
       generated_at: new Date().toISOString(),
       pool_title: 'ColabHive 私人聚合算力池',
       total_accounts: store.accounts.length,
-      providers_connected: ['Google Colab'],
+      providers_connected: provSet.size > 0 ? Array.from(provSet) : ['Google Colab'],
       total_gpu_hours: 186.4,
       free_gpu_hours_harvested: 94.5,
       g4_equivalent_hours: 142.8,

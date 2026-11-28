@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -378,38 +379,102 @@ func ProbeHealthyDaemon(ctx context.Context, cfg Config, daemonInfo *server.Daem
 }
 
 func isColabHiveHealthy(ctx context.Context, baseURL string, adminToken string) bool {
+	alive, authed := probeColabHiveHealthAndAuth(ctx, baseURL, adminToken)
+	return alive && authed
+}
+
+func probeColabHiveHealthAndAuth(ctx context.Context, baseURL string, adminToken string) (alive bool, authed bool) {
 	probeCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, baseURL+"/api/v1/health?fast=1", nil)
 	if err != nil {
-		return false
+		return false, false
 	}
 	if tok := strings.TrimSpace(adminToken); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return false
+		return false, false
 	}
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return false
+		return false, false
 	}
 
 	var payload map[string]any
 	if err := json.Unmarshal(raw, &payload); err != nil {
-		return false
+		return false, false
 	}
+	okHealth := false
 	if healthy, ok := payload["healthy"].(bool); ok {
-		return healthy
-	}
-	if status, ok := payload["status"].(string); ok && strings.EqualFold(status, "ok") {
+		okHealth = healthy
+	} else if status, ok := payload["status"].(string); ok && strings.EqualFold(status, "ok") {
 		_, hasVer := payload["version"]
-		return hasVer
+		okHealth = hasVer
 	}
-	return false
+	if !okHealth {
+		return false, false
+	}
+
+	// Verify credentials against an authenticated endpoint when an admin token is configured
+	// (or if the target daemon reports auth_required=true) so desktop attach never silently
+	// binds to a daemon that rejects every subsequent poll with HTTP 401 (D03).
+	authRequiredFlag, _ := payload["auth_required"].(bool)
+	if strings.TrimSpace(adminToken) != "" || authRequiredFlag {
+		authReq, aErr := http.NewRequestWithContext(probeCtx, http.MethodGet, baseURL+"/api/v1/pool/summary", nil)
+		if aErr != nil {
+			return true, false
+		}
+		if tok := strings.TrimSpace(adminToken); tok != "" {
+			authReq.Header.Set("Authorization", "Bearer "+tok)
+		}
+		authResp, aErr := http.DefaultClient.Do(authReq)
+		if aErr != nil {
+			return true, false
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(authResp.Body, 32*1024))
+		_ = authResp.Body.Close()
+		if authResp.StatusCode == http.StatusUnauthorized || authResp.StatusCode == http.StatusForbidden {
+			return true, false
+		}
+	}
+	return true, true
+}
+
+// vaultLockInfo aliases the shared single-writer lock payload (kept for desktop tests & callers).
+type vaultLockInfo = vault.VaultLockInfo
+
+// controlPlaneLogf is the startup diagnostics sink (overridable in tests).
+var controlPlaneLogf = log.Printf
+
+// logResolvedControlPlanePaths surfaces which SPA bundle and SQLite vault the in-process control plane
+// serves, so packaged-release vs. repo `web/dist` precedence issues are visible in desktop logs (CLAUDE-12).
+func logResolvedControlPlanePaths(baseURL string, paths ResolvedPaths) {
+	if controlPlaneLogf == nil {
+		return
+	}
+	webDir := strings.TrimSpace(paths.WebDir)
+	if webDir == "" {
+		controlPlaneLogf("[colabhive-desktop] control plane %s: web_dir=<none> (no web/dist/index.html found; UI routes will 404) db=%s", baseURL, paths.DBPath)
+		return
+	}
+	controlPlaneLogf("[colabhive-desktop] control plane %s: web_dir=%s db=%s", baseURL, webDir, paths.DBPath)
+}
+
+// acquireVaultLock acquires the shared cross-process single-writer vault lock guarding dbPath's
+// directory (see vault.AcquireVaultLockForDB). In-memory databases need no lock.
+func acquireVaultLock(dbPath string) (release func(), err error) {
+	l, err := vault.AcquireVaultLockForDB(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	if l == nil {
+		return func() {}, nil
+	}
+	return func() { _ = l.Release() }, nil
 }
 
 func isLoopbackPortBusy(port int) bool {
@@ -438,7 +503,7 @@ func EnsureControlPlane(ctx context.Context, cfg Config, bridge server.DesktopBr
 		cfg.Mode = "local"
 	}
 	if strings.TrimSpace(cfg.Version) == "" {
-		cfg.Version = "1.1.0"
+		cfg.Version = "1.2.0"
 	}
 	if cfg.KeepaliveSec <= 0 {
 		cfg.KeepaliveSec = 8
@@ -463,7 +528,49 @@ func EnsureControlPlane(ctx context.Context, cfg Config, bridge server.DesktopBr
 			}, nil
 		}
 		if strings.TrimSpace(cfg.AttachURL) != "" {
+			if explicit := NormalizeLoopbackBaseURL(cfg.AttachURL); explicit != "" {
+				if alive, authed := probeColabHiveHealthAndAuth(ctx, explicit, cfg.AdminToken); alive && !authed {
+					return nil, fmt.Errorf("ColabHive daemon at %s is reachable but rejected authentication (check --admin-token)", cfg.AttachURL)
+				}
+			}
 			return nil, fmt.Errorf("unable to reach ColabHive daemon at %s", cfg.AttachURL)
+		}
+	}
+
+	// Never allow keyless non-loopback bind from desktop shell.
+	trimmedBindHost := strings.TrimSpace(cfg.Host)
+	if trimmedBindHost == "" {
+		trimmedBindHost = "127.0.0.1"
+	}
+	isLoopbackBind := strings.EqualFold(trimmedBindHost, "localhost") ||
+		trimmedBindHost == "127.0.0.1" || trimmedBindHost == "::1"
+	if !isLoopbackBind && strings.TrimSpace(cfg.AdminToken) == "" {
+		return nil, fmt.Errorf("refusing to start keyless desktop control plane on non-loopback host %q (pass --admin-token or bind 127.0.0.1)", trimmedBindHost)
+	}
+
+	// Acquire cross-process vault lock BEFORE opening SQLite or launching a second control plane
+	// on a fallback random port against the same database (D02).
+	releaseVaultLock := func() {}
+	var heldVaultLock *vault.VaultLock
+	if !cfg.Demo && paths.DBPath != "" && paths.DBPath != ":memory:" {
+		lock, lockErr := vault.AcquireVaultLockForDB(paths.DBPath)
+		if lockErr != nil {
+			// If another process is currently booting on this vault, give it one brief probe before failing.
+			if liveURL := ProbeHealthyDaemon(ctx, cfg, daemonInfo); liveURL != "" && shouldProbeExisting {
+				return &ControlPlaneHandle{
+					BaseURL:    liveURL,
+					DBPath:     paths.DBPath,
+					WebDir:     paths.WebDir,
+					AdminToken: cfg.AdminToken,
+					Owned:      false,
+					closeFn:    func() error { return nil },
+				}, nil
+			}
+			return nil, lockErr
+		}
+		if lock != nil {
+			heldVaultLock = lock
+			releaseVaultLock = func() { _ = lock.Release() }
 		}
 	}
 
@@ -473,12 +580,13 @@ func EnsureControlPlane(ctx context.Context, cfg Config, bridge server.DesktopBr
 		err error
 	)
 	if !ephemeralOnly && !isLoopbackPortBusy(cfg.Port) {
-		preferredAddr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
+		preferredAddr := net.JoinHostPort(trimmedBindHost, strconv.Itoa(cfg.Port))
 		ln, err = net.Listen("tcp", preferredAddr)
 	}
 	if ln == nil || err != nil {
 		ln, err = net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
+			releaseVaultLock()
 			return nil, fmt.Errorf("failed to bind loopback control plane listener: %w", err)
 		}
 	}
@@ -489,6 +597,11 @@ func EnsureControlPlane(ctx context.Context, cfg Config, bridge server.DesktopBr
 	}
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", actualPort)
 	publicURL := fmt.Sprintf("http://localhost:%d", actualPort)
+	if heldVaultLock != nil {
+		// Advertise the live URL inside `.colabhive.lock` so `colabhive mcp` can bridge even if daemon.json is stale.
+		_ = heldVaultLock.SetBaseURL(baseURL)
+	}
+	logResolvedControlPlanePaths(baseURL, paths)
 
 	// 3. Boot full in-process ColabHive stack.
 	masterKey := strings.TrimSpace(cfg.MasterKey)
@@ -497,6 +610,7 @@ func EnsureControlPlane(ctx context.Context, cfg Config, bridge server.DesktopBr
 		mk, mkErr := vault.LoadOrCreateMasterKeyForDB(paths.DBPath, paths.DataDir)
 		if mkErr != nil {
 			_ = ln.Close()
+			releaseVaultLock()
 			return nil, fmt.Errorf("failed to initialize master key file for %s: %w", paths.DBPath, mkErr)
 		}
 		masterKey = mk
@@ -505,6 +619,7 @@ func EnsureControlPlane(ctx context.Context, cfg Config, bridge server.DesktopBr
 	st, err := store.OpenSQLite(paths.DBPath)
 	if err != nil {
 		_ = ln.Close()
+		releaseVaultLock()
 		return nil, fmt.Errorf("failed to open SQLite store (%s): %w", paths.DBPath, err)
 	}
 
@@ -545,8 +660,10 @@ func EnsureControlPlane(ctx context.Context, cfg Config, bridge server.DesktopBr
 	}
 
 	artifactsDir := filepath.Join(paths.DataDir, "artifacts")
-	if paths.DBPath == ":memory:" {
+	rtDataDir := paths.DataDir
+	if paths.DBPath == ":memory:" || cfg.Demo {
 		artifactsDir = filepath.Join(os.TempDir(), "colabhive-desktop-demo-artifacts")
+		rtDataDir = ""
 	}
 
 	fallbackProbeDur := time.Duration(cfg.FallbackProbeSec) * time.Second
@@ -561,6 +678,7 @@ func EnsureControlPlane(ctx context.Context, cfg Config, bridge server.DesktopBr
 		KeepaliveInterval:     time.Duration(cfg.KeepaliveSec) * time.Second,
 		ResourcePollInterval:  10 * time.Second,
 		FallbackAssignTimeout: fallbackProbeDur,
+		DataDir:               rtDataDir,
 		ArtifactsDir:          artifactsDir,
 		HTTPClientFactory: func(proxyURL string) (*http.Client, *websocket.Dialer, error) {
 			hc, hErr := txFactory.HTTPClient(proxyURL, 15*time.Minute)
@@ -581,6 +699,14 @@ func EnsureControlPlane(ctx context.Context, cfg Config, bridge server.DesktopBr
 			SetSessionDrainer(func(context.Context, string) error)
 		}); sOk {
 			setter.SetSessionDrainer(drainer.StopManagedSessionsForAccount)
+		}
+	}
+	// Full account maintenance fence (drain + remote wipe + post-wipe probe) when the runtime supports it.
+	if guard, ok := any(rtEngine).(interface{ BeginAccountMaintenance(string) func() }); ok {
+		if setter, sOk := any(poolSvc).(interface {
+			SetAccountMaintenanceGuard(func(accountID string) func())
+		}); sOk {
+			setter.SetAccountMaintenanceGuard(guard.BeginAccountMaintenance)
 		}
 	}
 
@@ -637,9 +763,15 @@ func EnsureControlPlane(ctx context.Context, cfg Config, bridge server.DesktopBr
 	}()
 
 	closeFn := func() error {
+		defer releaseVaultLock()
+		// Cancel active WS/SSE streams BEFORE httpSrv.Shutdown so shutdown never waits out
+		// the full timeout on idle streaming sockets (D05).
+		srv.CloseAllStreams()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
-		_ = httpSrv.Shutdown(shutCtx)
+		if err := httpSrv.Shutdown(shutCtx); err != nil {
+			_ = httpSrv.Close()
+		}
 		_ = srv.Close()
 		_ = rtEngine.Close()
 		if mockSrv != nil {

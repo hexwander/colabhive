@@ -24,6 +24,7 @@ import type { Account, QuotaSummary, SavingsReceiptStats } from '../types';
 import { useI18n } from '../i18n';
 import { navigate as fallbackNavigate } from '../components/layout/navigation';
 import { V11_DEMO_EVENT, WS_V11_EVENT, v11Api } from '../lib/apiV11';
+import { getPageCache, setPageCache } from '../lib/pageCache';
 import {
   ActionButton,
   InsetWell,
@@ -56,8 +57,11 @@ export function SavingsPage({
   const zh = locale === 'zh-CN';
   const nav = onNavigate ?? fallbackNavigate;
 
-  const [stats, setStats] = useState<SavingsReceiptStats | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
+  const initialCachedSavings = getPageCache('savings');
+  const [stats, setStats] = useState<SavingsReceiptStats | null>(
+    () => initialCachedSavings?.stats ?? null,
+  );
+  const [loading, setLoading] = useState<boolean>(() => !initialCachedSavings?.stats);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
 
@@ -83,16 +87,23 @@ export function SavingsPage({
 
   const refreshReceipt = useCallback(async () => {
     const seq = ++requestSeqRef.current;
-    setLoading(true);
+    if (!getPageCache('savings')?.stats) {
+      setLoading(true);
+    }
     setLoadError(null);
     setExportError(null);
     try {
       const data = await v11Api.getSavingsReceipt();
       if (!mountedRef.current || seq !== requestSeqRef.current) return;
       setStats(data);
+      if (data) {
+        setPageCache('savings', { stats: data, syncedAtMs: Date.now() });
+      }
     } catch (err) {
       if (!mountedRef.current || seq !== requestSeqRef.current) return;
-      setStats(null);
+      if (!getPageCache('savings')?.stats) {
+        setStats(null);
+      }
       setLoadError(
         err instanceof Error
           ? err.message

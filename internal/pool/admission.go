@@ -17,6 +17,9 @@ func (s *Service) CanScheduleAccount(acc *models.Account, requested models.Accel
 	if acc == nil {
 		return false, "nil account"
 	}
+	if isSupportedExternalProvider(acc.EffectiveProvider()) {
+		return s.canScheduleExternalAccount(acc, requested)
+	}
 	if acc.EffectiveProvider() != models.ProviderColab {
 		return false, fmt.Sprintf("provider %s is not supported for interactive Colab sessions", acc.EffectiveProvider())
 	}
@@ -29,6 +32,9 @@ func (s *Service) CanScheduleAccount(acc *models.Account, requested models.Accel
 		return false, "account scheduling is paused by guardrails"
 	}
 	if acc.CooldownUntil != nil && now.Before(*acc.CooldownUntil) {
+		if acc.Health == models.HealthMaxConcurrency {
+			return false, fmt.Sprintf("account in %s cooldown until %s", acc.Health, acc.CooldownUntil.Format(time.RFC3339))
+		}
 		return false, fmt.Sprintf("account in rate-limit cooldown until %s", acc.CooldownUntil.Format(time.RFC3339))
 	}
 

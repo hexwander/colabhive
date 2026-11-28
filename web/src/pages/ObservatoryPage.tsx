@@ -4,6 +4,7 @@ import {
   Calculator,
   ChevronDown,
   ChevronUp,
+  Clock,
   Cpu,
   Flame,
   Gauge,
@@ -12,6 +13,7 @@ import {
   Plus,
   RefreshCw,
   SearchX,
+  Server,
   Settings2,
   Sparkles,
 } from 'lucide-react';
@@ -26,6 +28,27 @@ import type {
 } from '../types';
 import { ALL_ACCELERATORS, DEFAULT_HARDWARE_CATALOG } from '../types';
 import { formatCU, formatHours } from '../lib/api';
+import {
+  classifyGPUEntitlement,
+  filterSupportedPoolAccounts,
+  formatFriendlyGpuReason,
+  formatHourlyRate,
+  formatSSHAuthBadge,
+  formatSSHGpuSummaryPill,
+  formatSSHHostSpecsCompact,
+  getAccountPrimaryTitle,
+  getAccountProvider,
+  getSSHRentalExpiryStatus,
+  getSSHSlotCounts,
+  isAccountHealthCritical,
+  isSSHAccount,
+} from '../lib/providers';
+import { getSSHNodeDisplayState } from '../lib/sshNodeState';
+import {
+  computeAccountCycleMax,
+  computeAccountCycleTotal,
+  computeAccountRemainPct,
+} from '../lib/quota';
 import { useI18n } from '../i18n';
 import { navigate } from '../components/layout/navigation';
 import {
@@ -65,7 +88,7 @@ export interface ObservatoryPageProps {
   onOpenConnect?: () => void;
 }
 
-type TierFilter = 'ALL' | 'AI_ULTRA' | 'PRO_PLUS' | 'PRO' | 'CONTRIBUTOR';
+type TierFilter = 'ALL' | 'AI_ULTRA' | 'PRO_PLUS' | 'PRO' | 'SSH' | 'CONTRIBUTOR';
 
 const SIM_GPU_OPTIONS: AcceleratorType[] = ['G4', 'H100', 'A100', 'L4', 'T4', 'V6E1'];
 
@@ -95,22 +118,6 @@ function describeWorkload(spec: HardwareSpec, zh: boolean): string {
   return zh ? (GPU_WORKLOAD_ZH[spec.accelerator] ?? spec.optimal_workload) : spec.optimal_workload;
 }
 
-/** Turns the service's English lock reasons into plain Chinese when `zh` is on. */
-function localizeLockReason(reason: string | undefined, zh: boolean): string | undefined {
-  if (!reason || !zh) return reason;
-  const r = reason.toLowerCase();
-  if (r.includes('pro+') || r.includes('ultra')) return '需 Colab Pro+ / Ultra 套餐';
-  if (r.includes('guardrail') || r.includes('contributor')) return '号主未开放此型号显卡';
-  if (r.includes('stockout') || r.includes('cooldown') || r.includes('http 400')) {
-    return '当前区域暂时缺卡，冷却恢复中';
-  }
-  if (r.includes('rate limit') || r.includes('429')) return '请求过于频繁，稍后自动恢复';
-  if (r.includes('ineligible') || r.includes('not eligible') || r.includes('restricted')) {
-    return '当前套餐暂不支持此型号显卡';
-  }
-  return reason;
-}
-
 function tierDisplayName(tier: SubscriptionTier, zh: boolean): string {
   switch (tier) {
     case 'AI_ULTRA':
@@ -126,59 +133,23 @@ function tierDisplayName(tier: SubscriptionTier, zh: boolean): string {
   }
 }
 
-function defaultCycleCuForTier(tier: SubscriptionTier): number {
-  switch (tier) {
-    case 'AI_ULTRA':
-      return 2500;
-    case 'PRO_PLUS':
-      return 500;
-    case 'PRO':
-      return 100;
-    case 'PAYG':
-      return 100;
-    default:
-      return 100;
-  }
-}
-
-function computeAccountCycleTotal(account: Account): number {
-  const ref =
-    account.reference_cycle_cu > 0
-      ? account.reference_cycle_cu
-      : defaultCycleCuForTier(account.subscription_tier);
-  return Math.max(ref, account.paid_cu_balance, 1);
-}
-
-function computeAccountCycleMax(account: Account): number {
-  return Math.max(
-    computeAccountCycleTotal(account),
-    account.guardrails?.min_reserve_cu || 0,
-    1,
-  );
-}
-
-function computeAccountRemainPct(account: Account): number {
-  if (account.subscription_tier === 'FREE' && account.paid_cu_balance <= 0) {
-    const freeCu = Math.max(0, account.free_quota?.remaining_free_cu ?? 0);
-    return Math.max(0, Math.min(100, (freeCu / 15) * 100));
-  }
-  const cycleMax = computeAccountCycleMax(account);
-  const usable = account.is_contributor
-    ? Math.max(0, account.schedulable_cu ?? account.paid_cu_balance - (account.guardrails?.min_reserve_cu || 0))
-    : Math.max(0, account.paid_cu_balance);
-  return Math.max(0, Math.min(100, (usable / cycleMax) * 100));
-}
-
 function isAccountWarning(account: Account): boolean {
+  const prov = getAccountProvider(account);
+  if (prov === 'unknown') return false;
+  if (prov === 'ssh') {
+    const st = getSSHNodeDisplayState(account, false);
+    if (!st.schedulable) return true;
+    const expiry = getSSHRentalExpiryStatus(account.provider_meta?.rental_expires_at, false);
+    if (expiry.warning) return true;
+    return false;
+  }
   const pct = computeAccountRemainPct(account);
   if (account.expiring_soon_cu > 0) return true;
   if (pct <= 20) return true;
   return (
-    account.health === 'AUTH_EXPIRED' ||
-    account.health === 'PROXY_ERROR' ||
+    isAccountHealthCritical(account.health) ||
     account.health === 'COOLDOWN_RATE_LIMIT' ||
-    account.health === 'QUOTA_LOW_FREE_ONLY' ||
-    account.health === 'QUARANTINED_DENYLIST'
+    account.health === 'QUOTA_LOW_FREE_ONLY'
   );
 }
 
@@ -194,6 +165,12 @@ function formatDaysCountdownShort(isoDate: string | undefined, zh: boolean): str
 }
 
 function deriveBannerAccountName(account: Account, index: number, zh: boolean): string {
+  const prov = getAccountProvider(account);
+  if (prov !== 'colab') {
+    if (account.alias?.trim()) return account.alias.trim();
+    if (account.display_name?.trim()) return account.display_name.trim();
+    return `SSH #${index + 1}`;
+  }
   if (account.alias) {
     if (account.is_contributor) {
       const clean = account.alias.replace(/^Contrib-/i, '').trim();
@@ -292,28 +269,51 @@ export function ObservatoryPage({
     return m;
   }, [hardwareCatalog]);
 
-  // Tier counts for the Top Subscription Tier Filter Strip
+  // Exclude archived legacy unsupported provider rows from Observatory counts & banners (P1-7).
+  const supportedAccounts = useMemo(
+    () => filterSupportedPoolAccounts(accounts),
+    [accounts],
+  );
+
+  // Tier & Provider counts for the Top Filter Strip
   const tierCounts = useMemo(() => {
+    const colabOnly = supportedAccounts.filter((a) => getAccountProvider(a) === 'colab');
     return {
-      ALL: accounts.length,
-      AI_ULTRA: accounts.filter((a) => a.subscription_tier === 'AI_ULTRA').length,
-      PRO_PLUS: accounts.filter((a) => a.subscription_tier === 'PRO_PLUS' && !a.is_contributor).length +
-        accounts.filter((a) => a.subscription_tier === 'PRO_PLUS' && a.is_contributor).length,
-      PRO: accounts.filter((a) => a.subscription_tier === 'PRO').length,
-      CONTRIBUTOR: accounts.filter((a) => a.is_contributor).length,
+      ALL: supportedAccounts.length,
+      AI_ULTRA: colabOnly.filter((a) => a.subscription_tier === 'AI_ULTRA').length,
+      PRO_PLUS: colabOnly.filter((a) => a.subscription_tier === 'PRO_PLUS').length,
+      PRO: colabOnly.filter((a) => a.subscription_tier === 'PRO').length,
+      SSH: supportedAccounts.filter(isSSHAccount).length,
+      CONTRIBUTOR: supportedAccounts.filter((a) => a.is_contributor).length,
     };
-  }, [accounts]);
+  }, [supportedAccounts]);
+
+  // Aggregate schedulable external SSH GPU slots for the Global Health Eyebrow (P1-8)
+  const externalStats = useMemo(() => {
+    let sshTotal = 0;
+    let sshFree = 0;
+    for (const a of supportedAccounts) {
+      if (isSSHAccount(a)) {
+        const st = getSSHNodeDisplayState(a, false);
+        sshTotal += st.totalSlots;
+        if (st.schedulable) {
+          sshFree += st.freeSlots;
+        }
+      }
+    }
+    return { sshTotal, sshFree };
+  }, [supportedAccounts]);
 
   // Global health partition
   const { warningAccounts, abundantAccounts } = useMemo(() => {
     const warn: Account[] = [];
     const ok: Account[] = [];
-    for (const a of accounts) {
+    for (const a of supportedAccounts) {
       if (isAccountWarning(a)) warn.push(a);
       else ok.push(a);
     }
     return { warningAccounts: warn, abundantAccounts: ok };
-  }, [accounts]);
+  }, [supportedAccounts]);
 
   // Total G4 equivalent hours & Total Cycle Quota CU for the Global Quota Health Banner eyebrow
   const g4TotalHours = useMemo(() => {
@@ -338,17 +338,19 @@ export function ObservatoryPage({
   const filteredAccounts = useMemo(() => {
     const matching = accounts.filter((a) => {
       if (tierFilter === 'ALL') return true;
+      if (tierFilter === 'SSH') return isSSHAccount(a);
       if (tierFilter === 'CONTRIBUTOR') return a.is_contributor;
-      return a.subscription_tier === tierFilter;
+      return getAccountProvider(a) === 'colab' && a.subscription_tier === tierFilter;
     });
 
     return [...matching].sort((a, b) => {
       const rankOf = (acc: Account): number => {
         if (isAccountWarning(acc)) return 0;
-        if (acc.is_contributor) return 1;
-        if (acc.active_assignments > 0 || acc.live_burn_rate_cu_hr > 0) return 2;
-        if (acc.subscription_tier === 'AI_ULTRA') return 3;
-        return 4;
+        if (isSSHAccount(acc)) return 1;
+        if (acc.is_contributor) return 2;
+        if (acc.active_assignments > 0 || acc.live_burn_rate_cu_hr > 0) return 3;
+        if (acc.subscription_tier === 'AI_ULTRA') return 4;
+        return 5;
       };
       const diff = rankOf(a) - rankOf(b);
       if (diff !== 0) return diff;
@@ -368,6 +370,15 @@ export function ObservatoryPage({
 
   // Compute 8-tier equivalence rows for either Pool-Total or Single-Account
   const matrixRows = useMemo(() => {
+    const activeColabAccounts = accounts.filter(
+      (a) =>
+        getAccountProvider(a) === 'colab' &&
+        a.enabled &&
+        a.health !== 'REVOKED_BY_USER' &&
+        a.health !== 'AUTH_EXPIRED' &&
+        a.health !== 'QUARANTINED_DENYLIST',
+    );
+
     return ALL_ACCELERATORS.map((acc) => {
       const spec = specByAcc.get(acc)!;
 
@@ -375,14 +386,9 @@ export function ObservatoryPage({
         const acct = effectiveSelectedAccount;
         const ent = acct.gpu_entitlements?.[acc];
         const precomputed = acct.gpu_equivalence?.[acc];
-        const allowedGPUs = acct.guardrails?.allowed_gpus ?? [];
-        const isLocked =
-          Boolean(precomputed?.locked) ||
-          ent?.status === 'TIER_RESTRICTED' ||
-          ent?.status === 'INELIGIBLE' ||
-          (acct.is_contributor &&
-            allowedGPUs.length > 0 &&
-            !allowedGPUs.includes(acc));
+        const cls = classifyGPUEntitlement(acct, acc);
+        const isLocked = cls.state === 'locked';
+        const isCooldown = cls.state === 'cooldown';
 
         const rate =
           ent?.calibrated_burn_rate ||
@@ -395,6 +401,8 @@ export function ObservatoryPage({
           ? Math.max(0, acct.schedulable_cu ?? acct.paid_cu_balance - (acct.guardrails?.min_reserve_cu ?? 0))
           : Math.max(0, acct.paid_cu_balance);
 
+        // Keep estimated hours visible during temporary capacity cooldown so users
+        // aren't misled into thinking their plan lost support for this GPU.
         const hours = isLocked ? 0 : rate > 0 ? usableCu / rate : 0;
 
         return {
@@ -402,12 +410,15 @@ export function ObservatoryPage({
           burnRate: rate,
           calibrationSource: calSource,
           hours,
-          eligibleAccounts: isLocked ? 0 : 1,
-          maxParallelSlots: isLocked ? 0 : acct.max_concurrent_vms,
+          eligibleAccounts: isLocked || isCooldown ? 0 : 1,
+          cooldownAccounts: isCooldown ? 1 : 0,
+          maxParallelSlots: isLocked || isCooldown ? 0 : acct.max_concurrent_vms,
           freeWindows:
             spec.free_tier_eligible && (acct.free_quota?.remaining_free_cu ?? 0) > 0 ? 1 : 0,
           locked: isLocked,
-          lockReason: ent?.reason,
+          cooldown: isCooldown,
+          statusState: cls.state,
+          lockReason: cls.reason,
         };
       }
 
@@ -416,28 +427,82 @@ export function ObservatoryPage({
       const rate = poolEq?.burn_rate_cu_hr || spec.default_burn_rate_cu_hr;
       const calSource = poolEq?.calibration_source || 'reference';
 
+      // Inspect per-account entitlements across Colab accounts to distinguish
+      // pool-wide temporary capacity cooldown vs genuine plan ineligibility.
+      const availableAccts: Account[] = [];
+      const cooldownAccts: { acct: Account; reason?: string }[] = [];
+      const lockedAccts: { acct: Account; reason?: string }[] = [];
+      for (const a of activeColabAccounts) {
+        const cls = classifyGPUEntitlement(a, acc);
+        if (cls.state === 'available') {
+          if (a.health === 'COOLDOWN_RATE_LIMIT') {
+            cooldownAccts.push({ acct: a, reason: 'rate limit cooldown' });
+          } else {
+            availableAccts.push(a);
+          }
+        } else if (cls.state === 'cooldown') {
+          cooldownAccts.push({ acct: a, reason: cls.reason });
+        } else {
+          lockedAccts.push({ acct: a, reason: cls.reason });
+        }
+      }
+
+      const allEligibleInCooldown =
+        (availableAccts.length === 0 && cooldownAccts.length > 0) ||
+        (Boolean(poolEq?.locked) && availableAccts.length > 0);
+      const genuinelyLocked =
+        activeColabAccounts.length > 0
+          ? availableAccts.length === 0 && cooldownAccts.length === 0
+          : Boolean(poolEq?.locked);
+
       let hours = 0;
-      if (poolEq) {
+      if (allEligibleInCooldown) {
+        const basis =
+          cooldownAccts.length > 0 ? cooldownAccts.map((item) => item.acct) : availableAccts;
+        const cooldownCu = basis.reduce((sum, a) => {
+          const cu = deductReserves
+            ? Math.max(0, a.schedulable_cu ?? a.paid_cu_balance - (a.guardrails?.min_reserve_cu ?? 0))
+            : Math.max(0, a.paid_cu_balance);
+          return sum + cu;
+        }, 0);
+        hours = rate > 0 ? cooldownCu / rate : 0;
+      } else if (poolEq) {
         hours = deductReserves ? poolEq.schedulable_hours : poolEq.available_hours;
       } else {
         const baseCu = deductReserves ? summary.schedulable_cu : summary.total_available_cu;
         hours = rate > 0 ? baseCu / rate : 0;
       }
 
+      const effectiveCooldownCount =
+        cooldownAccts.length > 0 ? cooldownAccts.length : availableAccts.length;
+
       return {
         spec,
         burnRate: rate,
         calibrationSource: calSource,
         hours,
-        eligibleAccounts: poolEq?.eligible_accounts ?? summary.accounts_healthy,
-        maxParallelSlots: poolEq?.max_parallel_slots ?? summary.total_vm_slots,
+        eligibleAccounts: poolEq?.eligible_accounts ?? availableAccts.length ?? summary.accounts_healthy,
+        cooldownAccounts: effectiveCooldownCount,
+        maxParallelSlots: allEligibleInCooldown
+          ? 0
+          : poolEq?.max_parallel_slots ?? summary.total_vm_slots,
         freeWindows:
           poolEq?.free_windows_ready ?? (spec.free_tier_eligible ? summary.free_t4_windows_ready : 0),
-        locked: Boolean(poolEq?.locked),
-        lockReason: undefined,
+        locked: genuinelyLocked,
+        cooldown: allEligibleInCooldown,
+        statusState: allEligibleInCooldown
+          ? ('cooldown' as const)
+          : genuinelyLocked
+            ? ('locked' as const)
+            : ('available' as const),
+        lockReason: allEligibleInCooldown
+          ? cooldownAccts[0]?.reason
+          : genuinelyLocked
+            ? lockedAccts[0]?.reason
+            : undefined,
       };
     });
-  }, [deductReserves, effectiveSelectedAccount, matrixScope, specByAcc, summary, zh]);
+  }, [accounts, deductReserves, effectiveSelectedAccount, matrixScope, specByAcc, summary]);
 
   // Calculator maths (`1 GPU x 8h == 4 GPUs x 2h`)
   const simMetrics = useMemo(() => {
@@ -490,9 +555,12 @@ export function ObservatoryPage({
     { key: 'AI_ULTRA', label: 'AI Ultra', count: tierCounts.AI_ULTRA },
     { key: 'PRO_PLUS', label: 'Colab Pro+', count: tierCounts.PRO_PLUS },
     { key: 'PRO', label: 'Colab Pro', count: tierCounts.PRO },
+    ...(tierCounts.SSH > 0
+      ? [{ key: 'SSH' as TierFilter, label: zh ? 'SSH 显卡' : 'SSH GPU', count: tierCounts.SSH }]
+      : []),
   ];
 
-  // Ordered banner summary pills: expiring/warning (Coral) -> contributor (Sky) -> healthy (Emerald)
+  // Ordered banner summary pills: expiring/warning (Coral) -> SSH -> contributor (Sky) -> healthy (Emerald)
   const bannerPills = useMemo(() => {
     const ordered = [...accounts].sort((a, b) => {
       const score = (x: Account) => (isAccountWarning(x) ? 0 : x.is_contributor ? 1 : 2);
@@ -500,8 +568,29 @@ export function ObservatoryPage({
     });
 
     return ordered.map((acct, idx) => {
+      const prov = getAccountProvider(acct);
       const name = deriveBannerAccountName(acct, idx, zh);
       const pct = Math.round(computeAccountRemainPct(acct));
+
+      if (prov === 'ssh') {
+        const sc = getSSHSlotCounts(acct);
+        const expiry = getSSHRentalExpiryStatus(acct.provider_meta?.rental_expires_at, zh);
+        return {
+          id: acct.id,
+          tone: (expiry.urgent
+            ? 'coral'
+            : expiry.warning
+              ? 'amber'
+              : 'emerald') as SemanticTone,
+          text: expiry.hasExpiry
+            ? zh
+              ? `${name} · ${sc.free}/${sc.total} 卡空闲 · ${expiry.badgeText}`
+              : `${name} · ${sc.free}/${sc.total} GPUs free · ${expiry.badgeText}`
+            : zh
+              ? `${name} · ${sc.free}/${sc.total} 卡空闲`
+              : `${name} · ${sc.free}/${sc.total} GPUs free`,
+        };
+      }
 
       if (acct.expiring_soon_cu > 0) {
         const days = formatDaysCountdownShort(acct.earliest_batch_expires_at, zh);
@@ -671,13 +760,17 @@ export function ObservatoryPage({
             <span className="text-[11.5px] text-fg-muted">
               {zh ? (
                 <>
-                  可自由调度 <AnimatedNumber value={summary.schedulable_cu} format={fmtCU0} /> CU · ≈ $
-                  <AnimatedNumber value={summary.estimated_value_usd} format={fmtCU} />
+                  可自由调度 <AnimatedNumber value={summary.schedulable_cu} format={fmtCU0} /> CU
+                  {externalStats.sshTotal > 0 && (
+                    <> · SSH {externalStats.sshFree}/{externalStats.sshTotal} 卡空闲</>
+                  )}
                 </>
               ) : (
                 <>
-                  Schedulable <AnimatedNumber value={summary.schedulable_cu} format={fmtCU0} /> CU · ≈ $
-                  <AnimatedNumber value={summary.estimated_value_usd} format={fmtCU} />
+                  Schedulable <AnimatedNumber value={summary.schedulable_cu} format={fmtCU0} /> CU
+                  {externalStats.sshTotal > 0 && (
+                    <> · SSH {externalStats.sshFree}/{externalStats.sshTotal} GPUs free</>
+                  )}
                 </>
               )}
             </span>
@@ -837,6 +930,12 @@ export function ObservatoryPage({
                       </span>
                       {standbyAccounts.map((st) => {
                         const pct = Math.round(computeAccountRemainPct(st));
+                        const stProv = getAccountProvider(st);
+                        const stSlots = stProv === 'ssh' ? getSSHSlotCounts(st) : null;
+                        const stMeta =
+                          stProv === 'ssh' && stSlots
+                            ? `${stSlots.free}/${stSlots.total} GPU`
+                            : `${formatCU(st.paid_cu_balance, 0)} CU (${pct}%)`;
                         return (
                           <button
                             key={st.id}
@@ -852,11 +951,9 @@ export function ObservatoryPage({
                               showValue={false}
                             />
                             <span className="font-medium">
-                              {st.alias || displayEmail(st.email)}
+                              {getAccountPrimaryTitle(st, displayEmail)}
                             </span>
-                            <span className="text-fg-muted">
-                              {formatCU(st.paid_cu_balance, 0)} CU ({pct}%)
-                            </span>
+                            <span className="text-fg-muted">{stMeta}</span>
                           </button>
                         );
                       })}
@@ -926,12 +1023,23 @@ export function ObservatoryPage({
                 aria-label={t('matrix.scope_account')}
                 className="ui-input ch-num w-auto max-w-[240px]"
               >
-                {accounts.map((acc) => (
-                  <option key={acc.id} value={acc.id}>
-                    {acc.alias ? `${acc.alias} · ` : ''}
-                    {displayEmail(acc.email)} ({formatCU(acc.schedulable_cu, 1)} CU)
-                  </option>
-                ))}
+                {accounts.map((acc) => {
+                  const p = getAccountProvider(acc);
+                  if (p === 'ssh') {
+                    const slots = getSSHSlotCounts(acc);
+                    return (
+                      <option key={acc.id} value={acc.id}>
+                        [SSH] {getAccountPrimaryTitle(acc, displayEmail)} ({slots.free}/{slots.total} GPU)
+                      </option>
+                    );
+                  }
+                  return (
+                    <option key={acc.id} value={acc.id}>
+                      {acc.alias ? `${acc.alias} · ` : ''}
+                      {displayEmail(acc.email)} ({formatCU(acc.schedulable_cu, 1)} CU)
+                    </option>
+                  );
+                })}
               </select>
             )}
 
@@ -1161,8 +1269,8 @@ export function ObservatoryPage({
             {matrixRows.map((row) => {
               const { spec } = row;
               const selectedForSim = shardCalcOpen && simGpu === spec.accelerator;
-              const lockReason = localizeLockReason(row.lockReason, zh);
-              const description = lockReason || describeWorkload(spec, zh);
+              const friendlyReason = formatFriendlyGpuReason(row.lockReason, row.statusState, zh);
+              const description = friendlyReason || describeWorkload(spec, zh);
 
               return (
                 <div
@@ -1195,27 +1303,40 @@ export function ObservatoryPage({
                     <CalibrationPill source={row.calibrationSource} zh={zh} />
                   </div>
 
-                  <div className="flex items-baseline justify-between gap-2 min-h-[28px]">
-                    {row.locked ? (
-                      <StatusPill tone="amber" icon={<Lock />}>
-                        {t('matrix.locked')}
-                      </StatusPill>
-                    ) : (
-                      <AnimatedNumber
-                        value={row.hours}
-                        format={fmtHours}
-                        className="text-[22px] leading-7 font-bold tracking-tight text-fg"
-                      />
+                  <div className="space-y-1.5">
+                    <div className="flex items-baseline justify-between gap-2 min-h-[28px]">
+                      {row.locked ? (
+                        <StatusPill tone="amber" icon={<Lock />}>
+                          {t('matrix.locked')}
+                        </StatusPill>
+                      ) : (
+                        <AnimatedNumber
+                          value={row.hours}
+                          format={fmtHours}
+                          className={cn(
+                            'text-[22px] leading-7 font-bold tracking-tight',
+                            row.cooldown ? 'text-[var(--amber-text)] opacity-85' : 'text-fg',
+                          )}
+                        />
+                      )}
+                      <span className="ch-num text-[11.5px] text-fg-muted shrink-0">
+                        @ {formatCU(row.burnRate)} CU/h
+                      </span>
+                    </div>
+
+                    {row.cooldown && (
+                      <div>
+                        <StatusPill tone="amber" size="xs" icon={<Clock />}>
+                          {t('matrix.cooldown')}
+                        </StatusPill>
+                      </div>
                     )}
-                    <span className="ch-num text-[11.5px] text-fg-muted shrink-0">
-                      @ {formatCU(row.burnRate)} CU/h
-                    </span>
                   </div>
 
                   <div
                     className={cn(
                       'text-[11.5px] leading-relaxed line-clamp-2 min-h-[36px]',
-                      lockReason ? 'text-[var(--amber-text)]' : 'text-fg-secondary',
+                      friendlyReason ? 'text-[var(--amber-text)]' : 'text-fg-secondary',
                     )}
                     title={description}
                   >
@@ -1224,9 +1345,13 @@ export function ObservatoryPage({
 
                   <div className="mt-auto border-t border-line-faint pt-2 text-[11px] ch-num text-fg-muted flex items-center justify-between gap-2">
                     <span className="truncate min-w-0">
-                      {zh
-                        ? `${row.eligibleAccounts} 个账号 · 可同开 ${row.maxParallelSlots} 台`
-                        : `${row.eligibleAccounts} accts · ${row.maxParallelSlots} at once`}
+                      {row.cooldown
+                        ? zh
+                          ? `${row.cooldownAccounts} 个账号冷却中 · 稍后自动恢复`
+                          : `${row.cooldownAccounts} acct${row.cooldownAccounts > 1 ? 's' : ''} cooling down`
+                        : zh
+                          ? `${row.eligibleAccounts} 个账号 · 可同开 ${row.maxParallelSlots} 台`
+                          : `${row.eligibleAccounts} accts · ${row.maxParallelSlots} at once`}
                     </span>
                     {row.freeWindows > 0 ? (
                       <span className="whitespace-nowrap shrink-0 font-semibold text-[var(--emerald-text)]">
@@ -1275,6 +1400,189 @@ function AccountQuotaCard({
 }) {
   const { locale, displayEmail } = useI18n();
   const zh = locale === 'zh-CN';
+  const prov = getAccountProvider(account);
+
+  // Dedicated crisp Bento Card rendering for SSH GPU / CPU-only nodes (P1-8, P2-10)
+  if (prov === 'ssh') {
+    const slots = getSSHSlotCounts(account);
+    const sshState = getSSHNodeDisplayState(account, zh);
+    const expiry = getSSHRentalExpiryStatus(account.provider_meta?.rental_expires_at, zh);
+    const expiryPct = expiry.hasExpiry
+      ? expiry.expired
+        ? 0
+        : Math.min(100, Math.max(8, Math.round((expiry.daysLeft / 30) * 100)))
+      : 100;
+    const semanticTone: SemanticTone = sshState.tone;
+    const ringTone: QuotaRingTone = sshState.ringTone;
+    const iconIsCoral = sshState.tone === 'coral';
+    const cardTitle = getAccountPrimaryTitle(account, displayEmail);
+    const hostLine = account.provider_meta?.ssh_host
+      ? `${account.provider_meta.ssh_user || 'root'}@${account.provider_meta.ssh_host}:${account.provider_meta.ssh_port || 22}`
+      : displayEmail(account.email);
+    const rateText = formatHourlyRate(
+      account.provider_meta?.cost_usd_per_hr,
+      account.provider_meta?.currency,
+      zh,
+    );
+
+    return (
+      <LayeredCard
+        padding="md"
+        interactive
+        staggerIndex={staggerIndex}
+        onClick={onOpenPool}
+        className={cn('rounded-[20px]', !account.enabled && 'opacity-70')}
+      >
+        <div className="flex flex-col justify-between gap-4 h-full">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <span
+                className="w-9 h-9 rounded-[11px] border flex items-center justify-center shrink-0"
+                style={{
+                  color: iconIsCoral ? 'var(--coral-text)' : 'var(--emerald-text)',
+                  backgroundColor: iconIsCoral ? 'var(--coral-soft)' : 'var(--emerald-soft)',
+                  borderColor: iconIsCoral ? 'var(--coral-border)' : 'var(--emerald-border)',
+                }}
+                aria-hidden="true"
+              >
+                <Server className="w-4 h-4" />
+              </span>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                  <h3 className="text-[15.5px] font-bold tracking-tight text-fg truncate">
+                    {cardTitle}
+                  </h3>
+                  <PlatformProviderBadge account={account} showHours={false} />
+                  <StatusPill
+                    tone={semanticTone}
+                    size="xs"
+                    className="shrink-0"
+                    title={sshState.healthReason || undefined}
+                  >
+                    {sshState.badgeText}
+                  </StatusPill>
+                </div>
+                <p className="mt-0.5 text-[12px] text-fg-muted truncate ch-num" title={hostLine}>
+                  {hostLine} · {formatSSHAuthBadge(account.provider_meta, zh)}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {onRefresh && (
+                <IconButton
+                  label={zh ? '刷新 SSH 槽位' : 'Refresh SSH slots'}
+                  size="sm"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onRefresh();
+                  }}
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                </IconButton>
+              )}
+              <CircularQuotaRing
+                value={sshState.ringPct}
+                size={46}
+                strokeWidth={3.6}
+                tone={ringTone}
+                label={sshState.ringLabel}
+              />
+            </div>
+          </div>
+
+          {sshState.healthReason && !sshState.schedulable && (
+            <div
+              className="rounded-xl border px-2.5 py-1.5 text-[11.5px] leading-snug truncate"
+              style={{
+                backgroundColor: 'var(--coral-soft)',
+                borderColor: 'var(--coral-border)',
+                color: 'var(--coral-text)',
+              }}
+              title={sshState.healthReason}
+            >
+              {sshState.healthReason}
+            </div>
+          )}
+
+          <div className="space-y-3.5 py-0.5">
+            <div className="space-y-1.5">
+              <div className="flex items-baseline justify-between gap-2 text-[12px]">
+                <span className="text-fg-secondary truncate">
+                  {sshState.kind === 'cpu_only'
+                    ? zh
+                      ? `纯 CPU 节点 · 内存余量`
+                      : 'CPU-only node · RAM free'
+                    : zh
+                      ? `SSH GPU 槽位 · ${sshState.freeSlots} / ${slots.total} 空闲`
+                      : `SSH GPU slots · ${sshState.freeSlots} / ${slots.total} idle`}
+                </span>
+                <span className="ch-num text-[12.5px] font-bold text-fg shrink-0">
+                  {sshState.barPct}%
+                </span>
+              </div>
+              <SegmentedQuotaBar
+                value={sshState.barPct}
+                segments={22}
+                tone={sshState.barTone}
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-baseline justify-between gap-2 text-[12px]">
+                <span className="text-fg-secondary truncate">
+                  {expiry.hasExpiry
+                    ? zh
+                      ? `租期预警倒计时 · ${expiry.badgeText}`
+                      : `Rental expiry countdown · ${expiry.badgeText}`
+                    : zh
+                      ? '自有 / 无固定租期限制 · 随时可用'
+                      : 'Dedicated / No fixed rental expiry'}
+                </span>
+                <span
+                  className={cn(
+                    'ch-num text-[12px] font-bold shrink-0',
+                    expiry.urgent
+                      ? 'text-[var(--coral-text)]'
+                      : expiry.warning
+                        ? 'text-[var(--amber-text)]'
+                        : 'text-fg',
+                  )}
+                >
+                  {expiry.hasExpiry ? expiry.badgeText : '∞'}
+                </span>
+              </div>
+              <SegmentedQuotaBar
+                value={expiryPct}
+                segments={22}
+                tone={expiry.urgent ? 'coral' : expiry.warning ? 'amber' : 'sky'}
+              />
+            </div>
+          </div>
+
+          <div className="pt-3.5 border-t border-line-faint flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[12px] text-fg-muted ch-num truncate">
+              {formatSSHGpuSummaryPill(account, zh)}
+              {formatSSHHostSpecsCompact(account.provider_meta, zh)
+                ? ` · ${formatSSHHostSpecsCompact(account.provider_meta, zh)}`
+                : ''}
+              {rateText ? ` · ${rateText}` : ''}
+            </span>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenPool();
+              }}
+              className="inline-flex items-center gap-1 h-6 px-2.5 rounded-full text-[11.5px] font-medium bg-surface-1 border border-line text-fg-secondary hover:text-fg hover:border-line-strong transition-colors cursor-pointer"
+            >
+              <span>{zh ? '管理 / 退租清理' : 'Manage / Wipe'}</span>
+            </button>
+          </div>
+        </div>
+      </LayeredCard>
+    );
+  }
 
   const cycleTotalCu = computeAccountCycleTotal(account);
   const cycleMax = computeAccountCycleMax(account);

@@ -729,6 +729,7 @@ func (s *Service) ImportCredentials(ctx context.Context, req models.CredentialIm
 	}
 
 	var parsedList []ParsedOAuthCredential
+	var portableSSHEntries []models.PortableAccountEntry
 
 	switch format {
 	case "discovered":
@@ -796,6 +797,10 @@ func (s *Service) ImportCredentials(ctx context.Context, req models.CredentialIm
 			}
 		}
 		for _, entry := range bundle.Accounts {
+			if models.NormalizeProviderType(string(entry.Provider)) == models.ProviderSSH && strings.TrimSpace(entry.SSHSecretJSON) != "" {
+				portableSSHEntries = append(portableSSHEntries, entry)
+				continue
+			}
 			parsedList = append(parsedList, portableEntryToParsed(entry))
 		}
 
@@ -840,6 +845,10 @@ func (s *Service) ImportCredentials(ctx context.Context, req models.CredentialIm
 					}
 				}
 				for _, entry := range bundle.Accounts {
+					if models.NormalizeProviderType(string(entry.Provider)) == models.ProviderSSH && strings.TrimSpace(entry.SSHSecretJSON) != "" {
+						portableSSHEntries = append(portableSSHEntries, entry)
+						continue
+					}
 					parsedList = append(parsedList, portableEntryToParsed(entry))
 				}
 			} else {
@@ -855,9 +864,18 @@ func (s *Service) ImportCredentials(ctx context.Context, req models.CredentialIm
 		return nil, fmt.Errorf("pool: unsupported credential import format %q", req.Format)
 	}
 
-	imported := make([]*models.Account, 0, len(parsedList))
+	imported := make([]*models.Account, 0, len(parsedList)+len(portableSSHEntries))
 	for _, cred := range parsedList {
 		acc, skipped, err := s.upsertImportedCredential(ctx, cred, req.DefaultGroups, req.DefaultProxyID, strategy)
+		if err != nil {
+			return nil, err
+		}
+		if !skipped && acc != nil {
+			imported = append(imported, acc)
+		}
+	}
+	for _, entry := range portableSSHEntries {
+		acc, skipped, err := s.upsertImportedSSHAccount(ctx, entry, req.DefaultGroups, req.DefaultProxyID, strategy)
 		if err != nil {
 			return nil, err
 		}
@@ -870,6 +888,96 @@ func (s *Service) ImportCredentials(ctx context.Context, req models.CredentialIm
 		s.publish(models.WSEventQuotaUpdated, summary)
 	}
 	return imported, nil
+}
+
+func (s *Service) upsertImportedSSHAccount(
+	ctx context.Context,
+	entry models.PortableAccountEntry,
+	defaultGroups []string,
+	defaultProxyID string,
+	strategy models.ImportConflictStrategy,
+) (*models.Account, bool, error) {
+	if entry.ProviderMeta == nil || strings.TrimSpace(entry.ProviderMeta.SSHHost) == "" {
+		return nil, true, nil
+	}
+	if _, err := ParseSSHSecret(entry.SSHSecretJSON); err != nil {
+		return nil, false, err
+	}
+	host := strings.TrimSpace(entry.ProviderMeta.SSHHost)
+	port := entry.ProviderMeta.SSHPort
+	if port <= 0 {
+		port = 22
+	}
+	user := strings.TrimSpace(entry.ProviderMeta.SSHUser)
+	if user == "" {
+		user = "root"
+	}
+	email := strings.TrimSpace(entry.Email)
+	if email == "" {
+		email = fmt.Sprintf("ssh://%s@%s:%d", user, host, port)
+	}
+
+	proxyID := strings.TrimSpace(defaultProxyID)
+	if strings.TrimSpace(entry.ProxyURL) != "" {
+		if pid, err := s.ensureProxyForURL(ctx, entry.ProxyURL, ""); err == nil {
+			proxyID = pid
+		}
+	}
+
+	existing, _ := s.st.GetAccountByEmail(ctx, email)
+	if existing != nil && strategy == models.ConflictSkip {
+		return nil, true, nil
+	}
+	now := s.now()
+	acc := existing
+	if acc == nil {
+		acc = &models.Account{
+			ID:               models.NewPrefixedID("acc_"),
+			Email:            email,
+			Provider:         models.ProviderSSH,
+			SubscriptionTier: models.TierFree,
+			Health:           models.HealthHealthy,
+			Enabled:          true,
+			Priority:         10,
+			CreatedAt:        now,
+		}
+	}
+	acc.Provider = models.ProviderSSH
+	if strings.TrimSpace(entry.Alias) != "" {
+		acc.Alias = strings.TrimSpace(entry.Alias)
+		acc.DisplayName = acc.Alias
+	}
+	if strings.TrimSpace(entry.Notes) != "" {
+		acc.Notes = strings.TrimSpace(entry.Notes)
+	}
+	if len(entry.Groups) > 0 {
+		acc.Groups = uniqueStrings(append(acc.Groups, entry.Groups...))
+	} else if len(defaultGroups) > 0 {
+		acc.Groups = uniqueStrings(append(acc.Groups, defaultGroups...))
+	}
+	if len(entry.Tags) > 0 {
+		acc.Tags = uniqueStrings(append(acc.Tags, entry.Tags...))
+	}
+	if proxyID != "" {
+		acc.ProxyID = proxyID
+	}
+	metaCopy := *entry.ProviderMeta
+	metaCopy.SSHHost = host
+	metaCopy.SSHPort = port
+	metaCopy.SSHUser = user
+	acc.ProviderMeta = &metaCopy
+	encSec, err := s.cipher.EncryptStringWithAAD(entry.SSHSecretJSON, sshSecretAAD(acc.ID, host, port, user))
+	if err != nil {
+		return nil, false, err
+	}
+	acc.EncryptedProviderSecret = encSec
+	acc.UpdatedAt = now
+	s.recomputeAccountDerivedFields(ctx, acc)
+	if err := s.st.SaveAccount(ctx, acc); err != nil {
+		return nil, false, err
+	}
+	s.publish(models.WSEventAccountUpdated, acc)
+	return acc, false, nil
 }
 
 func portableEntryToParsed(entry models.PortableAccountEntry) ParsedOAuthCredential {
@@ -1152,6 +1260,39 @@ func (s *Service) ExportVaultBundle(ctx context.Context, req models.CredentialEx
 			continue
 		}
 		if len(allowIDs) > 0 && !allowIDs[acc.ID] {
+			continue
+		}
+
+		if acc.EffectiveProvider() == models.ProviderSSH {
+			rawSSHSec, _, secErr := s.AcquireProviderSecret(ctx, acc.ID)
+			if secErr != nil || strings.TrimSpace(rawSSHSec) == "" {
+				continue
+			}
+			proxyURL := ""
+			if acc.ProxyID != "" {
+				usedProxyIDs[acc.ProxyID] = true
+				if p, pErr := s.st.GetProxy(ctx, acc.ProxyID); pErr == nil && p != nil {
+					proxyURL = p.URL
+				}
+			}
+			var metaCopy *models.ProviderAccountMeta
+			if acc.ProviderMeta != nil {
+				mc := *acc.ProviderMeta
+				metaCopy = &mc
+			}
+			entries = append(entries, models.PortableAccountEntry{
+				Email:            acc.Email,
+				Alias:            acc.Alias,
+				Notes:            acc.Notes,
+				Provider:         models.ProviderSSH,
+				ProviderMeta:     metaCopy,
+				SSHSecretJSON:    rawSSHSec,
+				SubscriptionTier: acc.SubscriptionTier,
+				Groups:           acc.Groups,
+				Tags:             acc.Tags,
+				ProxyURL:         proxyURL,
+				Guardrails:       acc.Guardrails,
+			})
 			continue
 		}
 

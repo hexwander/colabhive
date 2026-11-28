@@ -185,6 +185,39 @@ type iCoreWebView2 struct {
 	vtbl *iCoreWebView2Vtbl
 }
 
+// ICoreWebView2_2 ({9e8f0cf8-e670-4b5e-b2bc-73e061e3184c})
+type iCoreWebView2_2Vtbl struct {
+	iCoreWebView2Vtbl
+	AddWebResourceResponseReceived    comProc
+	RemoveWebResourceResponseReceived comProc
+	NavigateWithWebResourceRequest    comProc
+	AddDomContentLoaded               comProc
+	RemoveDomContentLoaded            comProc
+	GetCookieManager                  comProc
+	GetEnvironment                    comProc
+}
+
+// ICoreWebView2_3 ({a0d6df20-3b92-416d-aa0c-437a9c727857}) — TrySuspend / Resume for low idle RAM & CPU
+type iCoreWebView2_3Vtbl struct {
+	iCoreWebView2_2Vtbl
+	TrySuspend                          comProc
+	Resume                              comProc
+	GetIsSuspended                      comProc
+	SetVirtualHostNameToFolderMapping   comProc
+	ClearVirtualHostNameToFolderMapping comProc
+}
+
+type iCoreWebView2_3 struct {
+	vtbl *iCoreWebView2_3Vtbl
+}
+
+var iidICoreWebView2_3 = windows.GUID{
+	Data1: 0xa0d6df20,
+	Data2: 0x3b92,
+	Data3: 0x416d,
+	Data4: [8]byte{0xaa, 0x0c, 0x43, 0x7a, 0x9c, 0x72, 0x78, 0x57},
+}
+
 // ICoreWebView2Settings ({e562e4f0-d7fa-43ac-8d71-c05150499f00})
 type iCoreWebView2SettingsVtbl struct {
 	iUnknownVtbl
@@ -226,6 +259,37 @@ type iCoreWebView2WebMessageReceivedEventArgsVtbl struct {
 
 type iCoreWebView2WebMessageReceivedEventArgs struct {
 	vtbl *iCoreWebView2WebMessageReceivedEventArgsVtbl
+}
+
+// ICoreWebView2NavigationStartingEventArgs ({5b495469-e119-438a-9b18-7604f25f2e49})
+type iCoreWebView2NavigationStartingEventArgsVtbl struct {
+	iUnknownVtbl
+	GetUri             comProc
+	GetIsUserInitiated comProc
+	GetIsRedirected    comProc
+	GetRequestHeaders  comProc
+	GetCancel          comProc
+	PutCancel          comProc
+	GetNavigationID    comProc
+}
+
+type iCoreWebView2NavigationStartingEventArgs struct {
+	vtbl *iCoreWebView2NavigationStartingEventArgsVtbl
+}
+
+// ICoreWebView2NewWindowRequestedEventArgs ({34acb11c-fc37-4418-9132-f9c21d1eafb9})
+type iCoreWebView2NewWindowRequestedEventArgsVtbl struct {
+	iUnknownVtbl
+	GetUri             comProc
+	PutNewWindow       comProc
+	GetNewWindow       comProc
+	PutHandled         comProc
+	GetHandled         comProc
+	GetIsUserInitiated comProc
+}
+
+type iCoreWebView2NewWindowRequestedEventArgs struct {
+	vtbl *iCoreWebView2NewWindowRequestedEventArgsVtbl
 }
 
 // ICoreWebView2NavigationCompletedEventArgs
@@ -314,6 +378,30 @@ type webMsgHandler struct {
 
 var webMsgVtblSingleton *webMsgHandlerVtbl
 
+type navStartingHandlerVtbl struct {
+	iUnknownVtbl
+	Invoke comProc
+}
+
+type navStartingHandler struct {
+	vtbl *navStartingHandlerVtbl
+	surf *webviewSurface
+}
+
+var navStartingVtblSingleton *navStartingHandlerVtbl
+
+type newWindowHandlerVtbl struct {
+	iUnknownVtbl
+	Invoke comProc
+}
+
+type newWindowHandler struct {
+	vtbl *newWindowHandlerVtbl
+	surf *webviewSurface
+}
+
+var newWindowVtblSingleton *newWindowHandlerVtbl
+
 type navCompletedHandlerVtbl struct {
 	iUnknownVtbl
 	Invoke comProc
@@ -337,6 +425,18 @@ type processFailedHandler struct {
 }
 
 var processFailedVtblSingleton *processFailedHandlerVtbl
+
+type trySuspendCompletedHandlerVtbl struct {
+	iUnknownVtbl
+	Invoke comProc
+}
+
+type trySuspendCompletedHandler struct {
+	vtbl *trySuspendCompletedHandlerVtbl
+	surf *webviewSurface
+}
+
+var trySuspendCompletedVtblSingleton *trySuspendCompletedHandlerVtbl
 
 type accelKeyHandlerVtbl struct {
 	iUnknownVtbl
@@ -398,6 +498,26 @@ func ensureComCallbackVtbls() {
 			})),
 		}
 
+		navStartingVtblSingleton = &navStartingHandlerVtbl{
+			iUnknownVtbl: baseUnk,
+			Invoke: comProc(windows.NewCallback(func(this *navStartingHandler, sender *iCoreWebView2, args *iCoreWebView2NavigationStartingEventArgs) uintptr {
+				if this != nil && this.surf != nil {
+					this.surf.onNavigationStarting(args)
+				}
+				return 0
+			})),
+		}
+
+		newWindowVtblSingleton = &newWindowHandlerVtbl{
+			iUnknownVtbl: baseUnk,
+			Invoke: comProc(windows.NewCallback(func(this *newWindowHandler, sender *iCoreWebView2, args *iCoreWebView2NewWindowRequestedEventArgs) uintptr {
+				if this != nil && this.surf != nil {
+					this.surf.onNewWindowRequested(args)
+				}
+				return 0
+			})),
+		}
+
 		navCompletedVtblSingleton = &navCompletedHandlerVtbl{
 			iUnknownVtbl: baseUnk,
 			Invoke: comProc(windows.NewCallback(func(this *navCompletedHandler, sender *iCoreWebView2, args *iCoreWebView2NavigationCompletedEventArgs) uintptr {
@@ -423,6 +543,16 @@ func ensureComCallbackVtbls() {
 			Invoke: comProc(windows.NewCallback(func(this *accelKeyHandler, sender *iCoreWebView2Controller, args *iCoreWebView2AcceleratorKeyPressedEventArgs) uintptr {
 				if this != nil && this.surf != nil {
 					this.surf.onAcceleratorKey(args)
+				}
+				return 0
+			})),
+		}
+
+		trySuspendCompletedVtblSingleton = &trySuspendCompletedHandlerVtbl{
+			iUnknownVtbl: baseUnk,
+			Invoke: comProc(windows.NewCallback(func(this *trySuspendCompletedHandler, errorCode uintptr, isSuccessful uintptr) uintptr {
+				if this != nil && this.surf != nil {
+					this.surf.onTrySuspendCompleted(errorCode, isSuccessful)
 				}
 				return 0
 			})),
@@ -561,6 +691,7 @@ type webviewSurface struct {
 	initialURL       string
 	pendingRoute     string
 	visible          bool
+	suspended        bool
 	ready            bool
 	failed           bool
 	navigated        bool
@@ -570,13 +701,17 @@ type webviewSurface struct {
 	lastRecoverAt    time.Time
 	autostart        bool
 
-	ctrl          *iCoreWebView2Controller
-	webview       *iCoreWebView2
-	ctrlHandler   *ctrlCompletedHandler
-	msgHandler    *webMsgHandler
-	navHandler    *navCompletedHandler
-	procHandler   *processFailedHandler
-	keyHandler    *accelKeyHandler
+	ctrl               *iCoreWebView2Controller
+	webview            *iCoreWebView2
+	webview3           *iCoreWebView2_3
+	ctrlHandler        *ctrlCompletedHandler
+	msgHandler         *webMsgHandler
+	navStartHandler    *navStartingHandler
+	newWinHandler      *newWindowHandler
+	navHandler         *navCompletedHandler
+	procHandler        *processFailedHandler
+	keyHandler         *accelKeyHandler
+	trySuspendHandler  *trySuspendCompletedHandler
 
 	onMessage     func(raw string)
 	onEscape      func()
@@ -609,9 +744,12 @@ func newWebviewSurface(
 	}
 	s.ctrlHandler = &ctrlCompletedHandler{vtbl: ctrlCompletedVtblSingleton, surf: s}
 	s.msgHandler = &webMsgHandler{vtbl: webMsgVtblSingleton, surf: s}
+	s.navStartHandler = &navStartingHandler{vtbl: navStartingVtblSingleton, surf: s}
+	s.newWinHandler = &newWindowHandler{vtbl: newWindowVtblSingleton, surf: s}
 	s.navHandler = &navCompletedHandler{vtbl: navCompletedVtblSingleton, surf: s}
 	s.procHandler = &processFailedHandler{vtbl: processFailedVtblSingleton, surf: s}
 	s.keyHandler = &accelKeyHandler{vtbl: accelKeyVtblSingleton, surf: s}
+	s.trySuspendHandler = &trySuspendCompletedHandler{vtbl: trySuspendCompletedVtblSingleton, surf: s}
 	return s
 }
 
@@ -670,6 +808,16 @@ func (s *webviewSurface) onControllerReady(errCode uintptr, ctrl *iCoreWebView2C
 	// do not call AddRef a second time (s.close() releases it once).
 	s.webview = wv
 
+	// Query ICoreWebView2_3 for TrySuspend / Resume (optional; older runtimes degrade gracefully).
+	var wv3 *iCoreWebView2_3
+	if hr3, _, _ := wv.vtbl.QueryInterface.Call(
+		uintptr(unsafe.Pointer(wv)),
+		uintptr(unsafe.Pointer(&iidICoreWebView2_3)),
+		uintptr(unsafe.Pointer(&wv3)),
+	); int32(hr3) >= 0 && wv3 != nil {
+		s.webview3 = wv3
+	}
+
 	// Configure native desktop settings
 	var settings *iCoreWebView2Settings
 	if shr, _, _ := wv.vtbl.GetSettings.Call(uintptr(unsafe.Pointer(wv)), uintptr(unsafe.Pointer(&settings))); int32(shr) >= 0 && settings != nil {
@@ -687,6 +835,16 @@ func (s *webviewSurface) onControllerReady(errCode uintptr, ctrl *iCoreWebView2C
 	_, _, _ = wv.vtbl.AddWebMessageReceived.Call(
 		uintptr(unsafe.Pointer(wv)),
 		uintptr(unsafe.Pointer(s.msgHandler)),
+		uintptr(unsafe.Pointer(&tok)),
+	)
+	_, _, _ = wv.vtbl.AddNavigationStarting.Call(
+		uintptr(unsafe.Pointer(wv)),
+		uintptr(unsafe.Pointer(s.navStartHandler)),
+		uintptr(unsafe.Pointer(&tok)),
+	)
+	_, _, _ = wv.vtbl.AddNewWindowRequested.Call(
+		uintptr(unsafe.Pointer(wv)),
+		uintptr(unsafe.Pointer(s.newWinHandler)),
 		uintptr(unsafe.Pointer(&tok)),
 	)
 	_, _, _ = wv.vtbl.AddNavigationCompleted.Call(
@@ -741,10 +899,74 @@ func buildWebViewBootstrapJS(autostart bool) string {
 	return BuildNativeWebViewBootstrapJS("windows", autostart, false)
 }
 
+func (s *webviewSurface) onNavigationStarting(args *iCoreWebView2NavigationStartingEventArgs) {
+	if args == nil {
+		return
+	}
+	var uriPtr *uint16
+	hr, _, _ := args.vtbl.GetUri.Call(
+		uintptr(unsafe.Pointer(args)),
+		uintptr(unsafe.Pointer(&uriPtr)),
+	)
+	if int32(hr) < 0 || uriPtr == nil {
+		_, _, _ = args.vtbl.PutCancel.Call(uintptr(unsafe.Pointer(args)), 1)
+		return
+	}
+	uri := windows.UTF16PtrToString(uriPtr)
+	windows.CoTaskMemFree(unsafe.Pointer(uriPtr))
+	if SameWebOrigin(uri, s.initialURL) {
+		return
+	}
+	// Block non-daemon navigation inside the privileged native-bridge WebView2;
+	// open legitimate external http/https links in the user's system browser.
+	_, _, _ = args.vtbl.PutCancel.Call(uintptr(unsafe.Pointer(args)), 1)
+	low := strings.ToLower(strings.TrimSpace(uri))
+	if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
+		openExternalBrowserURL(uri)
+	}
+}
+
+func (s *webviewSurface) onNewWindowRequested(args *iCoreWebView2NewWindowRequestedEventArgs) {
+	if args == nil {
+		return
+	}
+	// Never spawn untrusted popups inside the native WebView2 shell.
+	_, _, _ = args.vtbl.PutHandled.Call(uintptr(unsafe.Pointer(args)), 1)
+	var uriPtr *uint16
+	hr, _, _ := args.vtbl.GetUri.Call(
+		uintptr(unsafe.Pointer(args)),
+		uintptr(unsafe.Pointer(&uriPtr)),
+	)
+	if int32(hr) >= 0 && uriPtr != nil {
+		uri := windows.UTF16PtrToString(uriPtr)
+		windows.CoTaskMemFree(unsafe.Pointer(uriPtr))
+		low := strings.ToLower(strings.TrimSpace(uri))
+		if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
+			openExternalBrowserURL(uri)
+		}
+	}
+}
+
 func (s *webviewSurface) onWebMessageReceived(args *iCoreWebView2WebMessageReceivedEventArgs) {
 	if args == nil || s.onMessage == nil {
 		return
 	}
+	// Strictly verify message sender document origin matches our local daemon origin
+	// before accepting any native desktop IPC command (quit, autostart, window control).
+	var srcPtr *uint16
+	srcHr, _, _ := args.vtbl.GetSource.Call(
+		uintptr(unsafe.Pointer(args)),
+		uintptr(unsafe.Pointer(&srcPtr)),
+	)
+	if int32(srcHr) < 0 || srcPtr == nil {
+		return
+	}
+	sourceURL := windows.UTF16PtrToString(srcPtr)
+	windows.CoTaskMemFree(unsafe.Pointer(srcPtr))
+	if !SameWebOrigin(sourceURL, s.initialURL) {
+		return
+	}
+
 	// Prefer GetWebMessageAsJSON so JS object payloads (`{type:'colabhive:desktop-action',...}`) decode cleanly!
 	var jsonPtr *uint16
 	hr, _, _ := args.vtbl.GetWebMessageAsJSON.Call(
@@ -927,6 +1149,12 @@ func (s *webviewSurface) notifyPositionChanged() {
 }
 
 func (s *webviewSurface) setVisible(vis bool) {
+	if s == nil {
+		return
+	}
+	if vis {
+		s.resume()
+	}
 	s.visible = vis
 	if s.ctrl == nil {
 		return
@@ -936,6 +1164,40 @@ func (s *webviewSurface) setVisible(vis bool) {
 		v = 1
 	}
 	_, _, _ = s.ctrl.vtbl.PutIsVisible.Call(uintptr(unsafe.Pointer(s.ctrl)), v)
+}
+
+// trySuspend requests Chromium WebView2 to freeze JS timers, animations, and trim renderer memory
+// while the surface is hidden in the system tray. Safe no-op if visible or ICoreWebView2_3 unavailable.
+func (s *webviewSurface) trySuspend() {
+	if s == nil || s.visible || !s.ready || s.suspended || s.webview3 == nil || s.trySuspendHandler == nil {
+		return
+	}
+	_, _, _ = s.webview3.vtbl.TrySuspend.Call(
+		uintptr(unsafe.Pointer(s.webview3)),
+		uintptr(unsafe.Pointer(s.trySuspendHandler)),
+	)
+}
+
+func (s *webviewSurface) onTrySuspendCompleted(errorCode uintptr, isSuccessful uintptr) {
+	if s == nil {
+		return
+	}
+	if int32(errorCode) >= 0 && isSuccessful != 0 && !s.visible {
+		s.suspended = true
+	}
+}
+
+// resume wakes a previously suspended WebView2 renderer before showing the window.
+func (s *webviewSurface) resume() {
+	if s == nil {
+		return
+	}
+	wasSuspended := s.suspended
+	s.suspended = false
+	if s.webview3 == nil || !wasSuspended {
+		return
+	}
+	_, _, _ = s.webview3.vtbl.Resume.Call(uintptr(unsafe.Pointer(s.webview3)))
 }
 
 func (s *webviewSurface) focus() {
@@ -1062,10 +1324,15 @@ func (s *webviewSurface) ackWebViewAction(reqID string, state server.DesktopStat
 }
 
 func (s *webviewSurface) close() {
+	s.suspended = false
 	if s.ctrl != nil {
 		_, _, _ = s.ctrl.vtbl.Close.Call(uintptr(unsafe.Pointer(s.ctrl)))
 		_, _, _ = s.ctrl.vtbl.Release.Call(uintptr(unsafe.Pointer(s.ctrl)))
 		s.ctrl = nil
+	}
+	if s.webview3 != nil {
+		_, _, _ = s.webview3.vtbl.Release.Call(uintptr(unsafe.Pointer(s.webview3)))
+		s.webview3 = nil
 	}
 	if s.webview != nil {
 		_, _, _ = s.webview.vtbl.Release.Call(uintptr(unsafe.Pointer(s.webview)))

@@ -19,6 +19,22 @@ func (s *stubAppExecRuntime) ExecuteCode(ctx context.Context, req models.KernelE
 	return s.execFn(ctx, req)
 }
 
+func TestIdleStopRechecksActivityAndSessionAfterOperationLock(t *testing.T) {
+	lastActive := time.Now().Add(-time.Hour)
+	instance := &managedInstance{inst: &models.AppInstance{ID: "app_busy", SessionID: "sess_new", State: models.AppStateRunning, LastActiveAt: lastActive}}
+	manager := &Manager{instances: map[string]*managedInstance{instance.inst.ID: instance}}
+	if stopped, err := manager.stopInstance(context.Background(), instance.inst.ID, models.AppStopOptions{}, "sess_old", lastActive); err != nil || stopped != nil {
+		t.Fatalf("watchdog stopped the replacement session: %+v, %v", stopped, err)
+	}
+	instance.inst.LastActiveAt = time.Now()
+	if stopped, err := manager.stopInstance(context.Background(), instance.inst.ID, models.AppStopOptions{}, "sess_new", lastActive); err != nil || stopped != nil {
+		t.Fatalf("watchdog stopped an app after fresh activity: %+v, %v", stopped, err)
+	}
+	if instance.inst.State != models.AppStateRunning || instance.inst.SessionID != "sess_new" {
+		t.Fatalf("stale idle decision mutated current binding: %+v", instance.inst)
+	}
+}
+
 func TestResolveDirectRuntimeProxyBaseRealColabDev(t *testing.T) {
 	// Real Google Colab *.prod.r.colab.dev JWTs are scoped strictly to port 8080:
 	// direct per-port subdomain mapping must decline so traffic routes through our

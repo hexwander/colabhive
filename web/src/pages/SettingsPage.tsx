@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -30,6 +30,8 @@ import {
   getStoredAdminToken,
   UNAUTHORIZED_EVENT,
 } from '../lib/api';
+import { isDemoSiteMode } from '../lib/demoSiteAdapter';
+import { getPageCache, setPageCache } from '../lib/pageCache';
 import { useI18n } from '../i18n';
 import {
   CopyButton,
@@ -159,13 +161,29 @@ export function SettingsPage({ health, onOpenConnectWithKey }: SettingsPageProps
     }
   }, []);
 
+  // Hydrate immediately from SWR cache (and only fall back to DEMO fixtures in demo mode).
+  const initialSettingsCache = getPageCache('settings');
+  const settingsSyncedRef = useRef<boolean>(Boolean(initialSettingsCache));
+
   // Scoped API Keys State
-  const [keys, setKeys] = useState<AgentAPIKey[]>(DEMO_API_KEYS);
+  const [keys, setKeys] = useState<AgentAPIKey[]>(() =>
+    initialSettingsCache
+      ? initialSettingsCache.keys
+      : isDemoSiteMode()
+        ? DEMO_API_KEYS
+        : [],
+  );
   const [createKeyModalOpen, setCreateKeyModalOpen] = useState(false);
   const [newlyCreatedKey, setNewlyCreatedKey] = useState<AgentAPIKey | null>(null);
 
   // Sticky Proxy Pool State
-  const [proxies, setProxies] = useState<ProxyConfig[]>(DEMO_PROXIES);
+  const [proxies, setProxies] = useState<ProxyConfig[]>(() =>
+    initialSettingsCache
+      ? initialSettingsCache.proxies
+      : isDemoSiteMode()
+        ? DEMO_PROXIES
+        : [],
+  );
   const [addProxyModalOpen, setAddProxyModalOpen] = useState(false);
   const [proxyName, setProxyName] = useState('');
   const [proxyUrl, setProxyUrl] = useState('');
@@ -176,6 +194,16 @@ export function SettingsPage({ health, onOpenConnectWithKey }: SettingsPageProps
   const [savingProxy, setSavingProxy] = useState(false);
   const [banner, setBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
+  // Keep SWR cache synchronized after any fetch or key/proxy mutation.
+  useEffect(() => {
+    if (!settingsSyncedRef.current) return;
+    setPageCache('settings', {
+      keys,
+      proxies,
+      syncedAtMs: Date.now(),
+    });
+  }, [keys, proxies]);
+
   const loadSettingsData = useCallback(async () => {
     setRefreshing(true);
     try {
@@ -183,8 +211,11 @@ export function SettingsPage({ health, onOpenConnectWithKey }: SettingsPageProps
         api.listAPIKeys().catch(() => null),
         api.listProxies().catch(() => null),
       ]);
-      if (kList) setKeys(kList);
-      if (pList) setProxies(pList);
+      if (kList !== null || pList !== null) {
+        settingsSyncedRef.current = true;
+      }
+      if (kList !== null) setKeys(kList);
+      if (pList !== null) setProxies(pList);
     } finally {
       setRefreshing(false);
     }

@@ -16,6 +16,7 @@ import (
 	"github.com/colabhive/colabhive/internal/checkpoint"
 	"github.com/colabhive/colabhive/internal/commtunnel"
 	"github.com/colabhive/colabhive/internal/models"
+	"github.com/colabhive/colabhive/internal/runtime"
 )
 
 var (
@@ -29,6 +30,10 @@ var (
 	// ErrPreStopCheckpointSyncFailed is returned (HTTP 409) when AutoResumeEnabled is true,
 	// force is false, and the final pre-stop checkpoint backup fails.
 	ErrPreStopCheckpointSyncFailed = errors.New("pre-stop checkpoint sync failed")
+
+	// ErrSessionAlreadyInUse is returned (HTTP 409) when a caller attempts to attach an
+	// existing GPU session that is already bound to another active App Store instance or locked agent.
+	ErrSessionAlreadyInUse = errors.New("GPU session is already in use")
 )
 
 const (
@@ -83,11 +88,21 @@ type managedInstance struct {
 	accountSelector       string
 	preferredGPU          models.AcceleratorType
 	explicitGPU           bool
+	provider              models.ProviderType
+	gpuCount              int
+	gpuIndices            []int
+	maxPriceUSDHr         float64
+	allowExternalFallback bool
 	model                 resolvedModelConfig
 	lastCheckpointSync    time.Time
 	lastCheckpointAttempt time.Time
 	checkpointFailCount   int
 	launchCancel          context.CancelFunc
+	requestedSessionID    string
+	reusedSession         bool
+	attachment            runtime.AttachSessionResult
+	bootID                string
+	lastLeaseRenew        time.Time
 }
 
 // Manager orchestrates 1-Click AI App instances, declarative community plugins,
@@ -109,6 +124,7 @@ type Manager struct {
 	instances       map[string]*managedInstance
 	tunnelsMu       sync.Mutex
 	tunnels         map[string]*commtunnel.Tunnel
+	sshTunnels      map[string]*sshPortTransport
 	stopCtx         context.Context
 	stopCancel      context.CancelFunc
 	wg              sync.WaitGroup
@@ -147,6 +163,7 @@ func NewManager(
 		hub:             hub,
 		instances:       make(map[string]*managedInstance),
 		tunnels:         make(map[string]*commtunnel.Tunnel),
+		sshTunnels:      make(map[string]*sshPortTransport),
 		stopCtx:         ctx,
 		stopCancel:      cancel,
 	}
@@ -161,6 +178,11 @@ func NewManager(
 func (m *Manager) Close() error {
 	m.mu.Lock()
 	m.closed = true
+	for _, mi := range m.instances {
+		if mi != nil && mi.launchCancel != nil {
+			mi.launchCancel()
+		}
+	}
 	m.mu.Unlock()
 
 	m.stopCancel()
@@ -175,7 +197,19 @@ func (m *Manager) Close() error {
 	}
 	m.mu.RUnlock()
 
+	var closeErr error
 	for _, mi := range items {
+		m.mu.RLock()
+		id, reused := mi.inst.ID, mi.reusedSession
+		m.mu.RUnlock()
+		if reused {
+			stopCtx, cancel := context.WithTimeout(context.Background(), sessionCleanupTimeout)
+			_, err := m.StopInstance(stopCtx, id, models.AppStopOptions{Force: true})
+			cancel()
+			if err != nil {
+				closeErr = errors.Join(closeErr, err)
+			}
+		}
 		mi.opMu.Lock()
 		m.mu.Lock()
 		b := mi.bridge
@@ -192,7 +226,7 @@ func (m *Manager) Close() error {
 		}
 	}
 	m.closeAllCommTunnels()
-	return nil
+	return closeErr
 }
 
 // IsCloudMode reports whether host port-bridge listeners and same-origin proxy HTML are disabled.
@@ -500,6 +534,9 @@ func (m *Manager) Launch(ctx context.Context, req models.AppLaunchRequest) (*mod
 	if m.rt == nil {
 		return nil, errors.New("runtime engine is required to launch app")
 	}
+	if strings.TrimSpace(req.SessionID) != "" && req.QueueRetryEnabled {
+		return nil, errors.New("invalid session_id: cannot reuse an existing session with queue retry enabled")
+	}
 
 	m.mu.RLock()
 	cloudMode := m.cfg.CloudMode
@@ -668,11 +705,29 @@ func (m *Manager) Launch(ctx context.Context, req models.AppLaunchRequest) (*mod
 		tpl.MediaAPIBase = ""
 	}
 
+	requestedSessionID := strings.TrimSpace(req.SessionID)
+	attachHolder := "appstore:" + tpl.ID + ":" + instanceID
+	if requestedSessionID != "" {
+		sess, err := m.rt.GetSession(ctx, requestedSessionID)
+		if err != nil {
+			return nil, err
+		}
+		if sess == nil {
+			return nil, models.ErrSessionNotFound
+		}
+		requestedSessionID = sess.ID
+	}
+
 	now := time.Now().UTC()
 	allocStepEn := fmt.Sprintf("Allocating %s GPU from pool...", gpu)
 	allocStepZh := fmt.Sprintf("正在从算力池申请 %s 显卡...", gpu)
+	if requestedSessionID != "" {
+		allocStepEn = fmt.Sprintf("Attaching existing GPU session %s (0s reuse)...", requestedSessionID)
+		allocStepZh = fmt.Sprintf("正在 0 秒直连复用已有 GPU 实例 %s...", requestedSessionID)
+	}
 	inst := &models.AppInstance{
 		ID:                instanceID,
+		LaunchOpID:        req.LaunchOpID,
 		TemplateID:        tpl.ID,
 		Name:              appName,
 		NameZh:            appNameZh,
@@ -700,23 +755,39 @@ func (m *Manager) Launch(ctx context.Context, req models.AppLaunchRequest) (*mod
 		StartedAt:         now,
 		LastActiveAt:      now,
 	}
-	appendInstanceDeployLogLocked(inst, fmt.Sprintf("开始启动「%s」（目标显卡：%s，方案：%s）", appNameZh, gpu, firstStr(modelCfg.name, "默认环境")))
+	if requestedSessionID != "" {
+		appendInstanceDeployLogLocked(inst, fmt.Sprintf("开始启动「%s」（复用已有实例：%s，方案：%s）", appNameZh, requestedSessionID, firstStr(modelCfg.name, "默认环境")))
+	} else {
+		appendInstanceDeployLogLocked(inst, fmt.Sprintf("开始启动「%s」（目标显卡：%s，方案：%s）", appNameZh, gpu, firstStr(modelCfg.name, "默认环境")))
+	}
 	appendInstanceDeployLogLocked(inst, allocStepZh)
+
+	var reqProvider models.ProviderType
+	if strings.TrimSpace(string(req.Provider)) != "" {
+		reqProvider = models.NormalizeProviderType(string(req.Provider))
+	}
 
 	opCtx, opCancel := context.WithCancel(ctx)
 	mi := &managedInstance{
-		inst:               inst,
-		tpl:                tpl,
-		cleanRepo:          cleanRepoURL,
-		cleanCmd:           cleanCmd,
-		checkpointDir:      checkpointDir,
-		healthPath:         healthPath,
-		accountSelector:    accountSelector,
-		preferredGPU:       gpu,
-		explicitGPU:        explicitGPU,
-		model:              modelCfg,
-		lastCheckpointSync: now,
-		launchCancel:       opCancel,
+		inst:                  inst,
+		tpl:                   tpl,
+		cleanRepo:             cleanRepoURL,
+		cleanCmd:              cleanCmd,
+		checkpointDir:         checkpointDir,
+		healthPath:            healthPath,
+		accountSelector:       accountSelector,
+		preferredGPU:          gpu,
+		explicitGPU:           explicitGPU,
+		provider:              reqProvider,
+		gpuCount:              req.GPUCount,
+		gpuIndices:            append([]int(nil), req.GPUIndices...),
+		maxPriceUSDHr:         req.MaxPriceUSDHr,
+		allowExternalFallback: req.AllowExternalFallback,
+		model:                 modelCfg,
+		lastCheckpointSync:    now,
+		launchCancel:          opCancel,
+		requestedSessionID:    requestedSessionID,
+		attachment:            runtime.AttachSessionResult{LeaseHolder: attachHolder},
 	}
 
 	mi.opMu.Lock()
@@ -733,55 +804,123 @@ func (m *Manager) Launch(ctx context.Context, req models.AppLaunchRequest) (*mod
 		m.mu.Unlock()
 		return nil, errors.New("app store manager is closed")
 	}
+	if requestedSessionID != "" {
+		for _, existing := range m.instances {
+			if existing == nil || existing.inst == nil {
+				continue
+			}
+			activeApp := existing.inst.State == models.AppStateStarting ||
+				existing.inst.State == models.AppStateRunning ||
+				existing.inst.State == models.AppStateStopping || existing.inst.State == models.AppStateFailover ||
+				(existing.inst.State == models.AppStateError && existing.inst.SessionID != "")
+			if activeApp && (existing.inst.SessionID == requestedSessionID || existing.requestedSessionID == requestedSessionID) {
+				conflictName := firstStr(existing.inst.NameZh, existing.inst.Name, existing.inst.ID)
+				m.mu.Unlock()
+				return nil, fmt.Errorf("%w: session %s is already bound to app %q", ErrSessionAlreadyInUse, requestedSessionID, conflictName)
+			}
+		}
+	}
 	m.instances[instanceID] = mi
 	preAllocSnap := cloneAppInstance(inst)
 	m.mu.Unlock()
 	m.publishInstanceEvent(preAllocSnap)
 
-	allocReq := models.SessionAllocRequest{
-		Name:            fmt.Sprintf("app-%s-%s", tpl.ID, instanceID[len("app_"):len("app_")+6]),
-		Accelerator:     gpu,
-		Strategy:        strategy,
-		AccountSelector: accountSelector,
-		AutoFallback:    autoFallback,
-		CallerName:      "appstore:" + tpl.ID,
-		OnProgress: func(stepEn, stepZh string) {
-			m.mu.Lock()
-			if inst.State == models.AppStateStarting {
-				inst.StatusStep = checkpoint.RedactEmailStrings(stepEn)
-				inst.StatusStepZh = checkpoint.RedactEmailStrings(stepZh)
-				if inst.ProgressPct < 38 {
-					inst.ProgressPct += 4
-					if inst.ProgressPct > 38 {
-						inst.ProgressPct = 38
-					}
+	var sess *models.RuntimeSession
+	var err error
+	if requestedSessionID != "" {
+		if attacher, ok := m.rt.(runtime.ServiceSessionAttacher); ok {
+			var attached *runtime.AttachSessionResult
+			attached, err = attacher.AttachExistingSession(
+				opCtx,
+				requestedSessionID,
+				attachHolder,
+				appNameZh,
+				180*time.Minute,
+			)
+			if err == nil && attached != nil {
+				sess = attached.Session
+				m.mu.Lock()
+				mi.reusedSession = true
+				mi.attachment = *attached
+				mi.attachment.Session = nil
+				mi.preferredGPU = sess.Accelerator
+				mi.explicitGPU = true
+				m.mu.Unlock()
+			}
+		} else {
+			sess, err = m.rt.GetSession(opCtx, requestedSessionID)
+			if err == nil && sess != nil {
+				if sess.Status != models.SessionIdle || sess.LeaseID != "" {
+					err = fmt.Errorf("%w: session %s cannot be attached", models.ErrSessionNotReusable, sess.ID)
+				} else {
+					m.mu.Lock()
+					mi.reusedSession = true
+					mi.preferredGPU = sess.Accelerator
+					mi.explicitGPU = true
+					m.mu.Unlock()
 				}
-				appendInstanceDeployLogLocked(inst, firstStr(stepZh, stepEn))
+			}
+		}
+		if err == nil && sess == nil {
+			err = models.ErrSessionNotFound
+		}
+		if err != nil {
+			m.mu.Lock()
+			delete(m.instances, instanceID)
+			m.mu.Unlock()
+			return nil, fmt.Errorf("attach GPU session %s for %s: %w", requestedSessionID, tpl.ID, err)
+		}
+	} else {
+		allocReq := models.SessionAllocRequest{
+			Name:                  fmt.Sprintf("app-%s-%s", tpl.ID, instanceID[len("app_"):len("app_")+6]),
+			Accelerator:           gpu,
+			Strategy:              strategy,
+			AccountSelector:       accountSelector,
+			AutoFallback:          autoFallback,
+			CallerName:            attachHolder,
+			Provider:              reqProvider,
+			GPUCount:              req.GPUCount,
+			GPUIndices:            append([]int(nil), req.GPUIndices...),
+			MaxPriceUSDHr:         req.MaxPriceUSDHr,
+			AllowExternalFallback: req.AllowExternalFallback,
+			OnProgress: func(stepEn, stepZh string) {
+				m.mu.Lock()
+				if inst.State == models.AppStateStarting {
+					inst.StatusStep = checkpoint.RedactEmailStrings(stepEn)
+					inst.StatusStepZh = checkpoint.RedactEmailStrings(stepZh)
+					if inst.ProgressPct < 38 {
+						inst.ProgressPct += 4
+						if inst.ProgressPct > 38 {
+							inst.ProgressPct = 38
+						}
+					}
+					appendInstanceDeployLogLocked(inst, firstStr(stepZh, stepEn))
+					snap := cloneAppInstance(inst)
+					m.mu.Unlock()
+					m.publishInstanceEvent(snap)
+					return
+				}
+				m.mu.Unlock()
+			},
+		}
+		sess, err = m.allocateSessionWithWaitlist(opCtx, inst, allocReq, queueRetry, time.Duration(queueMaxWaitSec)*time.Second)
+		if err != nil {
+			m.mu.Lock()
+			if errors.Is(err, context.Canceled) {
+				inst.State = models.AppStateStopped
+				inst.SessionID = ""
+				inst.StatusStep = "Launch canceled · zero GPU quota burning"
+				inst.StatusStepZh = "已取消启动 · 当前 0 消耗"
+				appendInstanceDeployLogLocked(inst, "已取消启动（未占用显卡，当前 0 消耗）")
 				snap := cloneAppInstance(inst)
 				m.mu.Unlock()
 				m.publishInstanceEvent(snap)
-				return
+				return nil, context.Canceled
 			}
+			delete(m.instances, instanceID)
 			m.mu.Unlock()
-		},
-	}
-	sess, err := m.allocateSessionWithWaitlist(opCtx, inst, allocReq, queueRetry, time.Duration(queueMaxWaitSec)*time.Second)
-	if err != nil {
-		m.mu.Lock()
-		if errors.Is(err, context.Canceled) {
-			inst.State = models.AppStateStopped
-			inst.SessionID = ""
-			inst.StatusStep = "Launch canceled · zero GPU quota burning"
-			inst.StatusStepZh = "已取消启动 · 当前 0 消耗"
-			appendInstanceDeployLogLocked(inst, "已取消启动（未占用显卡，当前 0 消耗）")
-			snap := cloneAppInstance(inst)
-			m.mu.Unlock()
-			m.publishInstanceEvent(snap)
-			return nil, context.Canceled
+			return nil, fmt.Errorf("allocate GPU session for %s: %s", tpl.ID, sanitizeAppStoreError(err))
 		}
-		delete(m.instances, instanceID)
-		m.mu.Unlock()
-		return nil, fmt.Errorf("allocate GPU session for %s: %s", tpl.ID, sanitizeAppStoreError(err))
 	}
 
 	_, provider, freeActive, accLabel := m.resolveSessionAccountMeta(opCtx, sess)
@@ -794,33 +933,54 @@ func (m *Manager) Launch(ctx context.Context, req models.AppLaunchRequest) (*mod
 	}
 
 	m.mu.Lock()
+	if !mi.reusedSession {
+		mi.attachment = runtime.AttachSessionResult{LeaseID: sess.LeaseID, LeaseHolder: sess.LeaseHolder}
+	}
 	if m.closed {
 		delete(m.instances, instanceID)
 		m.mu.Unlock()
-		m.stopSessionBounded(ctx, sess.ID)
+		_ = m.teardownAppSession(ctx, mi, sess.ID, false)
 		return nil, errors.New("app store manager is closed")
 	}
 	inst.StatusStep = bootStep
 	inst.StatusStepZh = bootStepZh
 	inst.ProgressPct = 45
 	inst.SessionID = sess.ID
+	inst.LeaseID = mi.attachment.LeaseID
+	inst.ReusedSession = mi.reusedSession
 	inst.AccountID = sess.AccountID
 	inst.AccountLabel = accLabel
 	inst.Provider = provider
 	inst.AssignedGPU = sess.Accelerator
+	inst.GPUIndices = append([]int(nil), sess.GPUIndices...)
+	inst.HourlyCostUSD = sess.HourlyCostUSD
+	inst.RemoteGPUName = sess.RemoteGPUName
 	inst.FreeTierActive = freeActive
-	appendInstanceDeployLogLocked(inst, fmt.Sprintf("已分配云端显卡：%s · %s（会话 %s）", sess.Accelerator, accLabel, sess.ID))
+	if mi.reusedSession {
+		appendInstanceDeployLogLocked(inst, fmt.Sprintf("⚡ 0 秒直连复用已有云端显卡：%s · %s（会话 %s）", sess.Accelerator, accLabel, sess.ID))
+	} else {
+		appendInstanceDeployLogLocked(inst, fmt.Sprintf("已分配云端显卡：%s · %s（会话 %s）", sess.Accelerator, accLabel, sess.ID))
+	}
 	appendInstanceDeployLogLocked(inst, bootStepZh)
 	m.persistInstancesLocked()
 	startSnap := cloneAppInstance(inst)
 	m.mu.Unlock()
 	m.publishInstanceEvent(startSnap)
 
-	if err := m.runBootstrapOnSessionForInstance(opCtx, instanceID, sess.ID, tpl, remotePort, cleanRepoURL, cleanCmd, checkpointDir, healthPath, modelCfg); err != nil {
+	bootErr := m.runBootstrapOnSessionForInstance(opCtx, instanceID, sess.ID, tpl, remotePort, cleanRepoURL, cleanCmd, checkpointDir, healthPath, modelCfg)
+	if err := errors.Join(bootErr, opCtx.Err()); err != nil {
 		canceled := errors.Is(err, context.Canceled) || opCtx.Err() != nil
 		cleanMsg := sanitizeAppStoreError(err)
 		m.mu.Lock()
-		if canceled {
+		isReused := mi.reusedSession
+		if isReused {
+			if canceled {
+				appendInstanceDeployLogLocked(inst, "收到取消指令，已安全保留你复用的云端显卡实例（未销毁）...")
+			} else {
+				appendInstanceDeployLogLocked(inst, "部署失败："+cleanMsg)
+				appendInstanceDeployLogLocked(inst, fmt.Sprintf("已安全保留你复用的云端显卡（%s · %s），修正配置后可直接再次复用", sess.Accelerator, sess.ID))
+			}
+		} else if canceled {
 			appendInstanceDeployLogLocked(inst, "收到取消指令，正在自动释放云端显卡...")
 		} else {
 			appendInstanceDeployLogLocked(inst, "部署失败："+cleanMsg)
@@ -828,15 +988,21 @@ func (m *Manager) Launch(ctx context.Context, req models.AppLaunchRequest) (*mod
 		}
 		m.mu.Unlock()
 
-		stopErr := m.stopSessionBounded(ctx, sess.ID)
+		stopErr := m.teardownAppSession(ctx, mi, sess.ID, false)
 		m.mu.Lock()
 		if canceled {
 			inst.State = models.AppStateStopped
 			if stopErr == nil {
-				inst.SessionID = ""
-				inst.StatusStep = "Launch canceled · cloud GPU released (0 burn)"
-				inst.StatusStepZh = "已取消部署 · 已自动释放云端显卡（当前 0 消耗）"
-				appendInstanceDeployLogLocked(inst, "已取消部署并释放云端显卡，当前 0 消耗")
+				m.clearAppBindingLocked(mi)
+				if isReused {
+					inst.StatusStep = "Launch canceled · reused GPU session preserved"
+					inst.StatusStepZh = "已取消部署 · 已保留你复用的云端显卡（未销毁）"
+					appendInstanceDeployLogLocked(inst, "已取消部署并安全保留原 GPU 实例，可随时再次复用")
+				} else {
+					inst.StatusStep = "Launch canceled · cloud GPU released (0 burn)"
+					inst.StatusStepZh = "已取消部署 · 已自动释放云端显卡（当前 0 消耗）"
+					appendInstanceDeployLogLocked(inst, "已取消部署并释放云端显卡，当前 0 消耗")
+				}
 			} else {
 				inst.State = models.AppStateError
 				inst.ErrorMessage = "cancel teardown failed: " + sanitizeAppStoreError(stopErr)
@@ -851,10 +1017,16 @@ func (m *Manager) Launch(ctx context.Context, req models.AppLaunchRequest) (*mod
 		}
 		inst.State = models.AppStateError
 		if stopErr == nil {
-			inst.SessionID = ""
-			inst.StatusStep = "Bootstrap failed · cloud GPU automatically released (0 burn)"
-			inst.StatusStepZh = "启动失败 · 已自动释放云端显卡（当前 0 消耗）"
-			appendInstanceDeployLogLocked(inst, "已自动释放云端显卡会话，当前 0 额度消耗")
+			m.clearAppBindingLocked(mi)
+			if isReused {
+				inst.StatusStep = "Bootstrap failed · reused GPU session preserved for retry"
+				inst.StatusStepZh = "启动失败 · 已安全保留你复用的云端显卡（未销毁，可直接重试）"
+				appendInstanceDeployLogLocked(inst, "已解除应用绑定并保留原云端显卡实例")
+			} else {
+				inst.StatusStep = "Bootstrap failed · cloud GPU automatically released (0 burn)"
+				inst.StatusStepZh = "启动失败 · 已自动释放云端显卡（当前 0 消耗）"
+				appendInstanceDeployLogLocked(inst, "已自动释放云端显卡会话，当前 0 额度消耗")
+			}
 		} else {
 			inst.StatusStep = "Bootstrap failed & GPU teardown failed — retry Stop"
 			inst.StatusStepZh = "启动失败且显卡释放失败 — 请点击停止释放重试"
@@ -876,13 +1048,14 @@ func (m *Manager) Launch(ctx context.Context, req models.AppLaunchRequest) (*mod
 		}
 		b, bErr := startLocalPortBridge(instanceID, prefPort, m.newBridgeHTTPHandler(instanceID))
 		if bErr != nil {
-			stopErr := m.stopSessionBounded(ctx, sess.ID)
+			stopErr := m.teardownAppSession(ctx, mi, sess.ID, false)
 			m.mu.Lock()
 			inst.State = models.AppStateError
 			if stopErr == nil {
-				inst.SessionID = ""
+				m.clearAppBindingLocked(mi)
 			}
 			inst.ErrorMessage = bErr.Error()
+			m.persistInstancesLocked()
 			m.mu.Unlock()
 			return nil, bErr
 		}
@@ -896,12 +1069,24 @@ func (m *Manager) Launch(ctx context.Context, req models.AppLaunchRequest) (*mod
 
 	readyAt := time.Now().UTC()
 	m.mu.Lock()
-	if m.closed {
+	if m.closed || opCtx.Err() != nil {
 		m.mu.Unlock()
 		if bridge != nil {
 			_ = bridge.Close()
 		}
-		m.stopSessionBounded(ctx, sess.ID)
+		stopErr := m.teardownAppSession(ctx, mi, sess.ID, false)
+		m.mu.Lock()
+		if stopErr == nil {
+			m.clearAppBindingLocked(mi)
+			inst.State = models.AppStateStopped
+		} else {
+			inst.State = models.AppStateError
+		}
+		m.persistInstancesLocked()
+		m.mu.Unlock()
+		if opCtx.Err() != nil {
+			return nil, opCtx.Err()
+		}
 		return nil, errors.New("app store manager is closed")
 	}
 	oldBridge := mi.bridge
@@ -959,27 +1144,42 @@ func (m *Manager) Stop(ctx context.Context, id string) (*models.AppInstance, err
 // tearing down the GPU VM (keeping instance state intact so the user can retry or pass `force=true`).
 // NEVER swallows `rt.StopSession` errors: if teardown fails, `SessionID` stays intact and State becomes `AppStateError`.
 func (m *Manager) StopWithOptions(ctx context.Context, id string, force bool) (*models.AppInstance, error) {
+	return m.StopInstance(ctx, id, models.AppStopOptions{Force: force})
+}
+
+func (m *Manager) StopInstance(ctx context.Context, id string, opts models.AppStopOptions) (*models.AppInstance, error) {
+	return m.stopInstance(ctx, id, opts, "", time.Time{})
+}
+
+func (m *Manager) stopInstance(ctx context.Context, id string, opts models.AppStopOptions, idleSessionID string, idleLastActive time.Time) (*models.AppInstance, error) {
 	targetID := strings.TrimSpace(id)
-	m.mu.RLock()
+	m.mu.Lock()
 	mi, ok := m.instances[targetID]
-	var cancelLaunch context.CancelFunc
-	if ok && mi != nil {
-		cancelLaunch = mi.launchCancel
-	}
-	m.mu.RUnlock()
 	if !ok || mi == nil || mi.inst == nil {
+		m.mu.Unlock()
 		return nil, ErrAppInstanceNotFound
 	}
-	// If the instance is currently mid-launch (GPU alloc or pip/bootstrap polling), abort it immediately
-	// BEFORE waiting on mi.opMu so user cancel takes effect in milliseconds!
-	if cancelLaunch != nil {
-		cancelLaunch()
+	if opts.ExpectedLaunchOpID != "" && (mi.inst.LaunchOpID != opts.ExpectedLaunchOpID || mi.inst.State != models.AppStateStarting) {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("%w: launch operation mismatch or already completed", ErrSessionAlreadyInUse)
 	}
+	if idleLastActive.IsZero() && mi.inst.State == models.AppStateStarting && mi.launchCancel != nil {
+		mi.launchCancel()
+	}
+	m.mu.Unlock()
 
 	mi.opMu.Lock()
 	defer mi.opMu.Unlock()
 
 	m.mu.Lock()
+	if opts.ExpectedLaunchOpID != "" && (mi.inst.LaunchOpID != opts.ExpectedLaunchOpID || mi.inst.State == models.AppStateRunning || mi.inst.State == models.AppStateFailover) {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("%w: launch operation mismatch or already completed", ErrSessionAlreadyInUse)
+	}
+	if !idleLastActive.IsZero() && (mi.inst.State != models.AppStateRunning || mi.inst.SessionID != idleSessionID || !mi.inst.LastActiveAt.Equal(idleLastActive)) {
+		m.mu.Unlock()
+		return nil, nil
+	}
 	if mi.inst.State == models.AppStateStopped && mi.inst.SessionID == "" && mi.bridge == nil {
 		cp := cloneAppInstance(mi.inst)
 		m.mu.Unlock()
@@ -987,6 +1187,7 @@ func (m *Manager) StopWithOptions(ctx context.Context, id string, force bool) (*
 	}
 	prevState := mi.inst.State
 	sessID := mi.inst.SessionID
+	leaseID := mi.inst.LeaseID
 	autoResume := mi.inst.AutoResumeEnabled
 	ckptDir := mi.checkpointDir
 	if ckptDir == "" {
@@ -999,9 +1200,20 @@ func (m *Manager) StopWithOptions(ctx context.Context, id string, force bool) (*
 	m.mu.Unlock()
 
 	if autoResume && m.ckpt != nil && sessID != "" {
-		pol := m.ckpt.GetPolicy()
-		_, syncErr := m.syncInstanceCheckpoints(ctx, sessID, targetID, titleZh, ckptDir, pol.WatchPaths)
-		if syncErr != nil && !force {
+		var syncErr error
+		if leaseID != "" {
+			bound, err := m.rt.GetSession(ctx, sessID)
+			if err != nil {
+				syncErr = err
+			} else if bound == nil || bound.LeaseID != leaseID {
+				syncErr = models.ErrSessionLeaseMismatch
+			}
+		}
+		if syncErr == nil {
+			pol := m.ckpt.GetPolicy()
+			_, syncErr = m.syncInstanceCheckpoints(ctx, sessID, targetID, titleZh, ckptDir, pol.WatchPaths)
+		}
+		if syncErr != nil && !opts.Force {
 			now := time.Now().UTC()
 			m.mu.Lock()
 			// Restore previous state intact without closing bridge or tearing down the VM!
@@ -1009,7 +1221,9 @@ func (m *Manager) StopWithOptions(ctx context.Context, id string, force bool) (*
 			mi.inst.ErrorMessage = checkpoint.RedactEmailStrings(fmt.Sprintf("pre-stop checkpoint sync failed: %v", syncErr))
 			mi.inst.StatusStep = "Stop aborted: final checkpoint backup failed (retry Stop or Force Stop)"
 			mi.inst.StatusStepZh = "关机前进度备份失败，已保留云端实例（可重试备份关机或强制关机）"
-			mi.inst.LastActiveAt = now
+			if idleLastActive.IsZero() {
+				mi.inst.LastActiveAt = now
+			}
 			abortedCopy := cloneAppInstance(mi.inst)
 			m.mu.Unlock()
 
@@ -1026,6 +1240,7 @@ func (m *Manager) StopWithOptions(ctx context.Context, id string, force bool) (*
 	mi.inst.LocalURL = ""
 	mi.inst.StatusStep = "Stopping GPU session..."
 	mi.inst.StatusStepZh = "正在释放云端显卡会话..."
+	m.persistInstancesLocked()
 	m.mu.Unlock()
 
 	if bridge != nil {
@@ -1033,8 +1248,12 @@ func (m *Manager) StopWithOptions(ctx context.Context, id string, force bool) (*
 	}
 	m.closeCommTunnelsForSession(sessID)
 
+	var ownershipErr error
 	if sessID != "" && m.rt != nil {
-		if stopErr := m.rt.StopSession(ctx, sessID); stopErr != nil {
+		stopErr := m.teardownAppSessionWithOptions(ctx, mi, sessID, opts)
+		if errors.Is(stopErr, models.ErrSessionLeaseMismatch) {
+			ownershipErr = stopErr
+		} else if stopErr != nil && !errors.Is(stopErr, models.ErrSessionNotFound) {
 			now := time.Now().UTC()
 			m.mu.Lock()
 			// Preserve SessionID intact so retry Stop() targets the still-billing GPU VM!
@@ -1045,6 +1264,7 @@ func (m *Manager) StopWithOptions(ctx context.Context, id string, force bool) (*
 			mi.inst.StatusStepZh = "停止云端显卡会话失败，请重试停止以防继续计费"
 			mi.inst.LastActiveAt = now
 			errCopy := cloneAppInstance(mi.inst)
+			m.persistInstancesLocked()
 			m.mu.Unlock()
 
 			m.publishInstanceEvent(errCopy)
@@ -1054,7 +1274,8 @@ func (m *Manager) StopWithOptions(ctx context.Context, id string, force bool) (*
 
 	now := time.Now().UTC()
 	m.mu.Lock()
-	mi.inst.SessionID = ""
+	preserved := mi.reusedSession && !opts.ReleaseGPU
+	m.clearAppBindingLocked(mi)
 	mi.inst.State = models.AppStateStopped
 	mi.inst.ErrorMessage = ""
 	mi.inst.LocalBridgeActive = false
@@ -1062,13 +1283,17 @@ func (m *Manager) StopWithOptions(ctx context.Context, id string, force bool) (*
 	mi.inst.LocalURL = ""
 	mi.inst.StatusStep = "Stopped"
 	mi.inst.StatusStepZh = "已关机 · 算力额度已停止计费"
+	if preserved {
+		mi.inst.StatusStep = "Stopped · Borrowed GPU session preserved"
+		mi.inst.StatusStepZh = "应用已停止 · 原云端显卡会话已保留"
+	}
 	mi.inst.LastActiveAt = now
 	m.persistInstancesLocked()
 	outCopy := cloneAppInstance(mi.inst)
 	m.mu.Unlock()
 
 	m.publishInstanceEvent(outCopy)
-	return outCopy, nil
+	return outCopy, ownershipErr
 }
 
 // Restart stops any previous VM/bridge for the instance and provisions a fresh GPU runtime & bridge,
@@ -1100,6 +1325,7 @@ func (m *Manager) Restart(ctx context.Context, id string) (*models.AppInstance, 
 	oldBridge := mi.bridge
 	mi.bridge = nil
 	oldSessID := mi.inst.SessionID
+	reused, oldAttachment, oldBootID := mi.reusedSession, mi.attachment, mi.bootID
 	autoResume := mi.inst.AutoResumeEnabled
 	jobTitle := mi.inst.NameZh
 	if jobTitle == "" {
@@ -1123,6 +1349,11 @@ func (m *Manager) Restart(ctx context.Context, id string) (*models.AppInstance, 
 	}
 	accountSelector := mi.accountSelector
 	explicitGPU := mi.explicitGPU
+	savedProvider := mi.provider
+	savedGPUCount := mi.gpuCount
+	savedGPUIndices := append([]int(nil), mi.gpuIndices...)
+	savedMaxPrice := mi.maxPriceUSDHr
+	savedAllowExtFB := mi.allowExternalFallback
 	modelCfg := mi.model
 	gpu := mi.preferredGPU
 	if gpu == "" {
@@ -1179,6 +1410,7 @@ func (m *Manager) Restart(ctx context.Context, id string) (*models.AppInstance, 
 		return nil, errors.New("app store manager is closed")
 	}
 	mi.inst.State = models.AppStateStarting
+	mi.inst.LaunchOpID = ""
 	mi.inst.ProgressPct = 35
 	mi.inst.ErrorMessage = ""
 	mi.inst.LocalBridgeActive = false
@@ -1188,7 +1420,13 @@ func (m *Manager) Restart(ctx context.Context, id string) (*models.AppInstance, 
 	mi.inst.StatusStepZh = "正在重新分配显卡并启动应用..."
 	m.mu.Unlock()
 	if oldSessID != "" && m.rt != nil {
-		if stopErr := m.rt.StopSession(ctx, oldSessID); stopErr != nil {
+		var stopErr error
+		if reused {
+			stopErr = runtime.RevokeServiceBoot(ctx, m.rt, oldSessID, oldAttachment.LeaseID, "COLABHIVE_APP_BOOT_ID", oldBootID)
+		} else {
+			stopErr = m.teardownAppSession(ctx, mi, oldSessID, false)
+		}
+		if stopErr != nil {
 			// Only treat the canonical models.ErrSessionNotFound sentinel as already gone; never ignore storage/account errors!
 			if !errors.Is(stopErr, models.ErrSessionNotFound) {
 				m.mu.Lock()
@@ -1207,17 +1445,35 @@ func (m *Manager) Restart(ctx context.Context, id string) (*models.AppInstance, 
 	if gpu != models.AcceleratorT4 || !tpl.FreeTierCompatible {
 		strategy = models.StrategyWasteZero
 	}
-	newSess, err := m.rt.CreateSession(ctx, models.SessionAllocRequest{
-		Name:            fmt.Sprintf("app-%s-restart", tpl.ID),
-		Accelerator:     gpu,
-		Strategy:        strategy,
-		AccountSelector: accountSelector,
-		AutoFallback:    !explicitGPU,
-		CallerName:      "appstore-restart:" + tpl.ID,
-	})
+	var newSess *models.RuntimeSession
+	var err error
+	if reused && oldSessID != "" {
+		newSess, err = m.rt.GetSession(ctx, oldSessID)
+		if err == nil && (newSess == nil || !isSessionHealthyActive(newSess.Status)) {
+			err = models.ErrSessionNotReusable
+		} else if err == nil && oldAttachment.LeaseID != "" && oldAttachment.LeaseID != newSess.LeaseID {
+			err = models.ErrSessionLeaseMismatch
+		}
+	} else {
+		newSess, err = m.createSessionWithExternalFallback(ctx, mi.inst, models.SessionAllocRequest{
+			Name:                  fmt.Sprintf("app-%s-restart", tpl.ID),
+			Accelerator:           gpu,
+			Strategy:              strategy,
+			AccountSelector:       accountSelector,
+			AutoFallback:          !explicitGPU,
+			CallerName:            "appstore:" + tpl.ID + ":" + targetID,
+			Provider:              savedProvider,
+			GPUCount:              savedGPUCount,
+			GPUIndices:            savedGPUIndices,
+			MaxPriceUSDHr:         savedMaxPrice,
+			AllowExternalFallback: savedAllowExtFB,
+		})
+	}
 	if err != nil {
 		m.mu.Lock()
-		mi.inst.SessionID = ""
+		if !reused {
+			m.clearAppBindingLocked(mi)
+		}
 		mi.inst.State = models.AppStateError
 		mi.inst.ErrorMessage = checkpoint.RedactEmailStrings(err.Error())
 		errCopy := cloneAppInstance(mi.inst)
@@ -1225,14 +1481,20 @@ func (m *Manager) Restart(ctx context.Context, id string) (*models.AppInstance, 
 		m.publishInstanceEvent(errCopy)
 		return nil, err
 	}
+	m.mu.Lock()
+	if !reused {
+		m.bindOwnedAppSessionLocked(mi, newSess)
+	}
+	m.persistInstancesLocked()
+	m.mu.Unlock()
 
 	// Restore ALL latest verified path snapshots onto the fresh VM BEFORE starting the Studio so notebooks/outputs survive Restart!
 	// Pass countAsAutoRelay=false: a manual Restart MUST NOT inflate automatic preemption-relay savings counters.
-	if autoResume && m.ckpt != nil {
+	if autoResume && m.ckpt != nil && !reused {
 		snapshotsToRestore := m.collectLatestCheckpointsByPath(targetID, oldSessID)
 		for _, rec := range snapshotsToRestore {
 			if _, rErr := m.ckpt.RestoreSnapshotIntoSession(ctx, rec.ID, newSess.ID, false); rErr != nil {
-				stopErr := m.stopSessionBounded(ctx, newSess.ID)
+				stopErr := m.teardownAppSession(ctx, mi, newSess.ID, false)
 				m.mu.Lock()
 				if stopErr == nil {
 					mi.inst.SessionID = ""
@@ -1249,17 +1511,18 @@ func (m *Manager) Restart(ctx context.Context, id string) (*models.AppInstance, 
 		}
 	}
 
-	if bErr := m.runBootstrapOnSession(ctx, newSess.ID, tpl, remotePort, cleanRepo, cleanCmd, ckptDir, healthPath, modelCfg); bErr != nil {
-		stopErr := m.stopSessionBounded(ctx, newSess.ID)
+	if bErr := m.runBootstrapOnSessionForInstance(ctx, targetID, newSess.ID, tpl, remotePort, cleanRepo, cleanCmd, ckptDir, healthPath, modelCfg); bErr != nil {
+		stopErr := m.teardownAppSession(ctx, mi, newSess.ID, false)
 		m.mu.Lock()
 		if stopErr == nil {
-			mi.inst.SessionID = ""
+			m.clearAppBindingLocked(mi)
 		} else {
 			mi.inst.SessionID = newSess.ID
 		}
 		mi.inst.State = models.AppStateError
 		mi.inst.ErrorMessage = checkpoint.RedactEmailStrings(bErr.Error())
 		errCopy := cloneAppInstance(mi.inst)
+		m.persistInstancesLocked()
 		m.mu.Unlock()
 		m.publishInstanceEvent(errCopy)
 		return nil, bErr
@@ -1269,16 +1532,17 @@ func (m *Manager) Restart(ctx context.Context, id string) (*models.AppInstance, 
 	if !cloudMode && tpl.SupportsPortBridge {
 		b, lErr := startLocalPortBridge(targetID, prefPort, m.newBridgeHTTPHandler(targetID))
 		if lErr != nil {
-			stopErr := m.stopSessionBounded(ctx, newSess.ID)
+			stopErr := m.teardownAppSession(ctx, mi, newSess.ID, false)
 			m.mu.Lock()
 			if stopErr == nil {
-				mi.inst.SessionID = ""
+				m.clearAppBindingLocked(mi)
 			} else {
 				mi.inst.SessionID = newSess.ID
 			}
 			mi.inst.State = models.AppStateError
 			mi.inst.ErrorMessage = checkpoint.RedactEmailStrings(lErr.Error())
 			errCopy := cloneAppInstance(mi.inst)
+			m.persistInstancesLocked()
 			m.mu.Unlock()
 			m.publishInstanceEvent(errCopy)
 			return nil, lErr
@@ -1299,7 +1563,7 @@ func (m *Manager) Restart(ctx context.Context, id string) (*models.AppInstance, 
 		if newBridge != nil {
 			_ = newBridge.Close()
 		}
-		m.stopSessionBounded(ctx, newSess.ID)
+		_ = m.teardownAppSession(ctx, mi, newSess.ID, false)
 		return nil, errors.New("app store manager is closed")
 	}
 	supersededBridge := mi.bridge
@@ -1312,6 +1576,9 @@ func (m *Manager) Restart(ctx context.Context, id string) (*models.AppInstance, 
 	mi.inst.AccountLabel = accLabel
 	mi.inst.Provider = provider
 	mi.inst.AssignedGPU = newSess.Accelerator
+	mi.inst.GPUIndices = append([]int(nil), newSess.GPUIndices...)
+	mi.inst.HourlyCostUSD = newSess.HourlyCostUSD
+	mi.inst.RemoteGPUName = newSess.RemoteGPUName
 	mi.inst.FreeTierActive = freeActive
 	mi.inst.State = models.AppStateRunning
 	mi.inst.ProgressPct = 100
@@ -1370,6 +1637,11 @@ func (m *Manager) TriggerFailover(ctx context.Context, id string) (*models.AppIn
 	oldSessID := mi.inst.SessionID
 	oldAccID := mi.inst.AccountID
 	explicitGPU := mi.explicitGPU
+	savedProvider := mi.provider
+	savedGPUCount := mi.gpuCount
+	savedGPUIndices := append([]int(nil), mi.gpuIndices...)
+	savedMaxPrice := mi.maxPriceUSDHr
+	savedAllowExtFB := mi.allowExternalFallback
 	gpu := mi.inst.AssignedGPU
 	if gpu == "" {
 		gpu = mi.preferredGPU
@@ -1396,12 +1668,26 @@ func (m *Manager) TriggerFailover(ctx context.Context, id string) (*models.AppIn
 
 	// Check if another concurrent caller already healed the session.
 	if oldSessID != "" && m.rt != nil {
-		if curSess, err := m.rt.GetSession(ctx, oldSessID); err == nil && curSess != nil && isSessionHealthyActive(curSess.Status) {
+		curSess, err := m.rt.GetSession(ctx, oldSessID)
+		m.mu.RLock()
+		leaseID := mi.attachment.LeaseID
+		m.mu.RUnlock()
+		if (err != nil && !errors.Is(err, models.ErrSessionNotFound)) || (err == nil && curSess != nil && isSessionHealthyActive(curSess.Status) && (leaseID == "" || curSess.LeaseID == leaseID)) {
 			m.mu.Lock()
 			mi.inst.State = models.AppStateRunning
 			cp := cloneAppInstance(mi.inst)
 			m.mu.Unlock()
-			return cp, nil
+			return cp, err
+		}
+		if curSess != nil && curSess.Status != models.SessionStopped && curSess.Status != models.SessionLost && (leaseID == "" || curSess.LeaseID == leaseID) {
+			if err := m.teardownAppSession(ctx, mi, oldSessID, false); err != nil && !errors.Is(err, models.ErrSessionLeaseMismatch) && !errors.Is(err, models.ErrSessionNotFound) {
+				m.mu.Lock()
+				mi.inst.State = models.AppStateError
+				mi.inst.ErrorMessage = sanitizeAppStoreError(err)
+				m.persistInstancesLocked()
+				m.mu.Unlock()
+				return nil, err
+			}
 		}
 	}
 	m.closeCommTunnelsForSession(oldSessID)
@@ -1446,20 +1732,25 @@ func (m *Manager) TriggerFailover(ctx context.Context, id string) (*models.AppIn
 
 	if newSess == nil {
 		allocReq := models.SessionAllocRequest{
-			Name:         fmt.Sprintf("app-%s-failover", tpl.ID),
-			Accelerator:  gpu,
-			Strategy:     models.StrategyFreeFirst,
-			AutoFallback: !explicitGPU,
-			CallerName:   "appstore-failover:" + tpl.ID,
+			Name:                  fmt.Sprintf("app-%s-failover", tpl.ID),
+			Accelerator:           gpu,
+			Strategy:              models.StrategyFreeFirst,
+			AutoFallback:          !explicitGPU,
+			CallerName:            "appstore:" + tpl.ID + ":" + targetID,
+			Provider:              savedProvider,
+			GPUCount:              savedGPUCount,
+			GPUIndices:            savedGPUIndices,
+			MaxPriceUSDHr:         savedMaxPrice,
+			AllowExternalFallback: savedAllowExtFB,
 		}
 		if oldAccID != "" {
 			withExcl := allocReq
 			withExcl.ExcludedAccountIDs = []string{oldAccID}
-			newSess, _ = m.rt.CreateSession(ctx, withExcl)
+			newSess, _ = m.createSessionWithExternalFallback(ctx, mi.inst, withExcl)
 		}
 		if newSess == nil {
 			var cErr error
-			newSess, cErr = m.rt.CreateSession(ctx, allocReq)
+			newSess, cErr = m.createSessionWithExternalFallback(ctx, mi.inst, allocReq)
 			if cErr != nil {
 				m.mu.Lock()
 				mi.inst.State = models.AppStateError
@@ -1471,13 +1762,43 @@ func (m *Manager) TriggerFailover(ctx context.Context, id string) (*models.AppIn
 			}
 		}
 	}
+	if rebinder, ok := m.rt.(interface {
+		RebindOwnedSession(context.Context, string, string, string) (*models.RuntimeSession, error)
+	}); ok && newSess.LeaseID != "" && newSess.LeaseHolder == "checkpoint-relay" {
+		bound, err := rebinder.RebindOwnedSession(ctx, newSess.ID, newSess.LeaseID, "appstore:"+tpl.ID+":"+targetID)
+		if err != nil {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionCleanupTimeout)
+			stopErr := runtime.StopBoundSession(cleanupCtx, m.rt, newSess.ID, newSess.LeaseID)
+			cancel()
+			m.mu.Lock()
+			if stopErr == nil || errors.Is(stopErr, models.ErrSessionLeaseMismatch) {
+				m.clearAppBindingLocked(mi)
+			} else {
+				m.bindOwnedAppSessionLocked(mi, newSess)
+			}
+			mi.inst.State = models.AppStateError
+			mi.inst.ErrorMessage = sanitizeAppStoreError(err)
+			m.persistInstancesLocked()
+			m.mu.Unlock()
+			return nil, errors.Join(err, stopErr)
+		}
+		newSess = bound
+	}
 
-	if bErr := m.runBootstrapOnSession(ctx, newSess.ID, tpl, remotePort, cleanRepo, cleanCmd, ckptDir, healthPath, modelCfg); bErr != nil {
-		m.stopSessionBounded(ctx, newSess.ID)
+	m.mu.Lock()
+	m.bindOwnedAppSessionLocked(mi, newSess)
+	m.persistInstancesLocked()
+	m.mu.Unlock()
+	if bErr := m.runBootstrapOnSessionForInstance(ctx, targetID, newSess.ID, tpl, remotePort, cleanRepo, cleanCmd, ckptDir, healthPath, modelCfg); bErr != nil {
+		stopErr := m.teardownAppSession(ctx, mi, newSess.ID, false)
 		m.mu.Lock()
+		if stopErr == nil {
+			m.clearAppBindingLocked(mi)
+		}
 		mi.inst.State = models.AppStateError
 		mi.inst.ErrorMessage = checkpoint.RedactEmailStrings(bErr.Error())
 		errCopy := cloneAppInstance(mi.inst)
+		m.persistInstancesLocked()
 		m.mu.Unlock()
 		m.publishInstanceEvent(errCopy)
 		return nil, bErr
@@ -1503,7 +1824,7 @@ func (m *Manager) TriggerFailover(ctx context.Context, id string) (*models.AppIn
 	m.mu.Lock()
 	if m.closed || mi.inst.State == models.AppStateStopped || mi.inst.State == models.AppStateStopping {
 		m.mu.Unlock()
-		m.stopSessionBounded(ctx, newSess.ID)
+		_ = m.teardownAppSession(ctx, mi, newSess.ID, false)
 		return nil, errors.New("app instance stopped or manager closed during failover")
 	}
 	mi.inst.SessionID = newSess.ID
@@ -1511,6 +1832,9 @@ func (m *Manager) TriggerFailover(ctx context.Context, id string) (*models.AppIn
 	mi.inst.AccountLabel = accLabel
 	mi.inst.Provider = provider
 	mi.inst.AssignedGPU = newSess.Accelerator
+	mi.inst.GPUIndices = append([]int(nil), newSess.GPUIndices...)
+	mi.inst.HourlyCostUSD = newSess.HourlyCostUSD
+	mi.inst.RemoteGPUName = newSess.RemoteGPUName
 	mi.inst.FreeTierActive = freeActive
 	mi.inst.FailoverCount++
 	mi.inst.LastFailoverNote = relayNoteZh
@@ -1582,8 +1906,10 @@ func (m *Manager) serveInstanceRequest(
 ) {
 	now := time.Now().UTC()
 	m.mu.Lock()
-	mi.inst.LastActiveAt = now
 	state := mi.inst.State
+	if state == models.AppStateRunning {
+		mi.inst.LastActiveAt = now
+	}
 	sessID := mi.inst.SessionID
 	remotePort := mi.inst.RemotePort
 	autoResume := mi.inst.AutoResumeEnabled
@@ -1591,6 +1917,7 @@ func (m *Manager) serveInstanceRequest(
 	tpl := mi.tpl
 	demoMode := m.cfg.DemoMode
 	m.mu.Unlock()
+	m.renewAppLease(r.Context(), mi)
 
 	if state == models.AppStateStopped || state == models.AppStateStopping {
 		writeBridgeJSONError(w, http.StatusGone, "app instance is stopped")
@@ -1600,11 +1927,12 @@ func (m *Manager) serveInstanceRequest(
 	var sess *models.RuntimeSession
 	if m.rt != nil && sessID != "" {
 		s, sErr := m.rt.GetSession(r.Context(), sessID)
-		if sErr != nil || s == nil || !isSessionHealthyActive(s.Status) {
+		if state == models.AppStateFailover || sErr != nil || s == nil || !isSessionHealthyActive(s.Status) || (instSnap.LeaseID != "" && instSnap.LeaseID != s.LeaseID) {
 			if autoResume {
 				if healed, fErr := m.TriggerFailover(r.Context(), instSnap.ID); fErr == nil && healed != nil {
 					instSnap = healed
 					sessID = healed.SessionID
+					remotePort = healed.RemotePort
 					s, _ = m.rt.GetSession(r.Context(), sessID)
 				}
 			}
@@ -1619,7 +1947,7 @@ func (m *Manager) serveInstanceRequest(
 	}
 
 	// Live mode (DemoMode == false): NEVER serve fake preview HTML.
-	if sess == nil || !isSessionHealthyActive(sess.Status) || sessID == "" {
+	if sess == nil || !isSessionHealthyActive(sess.Status) || sessID == "" || (instSnap.LeaseID != "" && instSnap.LeaseID != sess.LeaseID) {
 		writeBridgeJSONError(w, http.StatusBadGateway, "upstream GPU runtime session is unavailable")
 		return
 	}
@@ -1647,6 +1975,12 @@ func (m *Manager) serveInstanceRequest(
 	cookiePrefix := ""
 	if !isLocalBridge {
 		cookiePrefix = bridgeCookiePrefix(instSnap.ID)
+	}
+
+	// External SSH / RunPod / Vast.ai direct-tcpip tunnel: full HTTP + SSE + WebSocket `/ws`
+	// directly to 127.0.0.1:<remotePort> on the remote GPU node with zero ngrok/third-party relays!
+	if m.tryExternalSSHTunnelReverseProxy(w, r, sess, remotePort, escapedSubPath, sanitizedQuery, cookiePrefix) {
+		return
 	}
 
 	// High-Performance Path: when direct Colab VM runtime proxy credentials can be mapped
@@ -1848,7 +2182,7 @@ func (m *Manager) watchdogLoop() {
 	interval := m.cfg.WatchdogInterval
 	m.mu.RUnlock()
 
-	ticker := time.NewTicker(interval)
+	ticker := time.NewTicker(min(interval, 5*time.Minute))
 	defer ticker.Stop()
 
 	for {
@@ -1867,7 +2201,7 @@ func (m *Manager) watchdogTick() {
 	m.mu.RLock()
 	ids := make([]string, 0, len(m.instances))
 	for id, mi := range m.instances {
-		if mi != nil && mi.inst != nil && mi.inst.State == models.AppStateRunning {
+		if mi != nil && mi.inst != nil && (mi.inst.State == models.AppStateRunning || mi.inst.State == models.AppStateStarting) {
 			ids = append(ids, id)
 		}
 	}
@@ -1886,6 +2220,11 @@ func (m *Manager) watchdogTick() {
 		}
 		m.mu.RLock()
 		mi, ok := m.instances[id]
+		m.mu.RUnlock()
+		if mi != nil {
+			m.renewAppLease(m.stopCtx, mi)
+		}
+		m.mu.RLock()
 		if !ok || mi == nil || mi.inst == nil || mi.inst.State != models.AppStateRunning {
 			m.mu.RUnlock()
 			continue
@@ -1893,6 +2232,7 @@ func (m *Manager) watchdogTick() {
 		idleMin := mi.inst.IdleAutoStopMin
 		lastActive := mi.inst.LastActiveAt
 		sessID := mi.inst.SessionID
+		leaseID := mi.inst.LeaseID
 		autoResume := mi.inst.AutoResumeEnabled
 		lastCkptSync := mi.lastCheckpointSync
 		lastCkptAttempt := mi.lastCheckpointAttempt
@@ -1911,11 +2251,11 @@ func (m *Manager) watchdogTick() {
 			idleLimit = time.Duration(idleMin) * time.Minute
 		}
 		if idleLimit > 0 && now.Sub(lastActive) >= idleLimit {
-			stopped, stopErr := m.StopWithOptions(m.stopCtx, id, false)
+			stopped, stopErr := m.stopInstance(m.stopCtx, id, models.AppStopOptions{}, sessID, lastActive)
 			// Only force-stop an abandoned idle VM if there are literally zero files to back up;
 			// NEVER silently swallow real sync errors (I/O, network, depth limit).
 			if stopErr != nil && errors.Is(stopErr, checkpoint.ErrCheckpointEmpty) {
-				stopped, stopErr = m.StopWithOptions(m.stopCtx, id, true)
+				stopped, stopErr = m.stopInstance(m.stopCtx, id, models.AppStopOptions{Force: true}, sessID, lastActive)
 			}
 			if stopErr == nil && stopped != nil && stopped.State == models.AppStateStopped {
 				m.mu.Lock()
@@ -1934,7 +2274,7 @@ func (m *Manager) watchdogTick() {
 
 		if autoResume && sessID != "" && m.rt != nil {
 			sess, err := m.rt.GetSession(m.stopCtx, sessID)
-			if err != nil || sess == nil || !isSessionHealthyActive(sess.Status) {
+			if errors.Is(err, models.ErrSessionNotFound) || (err == nil && (sess == nil || !isSessionHealthyActive(sess.Status) || (leaseID != "" && leaseID != sess.LeaseID))) {
 				_, _ = m.TriggerFailover(m.stopCtx, id)
 				continue
 			}
@@ -1985,13 +2325,55 @@ func (m *Manager) watchdogTick() {
 	}
 }
 
-func (m *Manager) stopSessionBounded(ctx context.Context, sessionID string) error {
+func (m *Manager) teardownAppSession(ctx context.Context, mi *managedInstance, sessionID string, releaseGPU bool) error {
+	return m.teardownAppSessionWithOptions(ctx, mi, sessionID, models.AppStopOptions{ReleaseGPU: releaseGPU})
+}
+
+func (m *Manager) teardownAppSessionWithOptions(ctx context.Context, mi *managedInstance, sessionID string, opts models.AppStopOptions) error {
 	if m.rt == nil || sessionID == "" {
 		return nil
 	}
-	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionCleanupTimeout)
+	m.mu.RLock()
+	reused, attachment, bootID := mi.reusedSession, mi.attachment, mi.bootID
+	m.mu.RUnlock()
+	detachCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionCleanupTimeout)
 	defer cancel()
-	return m.rt.StopSession(stopCtx, sessionID)
+	if !reused || opts.ReleaseGPU {
+		if opts.Force {
+			return runtime.ForceStopBoundSession(detachCtx, m.rt, sessionID, attachment.LeaseID)
+		}
+		return runtime.StopBoundSession(detachCtx, m.rt, sessionID, attachment.LeaseID)
+	}
+	return runtime.DetachBoundSession(detachCtx, m.rt, sessionID, attachment, "COLABHIVE_APP_BOOT_ID", bootID)
+}
+
+func (m *Manager) clearAppBindingLocked(mi *managedInstance) {
+	mi.inst.SessionID, mi.inst.LeaseID = "", ""
+	mi.reusedSession, mi.inst.ReusedSession = false, false
+	mi.attachment = runtime.AttachSessionResult{}
+	mi.bootID, mi.requestedSessionID = "", ""
+	mi.lastLeaseRenew = time.Time{}
+}
+
+func (m *Manager) bindOwnedAppSessionLocked(mi *managedInstance, sess *models.RuntimeSession) {
+	m.clearAppBindingLocked(mi)
+	mi.inst.SessionID, mi.inst.LeaseID = sess.ID, sess.LeaseID
+	mi.attachment = runtime.AttachSessionResult{LeaseID: sess.LeaseID, LeaseHolder: sess.LeaseHolder}
+}
+
+func (m *Manager) renewAppLease(ctx context.Context, mi *managedInstance) {
+	now := time.Now()
+	m.mu.Lock()
+	if mi.inst.SessionID == "" || mi.attachment.LeaseID == "" || (mi.inst.State != models.AppStateRunning && mi.inst.State != models.AppStateStarting && mi.inst.State != models.AppStateFailover) || now.Sub(mi.lastLeaseRenew) < time.Minute {
+		m.mu.Unlock()
+		return
+	}
+	sessionID, leaseID, holder := mi.inst.SessionID, mi.attachment.LeaseID, mi.attachment.LeaseHolder
+	mi.lastLeaseRenew = now
+	m.mu.Unlock()
+	renewCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_ = runtime.RenewBoundSession(renewCtx, m.rt, sessionID, leaseID, holder)
 }
 
 func (m *Manager) runBootstrapOnSession(
@@ -2059,6 +2441,14 @@ func (m *Manager) runBootstrapOnSessionForInstance(
 		idleSec = 900.0
 	}
 	bootID := models.NewPrefixedID("appboot_")
+	if instanceID != "" {
+		m.mu.Lock()
+		if mi := m.instances[instanceID]; mi != nil && mi.inst.SessionID == sessionID {
+			mi.bootID = bootID
+			m.persistInstancesLocked()
+		}
+		m.mu.Unlock()
+	}
 	launcherCode := buildDetachedAppBootstrapPython(tpl.ID, tpl.BootstrapScript, bootID)
 	var (
 		res *models.KernelExecResult
@@ -2098,6 +2488,21 @@ func (m *Manager) runBootstrapOnSessionForInstance(
 			return fmt.Errorf("bootstrap %s execution error: %s: %s", tpl.ID, res.ExecutionError.Name, res.ExecutionError.Value)
 		}
 		return fmt.Errorf("bootstrap %s execution failed: %s", tpl.ID, strings.TrimSpace(res.Stderr))
+	}
+	if res != nil && strings.Contains(res.Stdout, "COLABHIVE_APP_PORT:") && instanceID != "" {
+		pIdx := strings.Index(res.Stdout, "COLABHIVE_APP_PORT:")
+		pRest := res.Stdout[pIdx+len("COLABHIVE_APP_PORT:"):]
+		if nl := strings.IndexAny(pRest, "\r\n"); nl >= 0 {
+			pRest = pRest[:nl]
+		}
+		if chosenPort, pErr := strconv.Atoi(strings.TrimSpace(pRest)); pErr == nil && chosenPort > 0 && chosenPort <= 65535 {
+			m.mu.Lock()
+			if mi, ok := m.instances[instanceID]; ok && mi != nil && mi.inst != nil {
+				mi.inst.RemotePort = chosenPort
+				m.persistInstancesLocked()
+			}
+			m.mu.Unlock()
+		}
 	}
 	if res != nil && strings.Contains(res.Stdout, "COLABHIVE_APP_BG:") {
 		idx := strings.Index(res.Stdout, "COLABHIVE_APP_BG:")
@@ -2162,34 +2567,67 @@ func isTransientAppExecErr(err error) bool {
 	return false
 }
 
-func buildDetachedAppBootstrapPython(templateID, innerScript, bootID string) string {
-	safeID := strings.Map(func(r rune) rune {
+func safeAppBootComponent(raw string) string {
+	return strings.Map(func(r rune) rune {
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
 			return r
 		}
 		return '_'
-	}, strings.TrimSpace(templateID))
-	if safeID == "" {
-		safeID = "app"
-	}
-	scriptPath := "/tmp/ch_app_inner_" + safeID + ".py"
-	runnerPath := "/tmp/ch_app_runner_" + safeID + ".py"
-	statusPath := "/tmp/ch_app_boot_" + safeID + ".json"
-	logPath := "/tmp/ch_app_boot_" + safeID + ".log"
+	}, strings.TrimSpace(raw))
+}
 
+func safeAppBootSuffix(bootID string) string {
+	safeBoot := safeAppBootComponent(bootID)
+	if len(safeBoot) > 24 {
+		safeBoot = safeBoot[len(safeBoot)-24:]
+	}
+	return firstStr(safeBoot, "boot")
+}
+
+func buildDetachedAppBootstrapPython(templateID, innerScript, bootID string) string {
+	safeID := firstStr(safeAppBootComponent(templateID), "app")
+	safeBoot := safeAppBootSuffix(bootID)
+	defaultScriptPath := "/tmp/ch_app_inner_" + safeID + ".py"
+	defaultRunnerPath := "/tmp/ch_app_runner_" + safeID + ".py"
+	defaultStatusPath := "/tmp/ch_app_boot_" + safeID + ".json"
+	defaultLogPath := "/tmp/ch_app_boot_" + safeID + ".log"
+
+	appPIDPath := appRuntimePIDPath(templateID)
 	runnerPy := fmt.Sprintf(`import json, os, subprocess, sys
-script_path = %s
-status_path = %s
-log_path = %s
+script_path = os.environ.get("COLABHIVE_APP_INNER_PATH") or %s
+status_path = os.environ.get("COLABHIVE_APP_STATUS_PATH") or %s
+log_path = os.environ.get("COLABHIVE_APP_BOOT_LOG_PATH") or %s
 boot_id = %s
+app_pid_path = os.environ.get("COLABHIVE_APP_PID_PATH") or %s
+legacy_pid_path = %s
 pid = os.getpid()
+
+def record_managed_pid(p):
+    wd = os.environ.get("COLABHIVE_WORK_DIR", "").strip()
+    if not wd or not p:
+        return
+    try:
+        os.makedirs(wd, mode=0o700, exist_ok=True)
+        with open(os.path.join(wd, "managed.pids"), "a", encoding="utf-8") as mfh:
+            mfh.write(str(int(p)) + "\n")
+    except Exception:
+        pass
 
 def write_status(state, error=""):
     tmp = status_path + ".tmp"
+    payload = {"boot_id": boot_id, "state": state, "pid": pid, "error": error}
+    rp = os.environ.get("COLABHIVE_REMOTE_PORT", "").strip()
+    if rp.isdigit():
+        payload["remote_port"] = int(rp)
     with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump({"boot_id": boot_id, "state": state, "pid": pid, "error": error}, fh, ensure_ascii=False)
+        json.dump(payload, fh, ensure_ascii=False)
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
     os.replace(tmp, status_path)
 
+record_managed_pid(pid)
 write_status("running")
 try:
     with open(log_path, "wb") as lfh:
@@ -2200,6 +2638,16 @@ try:
             stderr=subprocess.STDOUT,
             check=False,
         )
+    for cand_pid in (app_pid_path, legacy_pid_path):
+        if cand_pid and os.path.exists(cand_pid):
+            try:
+                with open(cand_pid, "r", encoding="utf-8", errors="replace") as pfh:
+                    for line in pfh.read().splitlines():
+                        tok = line.strip()
+                        if tok.isdigit():
+                            record_managed_pid(int(tok))
+            except Exception:
+                pass
     if proc.returncode != 0:
         tail = ""
         try:
@@ -2212,15 +2660,62 @@ try:
         write_status("ready")
 except Exception as exc:
     write_status("error", str(exc))
-`, strconv.Quote(scriptPath), strconv.Quote(statusPath), strconv.Quote(logPath), strconv.Quote(bootID))
+`, strconv.Quote(defaultScriptPath), strconv.Quote(defaultStatusPath), strconv.Quote(defaultLogPath), strconv.Quote(bootID), strconv.Quote(appPIDPath), strconv.Quote(appPIDPath))
 
-	return fmt.Sprintf(`import json, os, subprocess, sys
+	return fmt.Sprintf(`import json, os, socket, subprocess, sys
 __inner = %s
 __runner = %s
 __boot_id = %s
-__script_path = %s
-__runner_path = %s
-__status_path = %s
+__safe_id = %s
+__safe_boot = %s
+__ch_wd = os.environ.get("COLABHIVE_WORK_DIR", "").strip()
+__child_env = dict(os.environ)
+__child_env["COLABHIVE_APP_BOOT_ID"] = __boot_id
+if __ch_wd:
+    # Multi-tenant SSH host: isolate all app runner/inner/status/log/pid files inside
+    # the session's 0700 workdir instead of world-writable /tmp or /content, and auto-pick
+    # a free loopback port if the template default port is occupied by another session.
+    __app_dir = os.path.join(__ch_wd, "apps", __safe_id + "_" + __safe_boot)
+    os.makedirs(__app_dir, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(__app_dir, 0o700)
+    except OSError:
+        pass
+    __script_path = os.path.join(__app_dir, "inner.py")
+    __runner_path = os.path.join(__app_dir, "runner.py")
+    __status_path = os.path.join(__app_dir, "boot.json")
+    __boot_log_path = os.path.join(__app_dir, "boot.log")
+    __child_env["COLABHIVE_APP_INNER_PATH"] = __script_path
+    __child_env["COLABHIVE_APP_STATUS_PATH"] = __status_path
+    __child_env["COLABHIVE_APP_BOOT_LOG_PATH"] = __boot_log_path
+    __child_env["COLABHIVE_APP_PID_PATH"] = os.path.join(__app_dir, "app.pid")
+    __child_env["COLABHIVE_APP_LOG_PATH"] = os.path.join(__app_dir, "app.log")
+    __req_port_str = __child_env.get("COLABHIVE_REMOTE_PORT", "").strip()
+    __req_port = int(__req_port_str) if __req_port_str.isdigit() else 0
+    if __req_port > 0:
+        __port_busy = False
+        __probe_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            __probe_sock.settimeout(0.3)
+            if __probe_sock.connect_ex(("127.0.0.1", __req_port)) == 0:
+                __port_busy = True
+        except Exception:
+            pass
+        finally:
+            __probe_sock.close()
+        if __port_busy:
+            __ephem = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                __ephem.bind(("127.0.0.1", 0))
+                __chosen_port = int(__ephem.getsockname()[1])
+                __child_env["COLABHIVE_REMOTE_PORT"] = str(__chosen_port)
+                sys.stdout.write("COLABHIVE_APP_PORT:" + str(__chosen_port) + "\n")
+            finally:
+                __ephem.close()
+else:
+    __script_path = %s
+    __runner_path = %s
+    __status_path = %s
 __already_started = False
 if __boot_id and os.path.exists(__status_path):
     try:
@@ -2231,7 +2726,7 @@ if __boot_id and os.path.exists(__status_path):
     except Exception:
         pass
 if not __already_started:
-    if os.path.exists(__status_path):
+    if not __ch_wd and os.path.exists(__status_path):
         try:
             os.remove(__status_path)
         except OSError:
@@ -2240,6 +2735,11 @@ if not __already_started:
         __fh.write(__inner)
     with open(__runner_path, "w", encoding="utf-8") as __fh:
         __fh.write(__runner)
+    try:
+        os.chmod(__script_path, 0o600)
+        os.chmod(__runner_path, 0o600)
+    except OSError:
+        pass
     __spawner = subprocess.Popen(
         [
             sys.executable,
@@ -2247,7 +2747,7 @@ if not __already_started:
             "import os, subprocess, sys; p = subprocess.Popen([sys.executable, sys.argv[1]], env=dict(os.environ), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True); print(p.pid)",
             __runner_path,
         ],
-        env=dict(os.environ),
+        env=__child_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -2255,16 +2755,41 @@ if not __already_started:
     )
     __out, _ = __spawner.communicate(timeout=15)
     __pid = int((__out or "0").strip().splitlines()[-1] or "0") if (__out or "").strip() else 0
+    if __ch_wd and __pid > 0:
+        try:
+            os.makedirs(__ch_wd, mode=0o700, exist_ok=True)
+            with open(os.path.join(__ch_wd, "managed.pids"), "a", encoding="utf-8") as __mfh:
+                __mfh.write(str(__pid) + "\n")
+        except Exception:
+            pass
     try:
         with open(__status_path, "x", encoding="utf-8") as __sfh:
             json.dump({"boot_id": __boot_id, "state": "running", "pid": __pid, "error": ""}, __sfh)
+        os.chmod(__status_path, 0o600)
     except FileExistsError:
         pass
 sys.stdout.write("COLABHIVE_APP_BG:" + __status_path + "\n")
-`, strconv.Quote(innerScript), strconv.Quote(runnerPy), strconv.Quote(bootID), strconv.Quote(scriptPath), strconv.Quote(runnerPath), strconv.Quote(statusPath))
+`, strconv.Quote(innerScript), strconv.Quote(runnerPy), strconv.Quote(bootID), strconv.Quote(safeID), strconv.Quote(safeBoot), strconv.Quote(defaultScriptPath), strconv.Quote(defaultRunnerPath), strconv.Quote(defaultStatusPath))
 }
 
 var appBootstrapPollInterval = 3 * time.Second
+
+func appRuntimePIDPath(templateID string) string {
+	switch strings.ToLower(strings.TrimSpace(templateID)) {
+	case "wangp":
+		return "/content/wangp.pid"
+	case "comfyui":
+		return "/content/comfyui.pid"
+	case "unsloth-studio":
+		return "/content/unsloth_studio.pid"
+	case "jupyterlab":
+		return "/content/jupyterlab_app.pid"
+	case "llm-chat":
+		return "/content/llm_chat.pid"
+	default:
+		return "/content/custom_app.pid"
+	}
+}
 
 func appRuntimeLogPath(templateID string) string {
 	switch strings.ToLower(strings.TrimSpace(templateID)) {
@@ -2526,9 +3051,11 @@ func (m *Manager) resolveSessionAccountMeta(
 	}
 	if acc != nil {
 		provider = acc.EffectiveProvider()
-		freeTier = acc.SubscriptionTier == models.TierFree
+		freeTier = provider == models.ProviderColab && acc.SubscriptionTier == models.TierFree
+	} else if strings.TrimSpace(string(sess.Provider)) != "" {
+		provider = models.NormalizeProviderType(string(sess.Provider))
 	}
-	if sess.BurnRateCUHr == 0 && sess.Accelerator == models.AcceleratorT4 {
+	if provider == models.ProviderColab && sess.BurnRateCUHr == 0 && sess.Accelerator == models.AcceleratorT4 {
 		freeTier = true
 	}
 	label = checkpoint.FormatSafeAccountLabel(acc, sess.AccountID)
@@ -2643,6 +3170,9 @@ func cloneAppInstance(in *models.AppInstance) *models.AppInstance {
 	if len(in.Provides) > 0 {
 		cp.Provides = append([]string(nil), in.Provides...)
 	}
+	if len(in.GPUIndices) > 0 {
+		cp.GPUIndices = append([]int(nil), in.GPUIndices...)
+	}
 	if len(in.DeployLogs) > 0 {
 		cp.DeployLogs = append([]string(nil), in.DeployLogs...)
 	}
@@ -2719,6 +3249,88 @@ func isTransientGPUShortageError(err error) bool {
 	return false
 }
 
+func (m *Manager) resolveExternalFallbackProviders(ctx context.Context) []models.ProviderType {
+	canonicalOrder := []models.ProviderType{
+		models.ProviderSSH,
+	}
+	if m.pool == nil {
+		return canonicalOrder
+	}
+	accs, err := m.pool.ListAccounts(ctx)
+	if err != nil || len(accs) == 0 {
+		return canonicalOrder
+	}
+	present := make(map[models.ProviderType]bool, 1)
+	for _, a := range accs {
+		if a == nil || !a.Enabled {
+			continue
+		}
+		p := a.EffectiveProvider()
+		if p == models.ProviderSSH {
+			present[p] = true
+		}
+	}
+	if len(present) == 0 {
+		return nil
+	}
+	out := make([]models.ProviderType, 0, len(present))
+	for _, p := range canonicalOrder {
+		if present[p] {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// createSessionWithExternalFallback attempts primary allocation first (Colab by default),
+// and when AllowExternalFallback is enabled and Colab returns a transient 503/412 GPU shortage error,
+// immediately retries across connected external SSH GPU hosts within MaxPriceUSDHr.
+func (m *Manager) createSessionWithExternalFallback(
+	ctx context.Context,
+	inst *models.AppInstance,
+	allocReq models.SessionAllocRequest,
+) (*models.RuntimeSession, error) {
+	sess, err := m.rt.CreateSession(ctx, allocReq)
+	if err == nil {
+		return sess, nil
+	}
+	if ctx.Err() != nil || !allocReq.AllowExternalFallback || !isTransientGPUShortageError(err) {
+		return nil, err
+	}
+	if allocReq.Provider != "" && allocReq.Provider != models.ProviderColab {
+		return nil, err
+	}
+
+	fallbackProviders := m.resolveExternalFallbackProviders(ctx)
+	for _, extProv := range fallbackProviders {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if inst != nil {
+			m.mu.Lock()
+			if inst.State == models.AppStateStarting || inst.State == models.AppStateFailover {
+				inst.StatusStep = fmt.Sprintf("Colab GPU shortage · falling back to %s...", extProv)
+				inst.StatusStepZh = fmt.Sprintf("Google Colab 显卡紧缺，正在自动切换至 %s 外部算力节点...", extProv)
+				appendInstanceDeployLogLocked(inst, inst.StatusStepZh)
+				snap := cloneAppInstance(inst)
+				m.mu.Unlock()
+				m.publishInstanceEvent(snap)
+			} else {
+				m.mu.Unlock()
+			}
+		}
+
+		fbReq := allocReq
+		fbReq.Provider = extProv
+		fbReq.AccountSelector = ""
+		fbReq.AllowExternalFallback = false
+		if fbSess, fbErr := m.rt.CreateSession(ctx, fbReq); fbErr == nil && fbSess != nil {
+			return fbSess, nil
+		}
+	}
+	return nil, err
+}
+
 func (m *Manager) allocateSessionWithWaitlist(
 	ctx context.Context,
 	inst *models.AppInstance,
@@ -2727,7 +3339,7 @@ func (m *Manager) allocateSessionWithWaitlist(
 	maxWait time.Duration,
 ) (*models.RuntimeSession, error) {
 	if !queueRetry || maxWait <= 0 {
-		return m.rt.CreateSession(ctx, allocReq)
+		return m.createSessionWithExternalFallback(ctx, inst, allocReq)
 	}
 
 	start := time.Now()
@@ -2751,7 +3363,7 @@ func (m *Manager) allocateSessionWithWaitlist(
 			}
 		}
 
-		sess, err := m.rt.CreateSession(ctx, allocReq)
+		sess, err := m.createSessionWithExternalFallback(ctx, inst, allocReq)
 		if err == nil {
 			if attempt > 1 {
 				m.mu.Lock()

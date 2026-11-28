@@ -51,7 +51,7 @@ func (e *Engine) provisionDemoSession(
 	endpoint := fmt.Sprintf("demo-%s-s-%s", strings.ToLower(string(tier)), shortHex)
 	tokExp := now.Add(1 * time.Hour)
 
-	res := buildDemoTelemetry(tier, spec, 0.54, 0.91, 64)
+	res := buildDemoTelemetry(tier, spec, 0.54, 0, 64)
 	sess := &models.RuntimeSession{
 		ID:                   models.NewPrefixedID("sess_"),
 		Name:                 sessName,
@@ -515,6 +515,9 @@ func (e *Engine) jitterDemoTelemetry(sess *models.RuntimeSession) {
 	}
 	if util < 0.78 {
 		util = 0.78
+	}
+	if sess.Status == models.SessionIdle && (sess.Worker == nil || !sess.Worker.Alive) {
+		util = 0
 	}
 	g.GPUUtilization = math.Round(util*100) / 100
 	g.TemperatureC = 64 + int(tick/2)

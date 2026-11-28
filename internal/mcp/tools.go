@@ -7,14 +7,26 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/colabhive/colabhive/internal/models"
 )
+
+const (
+	defaultFlagshipWaitlistSec = 45
+	maxWaitlistTimeoutSec      = 600
+)
+
+// mcpWaitlistRetryInterval overrides the polite anti-ban waitlist retry backoff when > 0.
+// When <= 0 (production default), retries back off 6s -> 12s -> 20s + up to 25% random jitter.
+// Unit tests may set this package var to a tiny duration (e.g. 2*time.Millisecond) so tests run in <50ms.
+var mcpWaitlistRetryInterval time.Duration
 
 func lookupEnv(key string) (string, bool) {
 	return os.LookupEnv(key)
@@ -96,17 +108,24 @@ func (s *Server) registerAllTools() {
 
 	s.registerTool(ToolDefinition{
 		Name:        "create_runtime",
-		Description: "Provision a persistent Google Colab CPU/GPU/TPU runtime from the multi-account pool and bind it to this MCP session.",
+		Description: "Provision a persistent GPU/TPU/CPU runtime from the multi-account pool (Colab-first, or connected v1.2 SSH GPU hosts) and bind it to this MCP session. Requesting flagship GPUs (G4/H100/A100) defaults to strict_gpu=true (auto_fallback=false, never silently downgrading to 16GB T4/CPU) and polite multi-account waitlist_timeout_sec=45 (max 600s, cancellable with 0 CU burn). Set allow_external_fallback=true (with max_price_usd_hr) to burst onto connected SSH GPU machines when Colab is scarce, or target provider='ssh' directly with gpu_count/gpu_indices.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"name":          map[string]any{"type": "string", "description": "Optional human-readable runtime/session name."},
-				"accelerator":   map[string]any{"type": "string", "enum": []string{"G4", "H100", "A100", "L4", "T4", "V6E1", "V5E1", "CPU"}, "default": "G4"},
-				"gpu":           map[string]any{"type": "string", "enum": []string{"G4", "H100", "A100", "L4", "T4"}},
-				"high_mem":      map[string]any{"type": "boolean", "default": true},
-				"strategy":      map[string]any{"type": "string", "enum": []string{"free-first", "waste-zero", "max-balance", "sticky-session", "round-robin", "free-opportunistic"}},
-				"account":       map[string]any{"type": "string", "description": "Optional account ID, email, or tag:<name>."},
-				"auto_fallback": map[string]any{"type": "boolean", "default": true},
+				"name":                    map[string]any{"type": "string", "description": "Optional human-readable runtime/session name."},
+				"accelerator":             map[string]any{"type": "string", "enum": []string{"G4", "H100", "A100", "L4", "T4", "V6E1", "V5E1", "CPU"}, "default": "G4"},
+				"gpu":                     map[string]any{"type": "string", "enum": []string{"G4", "H100", "A100", "L4", "T4"}},
+				"high_mem":                map[string]any{"type": "boolean", "default": true},
+				"strategy":                map[string]any{"type": "string", "enum": []string{"free-first", "waste-zero", "max-balance", "sticky-session", "round-robin", "free-opportunistic"}},
+				"account":                 map[string]any{"type": "string", "description": "Optional account ID, email, or tag:<name>."},
+				"strict_gpu":              map[string]any{"type": "boolean", "description": "Prevent silent GPU downgrade (defaults to true whenever G4/H100/A100 is explicitly requested without auto_fallback=true)."},
+				"auto_fallback":           map[string]any{"type": "boolean", "description": "Allow fallback to smaller GPU/CPU tiers on shortage (defaults to false for explicit G4/H100/A100; true when gpu is omitted or opted in)."},
+				"waitlist_timeout_sec":    map[string]any{"type": "integer", "minimum": 0, "maximum": 600, "description": "Polite anti-ban multi-account waitlist retry timeout in seconds on Colab 503/412 shortages (default 45 for G4/H100/A100, max 600, 0 to disable; immediately cancellable)."},
+				"provider":                map[string]any{"type": "string", "enum": []string{"colab", "ssh"}, "description": "Target compute provider (defaults to Colab-first; set ssh for connected v1.2 SSH GPU machines)."},
+				"gpu_count":               map[string]any{"type": "integer", "minimum": 1, "description": "Number of GPUs to allocate on multi-GPU SSH hosts."},
+				"gpu_indices":             map[string]any{"type": "array", "items": map[string]any{"type": "integer", "minimum": 0}, "description": "Explicit CUDA GPU device indices to pin on multi-GPU SSH hosts (e.g. [0, 1])."},
+				"max_price_usd_hr":        map[string]any{"type": "number", "minimum": 0, "description": "Maximum hourly price cap in USD/hr for external SSH GPU hosts."},
+				"allow_external_fallback": map[string]any{"type": "boolean", "default": false, "description": "Burst from scarce Colab flagship GPUs onto connected v1.2 SSH GPU hosts within max_price_usd_hr."},
 			},
 		},
 	}, s.toolCreateRuntime)
@@ -126,12 +145,13 @@ func (s *Server) registerAllTools() {
 
 	s.registerTool(ToolDefinition{
 		Name:        "delete_runtime",
-		Description: "Terminate and unassign a Colab runtime immediately so zero idle Compute Units are wasted.",
+		Description: "Stop a runtime session (parking scarce Colab G4/H100/A100 in Warm Pool if warm_pool_scarce_gpus is enabled, or unassigning immediately). Pass force_destroy=true to bypass Warm Pool and immediately terminate/stop billing.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"runtime": map[string]any{"type": "string", "description": "Runtime/session ID or name (defaults to sticky session)."},
-				"session": map[string]any{"type": "string", "description": "Alias for runtime session ID or name."},
+				"runtime":       map[string]any{"type": "string", "description": "Runtime/session ID or name (defaults to sticky session)."},
+				"session":       map[string]any{"type": "string", "description": "Alias for runtime session ID or name."},
+				"force_destroy": map[string]any{"type": "boolean", "default": false, "description": "Bypass Scarce GPU Warm Pool and immediately unassign/terminate the VM to stop billing immediately."},
 			},
 		},
 	}, s.toolDeleteRuntime)
@@ -151,15 +171,27 @@ func (s *Server) registerAllTools() {
 
 	s.registerTool(ToolDefinition{
 		Name:        "execute_code",
-		Description: "Execute stateful Python/IPython (!shell) code inside the persistent Jupyter kernel (/content). Auto-provisions a runtime if none is bound.",
+		Description: "Execute stateful Python/IPython (!shell) code inside the persistent Jupyter kernel (/content). Auto-provisions a runtime if none is bound, honoring strict_gpu (default true for explicit G4/H100/A100), polite multi-account waitlist_timeout_sec (default 45s, max 600s), allow_external_fallback, and provider='colab'|'ssh' (with gpu_count/gpu_indices/max_price_usd_hr).",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"code":          map[string]any{"type": "string", "description": "Python or IPython code to run in /content."},
-				"session":       map[string]any{"type": "string", "description": "Target session ID/name (defaults to sticky session)."},
-				"gpu":           map[string]any{"type": "string", "enum": []string{"T4", "L4", "G4", "A100", "H100"}},
-				"timeout_sec":   map[string]any{"type": "number", "default": 120},
-				"inline_images": map[string]any{"type": "boolean", "default": false, "description": "Include base64 ImageContent blocks alongside out-of-band artifact URLs."},
+				"code":                    map[string]any{"type": "string", "description": "Python or IPython code to run in /content."},
+				"session":                 map[string]any{"type": "string", "description": "Target session ID/name (defaults to sticky session)."},
+				"gpu":                     map[string]any{"type": "string", "enum": []string{"T4", "L4", "G4", "A100", "H100"}},
+				"accelerator":             map[string]any{"type": "string", "enum": []string{"G4", "H100", "A100", "L4", "T4", "V6E1", "V5E1", "CPU"}},
+				"high_mem":                map[string]any{"type": "boolean", "default": true},
+				"strategy":                map[string]any{"type": "string", "enum": []string{"free-first", "waste-zero", "max-balance", "sticky-session", "round-robin", "free-opportunistic"}},
+				"account":                 map[string]any{"type": "string", "description": "Optional account ID, email, or tag:<name>."},
+				"strict_gpu":              map[string]any{"type": "boolean", "description": "Prevent silent GPU downgrade (defaults to true whenever G4/H100/A100 is explicitly requested without auto_fallback=true)."},
+				"auto_fallback":           map[string]any{"type": "boolean", "description": "Allow fallback to smaller GPU/CPU tiers on shortage (defaults to false for explicit G4/H100/A100; true when gpu is omitted or opted in)."},
+				"waitlist_timeout_sec":    map[string]any{"type": "integer", "minimum": 0, "maximum": 600, "description": "Polite anti-ban multi-account waitlist retry timeout in seconds on Colab 503/412 shortages (default 45 for G4/H100/A100, max 600, 0 to disable)."},
+				"provider":                map[string]any{"type": "string", "enum": []string{"colab", "ssh"}, "description": "Target compute provider when auto-provisioning (colab or ssh)."},
+				"gpu_count":               map[string]any{"type": "integer", "minimum": 1, "description": "Number of GPUs to allocate on multi-GPU SSH hosts."},
+				"gpu_indices":             map[string]any{"type": "array", "items": map[string]any{"type": "integer", "minimum": 0}, "description": "Explicit CUDA GPU device indices to pin on multi-GPU SSH hosts."},
+				"max_price_usd_hr":        map[string]any{"type": "number", "minimum": 0, "description": "Maximum hourly price cap in USD/hr for external SSH GPU hosts."},
+				"allow_external_fallback": map[string]any{"type": "boolean", "default": false, "description": "Burst from scarce Colab flagship GPUs onto connected v1.2 SSH GPU hosts within max_price_usd_hr."},
+				"timeout_sec":             map[string]any{"type": "number", "default": 120},
+				"inline_images":           map[string]any{"type": "boolean", "default": false, "description": "Include base64 ImageContent blocks alongside out-of-band artifact URLs."},
 			},
 			"required": []string{"code"},
 		},
@@ -267,18 +299,26 @@ func (s *Server) registerAllTools() {
 
 	s.registerTool(ToolDefinition{
 		Name:        "colab_session_create",
-		Description: "Allocate a persistent Google Colab CPU/GPU/TPU VM from the multi-account pool with HTTP 400/412 failover.",
+		Description: "Allocate a persistent GPU/TPU/CPU VM from the multi-account pool (Colab-first, or connected v1.2 SSH GPU hosts) with polite 503/412 multi-account waitlist retry and flagship downgrade protection. Explicit G4/H100/A100 requests default to strict_gpu=true (auto_fallback=false) and waitlist_timeout_sec=45 (max 600s); pass allow_external_fallback=true (with max_price_usd_hr) or provider='ssh' (with gpu_count/gpu_indices) to burst onto connected SSH hosts.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"session":       map[string]any{"type": "string"},
-				"gpu":           map[string]any{"type": "string", "enum": []string{"G4", "A100", "H100", "L4", "T4"}},
-				"tpu":           map[string]any{"type": "string", "enum": []string{"v6e1", "v5e1"}},
-				"high_mem":      map[string]any{"type": "boolean", "default": true},
-				"strategy":      map[string]any{"type": "string", "default": "waste-zero"},
-				"account":       map[string]any{"type": "string"},
-				"auto_fallback": map[string]any{"type": "boolean", "default": true},
-				"experiment_id": map[string]any{"type": "string"},
+				"session":                 map[string]any{"type": "string"},
+				"gpu":                     map[string]any{"type": "string", "enum": []string{"G4", "A100", "H100", "L4", "T4"}},
+				"tpu":                     map[string]any{"type": "string", "enum": []string{"v6e1", "v5e1"}},
+				"accelerator":             map[string]any{"type": "string", "enum": []string{"G4", "H100", "A100", "L4", "T4", "V6E1", "V5E1", "CPU"}},
+				"high_mem":                map[string]any{"type": "boolean", "default": true},
+				"strategy":                map[string]any{"type": "string", "default": "waste-zero"},
+				"account":                 map[string]any{"type": "string"},
+				"strict_gpu":              map[string]any{"type": "boolean", "description": "Prevent silent GPU downgrade (defaults to true whenever G4/H100/A100 is explicitly requested without auto_fallback=true)."},
+				"auto_fallback":           map[string]any{"type": "boolean", "description": "Allow fallback to smaller GPU/CPU tiers on shortage (defaults to false for explicit G4/H100/A100; true when gpu is omitted or opted in)."},
+				"waitlist_timeout_sec":    map[string]any{"type": "integer", "minimum": 0, "maximum": 600, "description": "Polite anti-ban multi-account waitlist retry timeout in seconds on Colab 503/412 shortages (default 45 for G4/H100/A100, max 600, 0 to disable; immediately cancellable)."},
+				"provider":                map[string]any{"type": "string", "enum": []string{"colab", "ssh"}, "description": "Target compute provider (defaults to Colab-first; set ssh for connected v1.2 SSH GPU hosts)."},
+				"gpu_count":               map[string]any{"type": "integer", "minimum": 1, "description": "Number of GPUs to allocate on multi-GPU SSH hosts."},
+				"gpu_indices":             map[string]any{"type": "array", "items": map[string]any{"type": "integer", "minimum": 0}, "description": "Explicit CUDA GPU device indices to pin on multi-GPU SSH hosts (e.g. [0, 1])."},
+				"max_price_usd_hr":        map[string]any{"type": "number", "minimum": 0, "description": "Maximum hourly price cap in USD/hr for external SSH GPU hosts."},
+				"allow_external_fallback": map[string]any{"type": "boolean", "default": false, "description": "Burst from scarce Colab flagship GPUs onto connected v1.2 SSH GPU hosts within max_price_usd_hr."},
+				"experiment_id":           map[string]any{"type": "string"},
 			},
 			"required": []string{"session"},
 		},
@@ -311,11 +351,12 @@ func (s *Server) registerAllTools() {
 
 	s.registerTool(ToolDefinition{
 		Name:        "colab_session_stop",
-		Description: "Stop a Colab session and immediately unassign its VM.",
+		Description: "Stop a Colab session (parking scarce G4/H100/A100 in Warm Pool when warm_pool_scarce_gpus is enabled, or unassigning immediately). Set force_destroy=true to bypass Warm Pool and immediately unassign/stop billing.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"session": map[string]any{"type": "string"},
+				"session":       map[string]any{"type": "string"},
+				"force_destroy": map[string]any{"type": "boolean", "default": false, "description": "Bypass Scarce GPU Warm Pool and immediately unassign/terminate the VM to stop billing immediately."},
 			},
 			"required": []string{"session"},
 		},
@@ -347,15 +388,29 @@ func (s *Server) registerAllTools() {
 
 	s.registerTool(ToolDefinition{
 		Name:        "colab_exec",
-		Description: "Execute Python code (or a local `.py`/`.ipynb` file over local stdio / loopback trusted workspace) on a named Colab session with optional env vars. Over HTTP/API-key MCP, pass inline 'code'.",
+		Description: "Execute Python code (or a local `.py`/`.ipynb` file over local stdio / loopback trusted workspace) on a named session with optional env vars. Over HTTP/API-key MCP, pass inline 'code'. If the session does not exist yet and gpu/provider params are supplied, auto-provisions using strict_gpu (default true for G4/H100/A100), polite waitlist_timeout_sec (default 45s, max 600s), allow_external_fallback, and provider='colab'|'ssh' (with gpu_count/gpu_indices/max_price_usd_hr).",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"session":     map[string]any{"type": "string"},
-				"code":        map[string]any{"type": "string", "description": "Inline Python/IPython code to execute (recommended over HTTP/API-key MCP)."},
-				"local_file":  map[string]any{"type": "string", "description": "Host .py/.ipynb file path (local keyless stdio or 127.0.0.1 --mcp-trusted-workspace only; omit over remote/API-key MCP)."},
-				"env":         map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
-				"timeout_sec": map[string]any{"type": "number", "default": 120},
+				"session":                 map[string]any{"type": "string"},
+				"code":                    map[string]any{"type": "string", "description": "Inline Python/IPython code to execute (recommended over HTTP/API-key MCP)."},
+				"local_file":              map[string]any{"type": "string", "description": "Host .py/.ipynb file path (local keyless stdio or 127.0.0.1 --mcp-trusted-workspace only; omit over remote/API-key MCP)."},
+				"env":                     map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+				"gpu":                     map[string]any{"type": "string", "enum": []string{"G4", "A100", "H100", "L4", "T4"}},
+				"tpu":                     map[string]any{"type": "string", "enum": []string{"v6e1", "v5e1"}},
+				"accelerator":             map[string]any{"type": "string", "enum": []string{"G4", "H100", "A100", "L4", "T4", "V6E1", "V5E1", "CPU"}},
+				"high_mem":                map[string]any{"type": "boolean", "default": true},
+				"strategy":                map[string]any{"type": "string", "enum": []string{"free-first", "waste-zero", "max-balance", "sticky-session", "round-robin", "free-opportunistic"}},
+				"account":                 map[string]any{"type": "string"},
+				"strict_gpu":              map[string]any{"type": "boolean", "description": "Prevent silent GPU downgrade (defaults to true whenever G4/H100/A100 is explicitly requested without auto_fallback=true)."},
+				"auto_fallback":           map[string]any{"type": "boolean", "description": "Allow fallback to smaller GPU/CPU tiers on shortage (defaults to false for explicit G4/H100/A100; true when gpu is omitted or opted in)."},
+				"waitlist_timeout_sec":    map[string]any{"type": "integer", "minimum": 0, "maximum": 600, "description": "Polite anti-ban multi-account waitlist retry timeout in seconds on Colab 503/412 shortages (default 45 for G4/H100/A100, max 600, 0 to disable)."},
+				"provider":                map[string]any{"type": "string", "enum": []string{"colab", "ssh"}, "description": "Target compute provider when auto-provisioning (colab or ssh)."},
+				"gpu_count":               map[string]any{"type": "integer", "minimum": 1, "description": "Number of GPUs to allocate on multi-GPU SSH hosts."},
+				"gpu_indices":             map[string]any{"type": "array", "items": map[string]any{"type": "integer", "minimum": 0}, "description": "Explicit CUDA GPU device indices to pin on multi-GPU SSH hosts."},
+				"max_price_usd_hr":        map[string]any{"type": "number", "minimum": 0, "description": "Maximum hourly price cap in USD/hr for external SSH GPU hosts."},
+				"allow_external_fallback": map[string]any{"type": "boolean", "default": false, "description": "Burst from scarce Colab flagship GPUs onto connected v1.2 SSH GPU hosts within max_price_usd_hr."},
+				"timeout_sec":             map[string]any{"type": "number", "default": 120},
 			},
 			"required": []string{"session"},
 		},
@@ -518,6 +573,9 @@ func (s *Server) registerAllTools() {
 			"required": []string{"experiment_id"},
 		},
 	}, s.toolExperimentCollectAndTeardown)
+
+	s.registerGrabQueueTools()
+	s.registerLeaseTools()
 }
 
 // ============================================================================
@@ -741,35 +799,75 @@ func (s *Server) toolPoolQuotaSummary(ctx context.Context, cctx callContext, arg
 				if a == nil || a.Health == models.HealthRevokedByUser {
 					continue
 				}
+				prov := a.EffectiveProvider()
+				if prov != models.ProviderColab && prov != models.ProviderSSH {
+					continue
+				}
 				if !accountMatchesAllowedGroups(a, key.AllowedGroups) {
 					continue
 				}
 				eligibleAccs = append(eligibleAccs, a)
 				eligibleAccIDs[a.ID] = true
 				scopedSum.AccountsTotal++
-				if a.Health.IsSchedulable() && a.Enabled {
+				isSched := a.Health.IsSchedulable() && a.Enabled
+				if isSched {
 					scopedSum.AccountsHealthy++
 				}
-				scopedSum.TotalAvailableCU += a.PaidCUBalance
-				sched := a.SchedulableCU
-				if sched <= 0 && a.PaidCUBalance > a.Guardrails.MinReserveCU {
-					sched = a.PaidCUBalance - a.Guardrails.MinReserveCU
+				if prov == models.ProviderColab {
+					scopedSum.TotalAvailableCU += a.PaidCUBalance
+					if isSched {
+						sched := a.SchedulableCU
+						if sched <= 0 && a.PaidCUBalance > a.Guardrails.MinReserveCU {
+							sched = a.PaidCUBalance - a.Guardrails.MinReserveCU
+						}
+						scopedSum.SchedulableCU += sched
+					}
 				}
-				scopedSum.SchedulableCU += sched
-				slots := a.MaxConcurrentVMs
-				if slots <= 0 {
-					slots = 2
+				if isSched {
+					scopedSum.TotalVMSlots += a.EffectiveMaxConcurrentVMs()
 				}
-				scopedSum.TotalVMSlots += slots
 			}
 			if len(eligibleAccs) > 0 && key.MaxConcurrentVMs > 0 && (scopedSum.TotalVMSlots == 0 || key.MaxConcurrentVMs < scopedSum.TotalVMSlots) {
 				scopedSum.TotalVMSlots = key.MaxConcurrentVMs
 			}
 			scopedSum.TotalAvailableCU = math.Round(scopedSum.TotalAvailableCU*100) / 100
 			scopedSum.SchedulableCU = math.Round(scopedSum.SchedulableCU*100) / 100
+			// Cap SchedulableCU by BOTH total and daily key budgets BEFORE computing GPUEquivalence hours (M08).
+			if key.MaxBudgetCUTotal > 0 {
+				remTotal := math.Max(0, math.Round((key.MaxBudgetCUTotal-key.UsedCUTotal)*100)/100)
+				if remTotal < scopedSum.SchedulableCU {
+					scopedSum.SchedulableCU = remTotal
+				}
+			}
+			if key.MaxBudgetCUDaily > 0 {
+				usedToday := key.UsedCUToday
+				today := time.Now().UTC().Format("2006-01-02")
+				if key.DailyUsageDate != "" && key.DailyUsageDate != today {
+					usedToday = 0
+				}
+				remDaily := math.Max(0, math.Round((key.MaxBudgetCUDaily-usedToday)*100)/100)
+				if remDaily < scopedSum.SchedulableCU {
+					scopedSum.SchedulableCU = remDaily
+				}
+			}
 			for _, spec := range models.HardwareCatalog {
 				if !gpuAllowedForAPIKey(spec.Accelerator, key.AllowedGPUs) {
 					continue
+				}
+				eligibleForTier := 0
+				slotsForTier := 0
+				for _, a := range eligibleAccs {
+					if !a.Enabled || !a.Health.IsSchedulable() {
+						continue
+					}
+					if ent, hasEnt := a.GPUEntitlements[spec.Accelerator]; hasEnt && (ent.Status == models.EntitlementIneligible || ent.Status == models.EntitlementTierRestricted) {
+						continue
+					}
+					eligibleForTier++
+					slotsForTier += a.EffectiveMaxConcurrentVMs()
+				}
+				if key.MaxConcurrentVMs > 0 && slotsForTier > key.MaxConcurrentVMs {
+					slotsForTier = key.MaxConcurrentVMs
 				}
 				rate := spec.DefaultBurnRateCUHr
 				availHrs := 0.0
@@ -787,8 +885,8 @@ func (s *Server) toolPoolQuotaSummary(ctx context.Context, cctx callContext, arg
 					CalibrationSource: models.CalibrationReference,
 					AvailableHours:    availHrs,
 					SchedulableHours:  schedHrs,
-					EligibleAccounts:  scopedSum.AccountsHealthy,
-					MaxParallelSlots:  scopedSum.TotalVMSlots,
+					EligibleAccounts:  eligibleForTier,
+					MaxParallelSlots:  slotsForTier,
 				}
 			}
 		} else if tagFilter == "" {
@@ -842,15 +940,33 @@ func (s *Server) toolPoolQuotaSummary(ctx context.Context, cctx callContext, arg
 			}
 		}
 		if key.MaxBudgetCUDaily > 0 {
-			remDaily := math.Max(0, math.Round((key.MaxBudgetCUDaily-key.UsedCUToday)*100)/100)
+			usedToday := key.UsedCUToday
+			today := time.Now().UTC().Format("2006-01-02")
+			if key.DailyUsageDate != "" && key.DailyUsageDate != today {
+				usedToday = 0
+			}
+			remDaily := math.Max(0, math.Round((key.MaxBudgetCUDaily-usedToday)*100)/100)
 			budgetInfo["remaining_cu_daily"] = remDaily
 		}
 
+		var eligibleForSummary []*models.Account
+		if s.pool != nil {
+			for _, a := range accounts {
+				if a != nil && a.Health != models.HealthRevokedByUser && accountMatchesAllowedGroups(a, key.AllowedGroups) {
+					prov := a.EffectiveProvider()
+					if prov == models.ProviderColab || prov == models.ProviderSSH {
+						eligibleForSummary = append(eligibleForSummary, a)
+					}
+				}
+			}
+		}
+
 		return jsonToolResult(map[string]any{
-			"pool_totals":    scopedSum,
-			"summary":        scopedSum,
-			"accounts":       []any{},
-			"api_key_budget": budgetInfo,
+			"pool_totals":       scopedSum,
+			"summary":           scopedSum,
+			"providers_summary": buildHybridProvidersSummary(eligibleForSummary),
+			"accounts":          []any{},
+			"api_key_budget":    budgetInfo,
 		}), traceSummary{}, nil
 	}
 
@@ -859,9 +975,10 @@ func (s *Server) toolPoolQuotaSummary(ctx context.Context, cctx callContext, arg
 	}
 
 	return jsonToolResult(map[string]any{
-		"pool_totals": summary,
-		"summary":     summary,
-		"accounts":    accounts,
+		"pool_totals":       summary,
+		"summary":           summary,
+		"providers_summary": buildHybridProvidersSummary(accounts),
+		"accounts":          accounts,
 	}), traceSummary{}, nil
 }
 
@@ -871,13 +988,20 @@ func (s *Server) computeTagFilteredSummary(ctx context.Context, accounts []*mode
 		UpdatedAt:      time.Now().UTC(),
 	}
 	allowedAccIDs := make(map[string]bool, len(accounts))
+	eligibleAccs := make([]*models.Account, 0, len(accounts))
 	for _, a := range accounts {
 		if a == nil || a.Health == models.HealthRevokedByUser {
 			continue
 		}
+		prov := a.EffectiveProvider()
+		if prov != models.ProviderColab && prov != models.ProviderSSH {
+			continue
+		}
 		allowedAccIDs[a.ID] = true
+		eligibleAccs = append(eligibleAccs, a)
 		sum.AccountsTotal++
-		if a.Health.IsSchedulable() && a.Enabled {
+		isSched := a.Health.IsSchedulable() && a.Enabled
+		if isSched {
 			sum.AccountsHealthy++
 		}
 		if a.ActiveAssignments > 0 {
@@ -886,19 +1010,21 @@ func (s *Server) computeTagFilteredSummary(ctx context.Context, accounts []*mode
 		if a.IsContributor {
 			sum.AccountsContributor++
 		}
-		sum.TotalAvailableCU += a.PaidCUBalance
-		sched := a.SchedulableCU
-		if sched <= 0 && a.PaidCUBalance > a.Guardrails.MinReserveCU {
-			sched = a.PaidCUBalance - a.Guardrails.MinReserveCU
+		if prov == models.ProviderColab {
+			sum.TotalAvailableCU += a.PaidCUBalance
+			if isSched {
+				sched := a.SchedulableCU
+				if sched <= 0 && a.PaidCUBalance > a.Guardrails.MinReserveCU {
+					sched = a.PaidCUBalance - a.Guardrails.MinReserveCU
+				}
+				sum.SchedulableCU += sched
+			}
+			if a.FreeQuota != nil && a.FreeQuota.RemainingMilliCCU > 0 && isSched {
+				sum.FreeT4WindowsReady++
+			}
 		}
-		sum.SchedulableCU += sched
-		slots := a.MaxConcurrentVMs
-		if slots <= 0 {
-			slots = 2
-		}
-		sum.TotalVMSlots += slots
-		if a.FreeQuota != nil && a.FreeQuota.RemainingMilliCCU > 0 {
-			sum.FreeT4WindowsReady++
+		if isSched {
+			sum.TotalVMSlots += a.EffectiveMaxConcurrentVMs()
 		}
 	}
 	sum.TotalAvailableCU = math.Round(sum.TotalAvailableCU*100) / 100
@@ -922,6 +1048,18 @@ func (s *Server) computeTagFilteredSummary(ctx context.Context, accounts []*mode
 	}
 
 	for _, spec := range models.HardwareCatalog {
+		eligibleForTier := 0
+		slotsForTier := 0
+		for _, a := range eligibleAccs {
+			if !a.Enabled || !a.Health.IsSchedulable() {
+				continue
+			}
+			if ent, hasEnt := a.GPUEntitlements[spec.Accelerator]; hasEnt && (ent.Status == models.EntitlementIneligible || ent.Status == models.EntitlementTierRestricted) {
+				continue
+			}
+			eligibleForTier++
+			slotsForTier += a.EffectiveMaxConcurrentVMs()
+		}
 		rate := spec.DefaultBurnRateCUHr
 		availHrs := 0.0
 		schedHrs := 0.0
@@ -938,11 +1076,557 @@ func (s *Server) computeTagFilteredSummary(ctx context.Context, accounts []*mode
 			CalibrationSource: models.CalibrationReference,
 			AvailableHours:    availHrs,
 			SchedulableHours:  schedHrs,
-			EligibleAccounts:  sum.AccountsHealthy,
-			MaxParallelSlots:  sum.TotalVMSlots,
+			EligibleAccounts:  eligibleForTier,
+			MaxParallelSlots:  slotsForTier,
 		}
 	}
 	return sum
+}
+
+// ============================================================================
+// v1.2 Smart MCP GPU Grabber, Polite Waitlist & Loud Downgrade Guard
+// ============================================================================
+
+type transientCooldownResetter interface {
+	ResetTransientCooldowns(ctx context.Context, accountID string) (*models.Account, error)
+}
+
+func isFlagshipGPU(acc models.AcceleratorType) bool {
+	return acc == models.AcceleratorG4 || acc == models.AcceleratorH100 || acc == models.AcceleratorA100
+}
+
+// resolveStrictAndFallback enforces strict GPU matching by default whenever the caller
+// explicitly requests a flagship GPU (G4, H100, A100) without opting into auto_fallback.
+func resolveStrictAndFallback(explicitGPU bool, accel models.AcceleratorType, args map[string]any) (strictGPU bool, autoFallback bool) {
+	strictArg, hasStrict := argOptionalBool(args, "strict_gpu")
+	fbArg, hasFB := argOptionalBool(args, "auto_fallback")
+
+	switch {
+	case hasStrict && strictArg:
+		return true, false
+	case hasFB:
+		if fbArg {
+			return false, true
+		}
+		return true, false
+	case hasStrict && !strictArg:
+		return false, true
+	case explicitGPU && isFlagshipGPU(accel):
+		return true, false
+	default:
+		return false, true
+	}
+}
+
+func resolveWaitlistTimeoutSec(accel models.AcceleratorType, provider models.ProviderType, args map[string]any) int {
+	if raw, ok := args["waitlist_timeout_sec"]; ok && raw != nil {
+		sec := int(argFloat(args, "waitlist_timeout_sec", 0))
+		if sec < 0 {
+			return 0
+		}
+		if sec > maxWaitlistTimeoutSec {
+			return maxWaitlistTimeoutSec
+		}
+		return sec
+	}
+	if provider != "" && provider != models.ProviderColab {
+		return 0
+	}
+	if isFlagshipGPU(accel) {
+		return defaultFlagshipWaitlistSec
+	}
+	return 0
+}
+
+func nextWaitlistBackoff(attempt int) time.Duration {
+	if mcpWaitlistRetryInterval > 0 {
+		return mcpWaitlistRetryInterval
+	}
+	schedule := [...]time.Duration{
+		6 * time.Second,
+		12 * time.Second,
+		20 * time.Second,
+	}
+	idx := attempt - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(schedule) {
+		idx = len(schedule) - 1
+	}
+	base := schedule[idx]
+	jitterMax := int64(base / 4)
+	if jitterMax <= 0 {
+		return base
+	}
+	return base + time.Duration(rand.Int64N(jitterMax))
+}
+
+func isTransientShortageError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	// Permanent ACL, auth, budget, or validation errors must fail immediately without waiting.
+	for _, hard := range []string{
+		"invalid_grant",
+		"auth_expired",
+		"unauthorized",
+		"forbidden",
+		"permission denied",
+		"not permitted",
+		"api key",
+		"budget",
+		"revoked",
+		"unsupported accelerator",
+		"provider is not supported",
+		"account pool is empty",
+		"zero enabled accounts match",
+		"invalid max_price_usd_hr",
+		"invalid gpu_count",
+		"invalid gpu_indices",
+	} {
+		if strings.Contains(lower, hard) {
+			return false
+		}
+	}
+	for _, transient := range []string{
+		"503",
+		"capacity",
+		"timed out",
+		"timeout",
+		"deadline exceeded",
+		"412",
+		"max_concurrency",
+		"max concurrent",
+		"max_concurrent_vms",
+		"toomanyassignments",
+		"too many assignments",
+		"cooldown",
+		"temporarily unavailable",
+		"service unavailable",
+		"backend busy",
+	} {
+		if strings.Contains(lower, transient) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasProvisionArgs(args map[string]any) bool {
+	for _, key := range []string{
+		"gpu", "tpu", "accelerator",
+		"strict_gpu", "auto_fallback", "waitlist_timeout_sec",
+		"provider", "gpu_count", "gpu_indices", "max_price_usd_hr", "allow_external_fallback",
+	} {
+		if v, ok := args[key]; ok && v != nil {
+			if s, okStr := v.(string); okStr && strings.TrimSpace(s) == "" {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func parseGrabberRequest(
+	cctx callContext,
+	args map[string]any,
+	sessionName string,
+	defaultAccel models.AcceleratorType,
+) (allocReq models.SessionAllocRequest, explicitGPU bool, waitlistSec int, err error) {
+	rawSpecified := firstStr(argStr(args, "gpu"), argStr(args, "tpu"), argStr(args, "accelerator"))
+	explicitGPU = rawSpecified != ""
+	rawAccel := firstStr(rawSpecified, string(defaultAccel))
+	accel, err := models.NormalizeAccelerator(rawAccel)
+	if err != nil {
+		return models.SessionAllocRequest{}, explicitGPU, 0, err
+	}
+
+	_, autoFallback := resolveStrictAndFallback(explicitGPU, accel, args)
+
+	var provider models.ProviderType
+	if rawProv := strings.TrimSpace(argStr(args, "provider")); rawProv != "" {
+		normProv := models.NormalizeProviderType(rawProv)
+		switch normProv {
+		case models.ProviderColab, models.ProviderSSH:
+			provider = normProv
+		default:
+			return models.SessionAllocRequest{}, explicitGPU, 0, fmt.Errorf("unsupported provider %q (valid: colab, ssh)", rawProv)
+		}
+	}
+
+	waitlistSec = resolveWaitlistTimeoutSec(accel, provider, args)
+
+	gpuCount := 0
+	if rawCnt, ok := args["gpu_count"]; ok && rawCnt != nil {
+		cntFloat := argFloat(args, "gpu_count", -1)
+		if math.IsNaN(cntFloat) || math.IsInf(cntFloat, 0) || cntFloat < 0 || math.Trunc(cntFloat) != cntFloat {
+			return models.SessionAllocRequest{}, explicitGPU, 0, errors.New("invalid gpu_count: must be a positive integer")
+		}
+		gpuCount = int(cntFloat)
+	}
+
+	gpuIndices, idxErr := argIntSlice(args, "gpu_indices")
+	if idxErr != nil {
+		return models.SessionAllocRequest{}, explicitGPU, 0, idxErr
+	}
+
+	maxPrice := 0.0
+	if rawPrice, ok := args["max_price_usd_hr"]; ok && rawPrice != nil {
+		p := argFloat(args, "max_price_usd_hr", -1)
+		if math.IsNaN(p) || math.IsInf(p, 0) || p < 0 {
+			return models.SessionAllocRequest{}, explicitGPU, 0, errors.New("invalid max_price_usd_hr: must be a non-negative finite number")
+		}
+		maxPrice = p
+	}
+
+	allowExt := argBool(args, "allow_external_fallback", false)
+
+	allocReq = models.SessionAllocRequest{
+		Name:                  sessionName,
+		Accelerator:           accel,
+		HighMem:               argBool(args, "high_mem", true),
+		Strategy:              cctx.effectiveStrategy(argStr(args, "strategy")),
+		AccountSelector:       cctx.effectiveAccount(argStr(args, "account")),
+		AllowedGroups:         cctx.allowedGroups(),
+		AutoFallback:          autoFallback,
+		StickyKey:             cctx.stickyKey,
+		APIKeyID:              cctx.apiKeyID(),
+		CallerName:            cctx.clientName,
+		ExperimentID:          argStr(args, "experiment_id"),
+		Provider:              provider,
+		GPUCount:              gpuCount,
+		GPUIndices:            gpuIndices,
+		MaxPriceUSDHr:         maxPrice,
+		AllowExternalFallback: allowExt,
+	}
+	return allocReq, explicitGPU, waitlistSec, nil
+}
+
+func accountMatchesSelectorQuick(acc *models.Account, selector string) bool {
+	sel := strings.TrimSpace(selector)
+	if sel == "" || strings.EqualFold(sel, "all") {
+		return true
+	}
+	if strings.HasPrefix(strings.ToLower(sel), "id:") {
+		return acc.ID == strings.TrimSpace(sel[3:])
+	}
+	if strings.HasPrefix(strings.ToLower(sel), "email:") {
+		return strings.EqualFold(acc.Email, strings.TrimSpace(sel[6:]))
+	}
+	if strings.HasPrefix(strings.ToLower(sel), "tag:") {
+		wantTag := strings.TrimSpace(sel[4:])
+		for _, t := range acc.Tags {
+			if strings.EqualFold(t, wantTag) {
+				return true
+			}
+		}
+		return false
+	}
+	if strings.HasPrefix(strings.ToLower(sel), "group:") {
+		wantGrp := strings.TrimSpace(sel[6:])
+		for _, g := range acc.Groups {
+			if strings.EqualFold(g, wantGrp) {
+				return true
+			}
+		}
+		return false
+	}
+	if strings.HasPrefix(strings.ToLower(sel), "provider:") {
+		wantProv := models.NormalizeProviderType(strings.TrimSpace(sel[9:]))
+		return acc.EffectiveProvider() == wantProv
+	}
+	return acc.ID == sel || strings.EqualFold(acc.Email, sel) || strings.EqualFold(acc.Alias, sel)
+}
+
+func (s *Server) rotateWaitlistTransientCooldowns(
+	ctx context.Context,
+	req models.SessionAllocRequest,
+	accel models.AcceleratorType,
+	attempt int,
+) {
+	if s.pool == nil || attempt < 2 {
+		return
+	}
+	if req.Provider != "" && req.Provider != models.ProviderColab {
+		return
+	}
+	resetter, ok := s.pool.(transientCooldownResetter)
+	if !ok {
+		return
+	}
+	accounts, err := s.pool.ListAccounts(ctx)
+	if err != nil || len(accounts) == 0 {
+		return
+	}
+	var cooled []*models.Account
+	for _, acc := range accounts {
+		if acc == nil || !acc.Enabled || acc.EffectiveProvider() != models.ProviderColab {
+			continue
+		}
+		if !accountMatchesAllowedGroups(acc, req.AllowedGroups) {
+			continue
+		}
+		if !accountMatchesSelectorQuick(acc, req.AccountSelector) {
+			continue
+		}
+		if allowed, _ := s.pool.CanScheduleAccount(acc, accel); allowed {
+			// At least one eligible Colab account is already schedulable; no need to clear cooldowns.
+			return
+		}
+		hasTransientGPUCooldown := false
+		if ent, hasEnt := acc.GPUEntitlements[accel]; hasEnt && ent.Status == models.EntitlementCooldown {
+			hasTransientGPUCooldown = true
+		}
+		maxVMs := acc.MaxConcurrentVMs
+		if maxVMs <= 0 {
+			maxVMs = 2
+		}
+		hasTransientAcctCooldown := (acc.Health == models.HealthMaxConcurrency && acc.ActiveAssignments < maxVMs) ||
+			acc.Health == models.HealthCooldownRateLimit
+		if hasTransientGPUCooldown || hasTransientAcctCooldown {
+			cooled = append(cooled, acc)
+		}
+	}
+	if len(cooled) == 0 {
+		return
+	}
+	sort.Slice(cooled, func(i, j int) bool {
+		return cooled[i].ID < cooled[j].ID
+	})
+	target := cooled[(attempt-2)%len(cooled)]
+	_, _ = resetter.ResetTransientCooldowns(ctx, target.ID)
+}
+
+func (s *Server) createSessionWithGrabber(
+	ctx context.Context,
+	cctx callContext,
+	args map[string]any,
+	sessionName string,
+	defaultAccel models.AcceleratorType,
+) (sess *models.RuntimeSession, waitlistAttempts int, reqGPU models.AcceleratorType, err error) {
+	allocReq, _, waitlistSec, err := parseGrabberRequest(cctx, args, sessionName, defaultAccel)
+	if err != nil {
+		return nil, 0, defaultAccel, err
+	}
+	allocReq.LeaseHolder = deriveMCPCallerLeaseHolder(cctx, args)
+	allocReq.LeaseTask = argStr(args, "lease_task")
+	allocReq.LeaseTTLMin = int(argFloat(args, "lease_ttl_min", 30))
+	reqGPU = allocReq.Accelerator
+
+	if waitlistSec <= 0 {
+		sess, err = s.runtime.CreateSession(ctx, allocReq)
+		return sess, 1, reqGPU, err
+	}
+
+	deadline := time.Now().Add(time.Duration(waitlistSec) * time.Second)
+
+	var lastErr error
+	for {
+		if ctx.Err() != nil {
+			return nil, waitlistAttempts, reqGPU, ctx.Err()
+		}
+		waitlistAttempts++
+
+		attemptReq := allocReq
+		if waitlistAttempts > 1 {
+			if attemptReq.Strategy == "" {
+				attemptReq.Strategy = models.StrategyRoundRobin
+			}
+			s.rotateWaitlistTransientCooldowns(ctx, attemptReq, reqGPU, waitlistAttempts)
+		}
+
+		// Pass parent ctx (NOT a 45s waitlist deadline) into CreateSession so multi-account
+		// Colab failover and 60-180s RunPod/Vast.ai cold boots never abort mid-flight, while
+		// client disconnect / MCP notifications/cancelled still cancel immediately.
+		sess, err = s.runtime.CreateSession(ctx, attemptReq)
+		if err == nil {
+			return sess, waitlistAttempts, reqGPU, nil
+		}
+		if ctx.Err() != nil {
+			return nil, waitlistAttempts, reqGPU, ctx.Err()
+		}
+		lastErr = err
+		if !isTransientShortageError(err) {
+			return nil, waitlistAttempts, reqGPU, err
+		}
+
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, waitlistAttempts, reqGPU, fmt.Errorf(
+				"GPU waitlist timed out after %ds (%d attempts) waiting for %s: %w (retry with waitlist_timeout_sec=180, allow_external_fallback=true, or auto_fallback=true)",
+				waitlistSec, waitlistAttempts, reqGPU, lastErr,
+			)
+		}
+
+		delay := nextWaitlistBackoff(waitlistAttempts)
+		if delay > remaining {
+			delay = remaining
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, waitlistAttempts, reqGPU, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func gpuVRAMGB(acc models.AcceleratorType, sess *models.RuntimeSession) int {
+	if sess != nil {
+		if sess.Resources != nil && len(sess.Resources.GPUs) > 0 && sess.Resources.GPUs[0].MemoryTotalBytes > 0 {
+			gb := int((sess.Resources.GPUs[0].MemoryTotalBytes + (512 << 20)) / (1 << 30))
+			if gb > 0 {
+				return gb
+			}
+		}
+		if strings.TrimSpace(sess.RemoteGPUName) != "" {
+			if _, gb := models.NormalizeExternalGPUName(sess.RemoteGPUName, 0); gb > 0 {
+				return gb
+			}
+		}
+	}
+	if spec, ok := models.GetHardwareSpec(acc); ok {
+		return spec.VRAMGB
+	}
+	return 0
+}
+
+func gpuRelativePerfScore(acc models.AcceleratorType) float64 {
+	switch acc {
+	case models.AcceleratorH100:
+		return 10.0
+	case models.AcceleratorG4:
+		return 6.0
+	case models.AcceleratorA100:
+		return 5.0
+	case models.AcceleratorV6E1:
+		return 4.0
+	case models.AcceleratorV5E1:
+		return 2.5
+	case models.AcceleratorL4:
+		return 2.0
+	case models.AcceleratorT4:
+		return 1.0
+	default:
+		return 0.0
+	}
+}
+
+func buildDowngradeWarning(reqGPU, actualGPU models.AcceleratorType, reqVRAM, actualVRAM int) string {
+	if actualGPU == models.AcceleratorCPU {
+		return fmt.Sprintf(
+			"⚠️ GPU DOWNGRADED: requested %s (%dGB) -> assigned CPU (0GB, NO GPU acceleration). Verify VRAM fit before running heavy jobs, or retry with strict_gpu=true, waitlist_timeout_sec=180, or allow_external_fallback=true.",
+			reqGPU, reqVRAM,
+		)
+	}
+	reqScore := gpuRelativePerfScore(reqGPU)
+	actScore := gpuRelativePerfScore(actualGPU)
+	speedNote := ""
+	if reqScore > 0 && actScore > 0 && reqScore/actScore >= 1.5 {
+		factor := int(math.Round(reqScore / actScore))
+		if factor < 2 {
+			factor = 2
+		}
+		speedNote = fmt.Sprintf(", ~%dx slower", factor)
+	}
+	return fmt.Sprintf(
+		"⚠️ GPU DOWNGRADED: requested %s (%dGB) -> assigned %s (%dGB%s). Verify VRAM fit before running heavy jobs, or retry with strict_gpu=true, waitlist_timeout_sec=180, or allow_external_fallback=true.",
+		reqGPU, reqVRAM, actualGPU, actualVRAM, speedNote,
+	)
+}
+
+func effectiveSessionProviderStr(sess *models.RuntimeSession) string {
+	if sess == nil || strings.TrimSpace(string(sess.Provider)) == "" {
+		return string(models.ProviderColab)
+	}
+	return string(models.NormalizeProviderType(string(sess.Provider)))
+}
+
+func populateSessionMetaFields(
+	payload map[string]any,
+	sess *models.RuntimeSession,
+	requestedGPU models.AcceleratorType,
+	waitlistAttempts int,
+) (wasDowngraded bool, downgradeWarning string) {
+	if sess == nil {
+		return false, ""
+	}
+	reqGPU := requestedGPU
+	if reqGPU == "" {
+		reqGPU = sess.RequestedAccelerator
+	}
+	actualGPU := sess.Accelerator
+	if reqGPU == "" {
+		reqGPU = actualGPU
+	}
+
+	reqVRAM := gpuVRAMGB(reqGPU, nil)
+	actualVRAM := gpuVRAMGB(actualGPU, sess)
+	wasDowngraded = sess.FallbackApplied || (reqGPU != "" && actualGPU != "" && actualGPU != reqGPU)
+
+	gpuIndices := sess.GPUIndices
+	if gpuIndices == nil {
+		gpuIndices = []int{}
+	}
+
+	payload["provider"] = effectiveSessionProviderStr(sess)
+	payload["remote_gpu_name"] = sess.RemoteGPUName
+	payload["gpu_indices"] = gpuIndices
+	payload["hourly_cost_usd"] = sess.HourlyCostUSD
+	payload["waitlist_attempts"] = waitlistAttempts
+	payload["warm_pool_held"] = sess.WarmPoolHeld
+	payload["warm_pool_until"] = sess.WarmPoolUntil
+	payload["warm_pool_reused_count"] = sess.WarmPoolReusedCount
+	payload["lease_state"] = string(sess.LeaseState)
+	payload["lease_holder"] = sess.LeaseHolder
+	payload["lease_task"] = sess.LeaseTask
+	payload["lease_expires_at"] = sess.LeaseExpiresAt
+	payload["uptime_sec"] = sess.UptimeSec
+	payload["max_lifetime_sec"] = sess.MaxLifetimeSec
+	payload["remaining_lifetime_sec"] = sess.RemainingLifetimeSec
+	payload["idle_sec"] = sess.IdleSec
+	payload["lifetime_stage"] = string(sess.LifetimeStage)
+	if sess.TerminationReason != "" {
+		payload["termination_reason"] = string(sess.TerminationReason)
+	}
+	payload["requested_gpu"] = string(reqGPU)
+	payload["actual_gpu"] = string(actualGPU)
+	payload["requested_vram_gb"] = reqVRAM
+	payload["actual_vram_gb"] = actualVRAM
+	payload["was_downgraded"] = wasDowngraded
+
+	if wasDowngraded {
+		downgradeWarning = buildDowngradeWarning(reqGPU, actualGPU, reqVRAM, actualVRAM)
+		payload["downgrade_warning"] = downgradeWarning
+	}
+	return wasDowngraded, downgradeWarning
+}
+
+func kernelExecResultToMap(res models.KernelExecResult) map[string]any {
+	m := map[string]any{
+		"session":         res.Session,
+		"executionId":     res.ExecutionID,
+		"executionCount":  res.ExecutionCount,
+		"status":          res.Status,
+		"stdout":          res.Stdout,
+		"stderr":          res.Stderr,
+		"outputTruncated": res.OutputTruncated,
+		"durationMs":      res.DurationMs,
+	}
+	if res.Result != "" {
+		m["result"] = res.Result
+	}
+	if res.ExecutionError != nil {
+		m["executionError"] = res.ExecutionError
+	}
+	if len(res.RichOutputs) > 0 {
+		m["richOutputs"] = res.RichOutputs
+	}
+	return m
 }
 
 func (s *Server) toolCreateRuntime(ctx context.Context, cctx callContext, args map[string]any) (*CallToolResult, traceSummary, error) {
@@ -950,36 +1634,16 @@ func (s *Server) toolCreateRuntime(ctx context.Context, cctx callContext, args m
 		return nil, traceSummary{}, errors.New("runtime engine unavailable")
 	}
 
-	rawAccel := firstStr(argStr(args, "gpu"), argStr(args, "tpu"), argStr(args, "accelerator"), "G4")
-	accel, err := models.NormalizeAccelerator(rawAccel)
-	if err != nil {
-		return nil, traceSummary{}, err
-	}
-
-	strat := models.RoutingStrategy(firstStr(argStr(args, "strategy"), string(cctx.defaultStrategy)))
-	accSel := firstStr(argStr(args, "account"), cctx.defaultAccount)
 	name := firstStr(argStr(args, "session"), argStr(args, "name"))
-
-	sess, err := s.runtime.CreateSession(ctx, models.SessionAllocRequest{
-		Name:            name,
-		Accelerator:     accel,
-		HighMem:         argBool(args, "high_mem", true),
-		Strategy:        strat,
-		AccountSelector: accSel,
-		AllowedGroups:   cctx.allowedGroups(),
-		AutoFallback:    argBool(args, "auto_fallback", true),
-		StickyKey:       cctx.stickyKey,
-		APIKeyID:        cctx.apiKeyID(),
-		CallerName:      cctx.clientName,
-		ExperimentID:    argStr(args, "experiment_id"),
-	})
+	sess, waitlistAttempts, reqGPU, err := s.createSessionWithGrabber(ctx, cctx, args, name, models.AcceleratorG4)
 	if err != nil {
-		return nil, traceSummary{reqGPU: accel}, err
+		return nil, traceSummary{reqGPU: reqGPU}, s.recordCreateCapacityFailureAndHint(cctx.stickyKey, reqGPU, err)
 	}
+	s.resetCreateCapacityStreak(cctx.stickyKey, reqGPU)
 
-	fb := ""
-	if sess.FallbackApplied {
-		fb = fmt.Sprintf("%s -> %s", sess.RequestedAccelerator, sess.Accelerator)
+	effectiveReqGPU := sess.RequestedAccelerator
+	if effectiveReqGPU == "" {
+		effectiveReqGPU = reqGPU
 	}
 
 	payload := map[string]any{
@@ -987,7 +1651,7 @@ func (s *Server) toolCreateRuntime(ctx context.Context, cctx callContext, args m
 		"id":                        sess.ID,
 		"endpoint":                  sess.Endpoint,
 		"variant":                   sess.Variant,
-		"requested_accelerator":     sess.RequestedAccelerator,
+		"requested_accelerator":     effectiveReqGPU,
 		"assigned_accelerator":      sess.Accelerator,
 		"fallback_applied":          sess.FallbackApplied,
 		"machine_shape":             sess.Shape,
@@ -998,11 +1662,35 @@ func (s *Server) toolCreateRuntime(ctx context.Context, cctx callContext, args m
 		payload["account_id"] = sess.AccountID
 		payload["account_email"] = sess.AccountEmail
 	}
-	return jsonToolResult(payload), traceSummary{
+	wasDowngraded, downgradeWarning := populateSessionMetaFields(payload, sess, effectiveReqGPU, waitlistAttempts)
+
+	banner := downgradeWarning
+	if sess.WarmPoolReusedCount > 0 {
+		handoffNote := fmt.Sprintf(
+			"⚡ 0ms Warm Pool handoff: reused warm %s GPU (reuse #%d, preserved /content & HF caches, skipped Colab 503 queue).",
+			sess.Accelerator, sess.WarmPoolReusedCount,
+		)
+		payload["warm_pool_handoff"] = true
+		payload["warm_pool_note"] = handoffNote
+		if banner != "" {
+			banner = banner + "\n" + handoffNote
+		} else {
+			banner = handoffNote
+		}
+	}
+
+	banner = joinMCPBanners(banner, buildLifetimeWarningBanner(sess))
+
+	fb := ""
+	if wasDowngraded {
+		fb = fmt.Sprintf("%s -> %s", effectiveReqGPU, sess.Accelerator)
+	}
+
+	return jsonToolResultWithBanner(banner, payload), traceSummary{
 		sessionID:    sess.ID,
 		accountID:    sess.AccountID,
 		accountEmail: sess.AccountEmail,
-		reqGPU:       accel,
+		reqGPU:       reqGPU,
 		assignedGPU:  sess.Accelerator,
 		fallback:     fb,
 	}, nil
@@ -1176,6 +1864,49 @@ func redactTeardownResultForScopedKey(res *models.ExperimentTeardownResult) *mod
 	return &cp
 }
 
+type mcpForceDestroyer interface {
+	ForceDestroySession(ctx context.Context, idOrName string) error
+}
+
+// mcpSessionEnvelope explicitly surfaces warm-pool metadata on list/status MCP responses
+// even when fields hold their zero values (`false` / `null` / `0`).
+type mcpSessionEnvelope struct {
+	*models.RuntimeSession
+	WarmPoolHeld         bool                     `json:"warm_pool_held"`
+	WarmPoolUntil        *time.Time               `json:"warm_pool_until"`
+	WarmPoolReusedCount  int                      `json:"warm_pool_reused_count"`
+	LeaseState           models.LeaseState        `json:"lease_state,omitempty"`
+	LeaseHolder          string                   `json:"lease_holder,omitempty"`
+	LeaseTask            string                   `json:"lease_task,omitempty"`
+	LeaseExpiresAt       *time.Time               `json:"lease_expires_at,omitempty"`
+	MaxLifetimeSec       int64                    `json:"max_lifetime_sec"`
+	RemainingLifetimeSec int64                    `json:"remaining_lifetime_sec"`
+	IdleSec              int64                    `json:"idle_sec"`
+	LifetimeStage        models.LifetimeStage     `json:"lifetime_stage,omitempty"`
+	TerminationReason    models.TerminationReason `json:"termination_reason,omitempty"`
+}
+
+func wrapMCPSession(sess *models.RuntimeSession) *mcpSessionEnvelope {
+	if sess == nil {
+		return nil
+	}
+	return &mcpSessionEnvelope{
+		RuntimeSession:       sess,
+		WarmPoolHeld:         sess.WarmPoolHeld,
+		WarmPoolUntil:        sess.WarmPoolUntil,
+		WarmPoolReusedCount:  sess.WarmPoolReusedCount,
+		LeaseState:           sess.LeaseState,
+		LeaseHolder:          sess.LeaseHolder,
+		LeaseTask:            sess.LeaseTask,
+		LeaseExpiresAt:       sess.LeaseExpiresAt,
+		MaxLifetimeSec:       sess.MaxLifetimeSec,
+		RemainingLifetimeSec: sess.RemainingLifetimeSec,
+		IdleSec:              sess.IdleSec,
+		LifetimeStage:        sess.LifetimeStage,
+		TerminationReason:    sess.TerminationReason,
+	}
+}
+
 func (s *Server) toolListRuntimes(ctx context.Context, cctx callContext, args map[string]any) (*CallToolResult, traceSummary, error) {
 	if s.runtime == nil {
 		return jsonToolResult(map[string]any{"sessions": []any{}}), traceSummary{}, nil
@@ -1198,10 +1929,13 @@ func (s *Server) toolListRuntimes(ctx context.Context, cctx callContext, args ma
 		}
 		list = scoped
 	}
-	if list == nil {
-		list = []*models.RuntimeSession{}
+	wrapped := make([]*mcpSessionEnvelope, 0, len(list))
+	for _, sess := range list {
+		if sess != nil {
+			wrapped = append(wrapped, wrapMCPSession(sess))
+		}
 	}
-	return jsonToolResult(map[string]any{"sessions": list}), traceSummary{}, nil
+	return jsonToolResult(map[string]any{"sessions": wrapped}), traceSummary{}, nil
 }
 
 func (s *Server) toolSessionStatus(ctx context.Context, cctx callContext, args map[string]any) (*CallToolResult, traceSummary, error) {
@@ -1217,7 +1951,18 @@ func (s *Server) toolSessionStatus(ctx context.Context, cctx callContext, args m
 	if cctx.apiKey != nil {
 		outSess = redactSessionForScopedKey(sess)
 	}
-	return jsonToolResult(outSess), traceSummary{
+	statusBanner := buildLifetimeWarningBanner(outSess)
+	if outSess.Status == models.SessionLost {
+		reason := outSess.TerminationReason
+		if reason == "" {
+			reason = models.TerminationUpstreamPreempted
+		}
+		statusBanner = fmt.Sprintf(
+			"⚠️ SESSION RECLAIMED BY GOOGLE (%s, %s, reason=%s, ran %s): %s",
+			outSess.ID, outSess.Accelerator, reason, formatLifetimeDuration(outSess.UptimeSec), outSess.StatusMessage,
+		)
+	}
+	return jsonToolResultWithBanner(statusBanner, wrapMCPSession(outSess)), traceSummary{
 		sessionID:    sess.ID,
 		accountID:    sess.AccountID,
 		accountEmail: sess.AccountEmail,
@@ -1234,8 +1979,22 @@ func (s *Server) toolStopRuntime(ctx context.Context, cctx callContext, args map
 	if err != nil {
 		return nil, traceSummary{}, err
 	}
-	if err := s.runtime.StopSession(ctx, sess.ID); err != nil {
-		return nil, traceSummary{sessionID: sess.ID}, err
+	if lockedRes, locked := s.checkSessionLeaseConflict(sess, cctx, args); locked {
+		return lockedRes, traceSummary{sessionID: sess.ID, assignedGPU: sess.Accelerator}, nil
+	}
+	forceDestroy := argBool(args, "force_destroy", false)
+	var stopErr error
+	if forceDestroy {
+		if fd, ok := s.runtime.(mcpForceDestroyer); ok {
+			stopErr = fd.ForceDestroySession(ctx, sess.ID)
+		} else {
+			stopErr = s.runtime.StopSession(ctx, sess.ID)
+		}
+	} else {
+		stopErr = s.runtime.StopSession(ctx, sess.ID)
+	}
+	if stopErr != nil {
+		return nil, traceSummary{sessionID: sess.ID}, stopErr
 	}
 	tr := traceSummary{
 		sessionID:    sess.ID,
@@ -1243,12 +2002,39 @@ func (s *Server) toolStopRuntime(ctx context.Context, cctx callContext, args map
 		accountEmail: sess.AccountEmail,
 		assignedGPU:  sess.Accelerator,
 	}
-	return jsonToolResult(map[string]any{
+
+	updated := sess
+	if fresh, gErr := s.runtime.GetSession(ctx, sess.ID); gErr == nil && fresh != nil {
+		updated = fresh
+	}
+	warmHeld := !forceDestroy && updated != nil && updated.WarmPoolHeld
+	var warmUntil *time.Time
+	if warmHeld {
+		warmUntil = updated.WarmPoolUntil
+	}
+	payload := map[string]any{
 		"session":              sess.ID,
-		"unassigned":           true,
+		"unassigned":           !warmHeld,
 		"endpoint":             sess.Endpoint,
-		"cu_consumed_estimate": sess.AccumulatedCU,
-	}), tr, nil
+		"cu_consumed_estimate": updated.AccumulatedCU,
+		"warm_pool_held":       warmHeld,
+		"warm_pool_until":      warmUntil,
+		"force_destroyed":      forceDestroy,
+	}
+	banner := ""
+	if warmHeld {
+		untilStr := "TTL expiry"
+		if warmUntil != nil {
+			untilStr = warmUntil.UTC().Format(time.RFC3339)
+		}
+		note := fmt.Sprintf(
+			"♨️ WARM POOL HELD: scarce %s GPU was parked in the Warm Pool instead of destroyed (0ms handoff ready; auto-reaps at %s). Call again with force_destroy=true to unassign immediately and stop billing.",
+			sess.Accelerator, untilStr,
+		)
+		payload["note"] = note
+		banner = note
+	}
+	return jsonToolResultWithBanner(banner, payload), tr, nil
 }
 
 func (s *Server) toolDeleteRuntime(ctx context.Context, cctx callContext, args map[string]any) (*CallToolResult, traceSummary, error) {
@@ -1326,35 +2112,100 @@ func (s *Server) toolExecuteCode(ctx context.Context, cctx callContext, args map
 	if strings.TrimSpace(code) == "" {
 		return nil, traceSummary{}, errors.New("'code' is required")
 	}
-	var autoGPU models.AcceleratorType
-	if g := argStr(args, "gpu"); g != "" {
-		if norm, err := models.NormalizeAccelerator(g); err == nil {
-			autoGPU = norm
+
+	rawSpecifiedGPU := firstStr(argStr(args, "gpu"), argStr(args, "tpu"), argStr(args, "accelerator"))
+	explicitGPU := rawSpecifiedGPU != ""
+	autoGPU := models.AcceleratorG4
+	if explicitGPU {
+		norm, normErr := models.NormalizeAccelerator(rawSpecifiedGPU)
+		if normErr != nil {
+			return nil, traceSummary{}, normErr
 		}
-	} else {
-		autoGPU = models.AcceleratorG4
+		autoGPU = norm
 	}
 
-	explicitSession := argStr(args, "session")
+	explicitSession := firstStr(argStr(args, "session"), argStr(args, "runtime"), argStr(args, "session_id"))
+	var targetSess *models.RuntimeSession
+	var reclaimedSticky *models.RuntimeSession
 	if explicitSession != "" {
 		if existing, gErr := s.runtime.GetSession(ctx, explicitSession); gErr == nil && existing != nil {
 			authSess, aErr := s.authorizeSession(ctx, cctx, existing.ID)
 			if aErr != nil {
 				return nil, traceSummary{reqGPU: autoGPU}, aErr
 			}
-			explicitSession = authSess.ID
+			if authSess.Status == models.SessionLost || authSess.Status == models.SessionStopped {
+				// NEVER silently execute on a blank newly provisioned VM when the caller explicitly
+				// targeted a reclaimed or stopped session!
+				outAuth := authSess
+				if cctx.apiKey != nil {
+					outAuth = redactSessionForScopedKey(authSess)
+				}
+				return buildReclaimedSessionErrorResult(outAuth), traceSummary{
+					sessionID:    authSess.ID,
+					accountID:    authSess.AccountID,
+					accountEmail: authSess.AccountEmail,
+					reqGPU:       autoGPU,
+					assignedGPU:  authSess.Accelerator,
+				}, nil
+			}
+			if lockedRes, locked := s.checkSessionLeaseConflict(authSess, cctx, args); locked {
+				return lockedRes, traceSummary{
+					sessionID:    authSess.ID,
+					accountID:    authSess.AccountID,
+					accountEmail: authSess.AccountEmail,
+					reqGPU:       autoGPU,
+					assignedGPU:  authSess.Accelerator,
+				}, nil
+			}
+			targetSess = authSess
 		}
-	} else if cctx.apiKey != nil && cctx.stickyKey != "" && s.router != nil {
+	} else if cctx.stickyKey != "" && s.router != nil {
 		if bound, ok := s.resolveStickyForCaller(ctx, cctx.stickyKey, cctx.apiKeyID()); ok && bound != nil {
-			if bound.AdoptedExternal || bound.APIKeyID != cctx.apiKey.ID {
+			if cctx.apiKey != nil && (bound.AdoptedExternal || bound.APIKeyID != cctx.apiKey.ID) {
 				return nil, traceSummary{reqGPU: autoGPU}, errors.New("forbidden: sticky session belongs to a different API key or principal")
 			}
+			if !bound.AdoptedExternal && bound.Status != models.SessionStopped && bound.Status != models.SessionLost {
+				if lockedRes, locked := s.checkSessionLeaseConflict(bound, cctx, args); locked {
+					return lockedRes, traceSummary{
+						sessionID:    bound.ID,
+						accountID:    bound.AccountID,
+						accountEmail: bound.AccountEmail,
+						reqGPU:       autoGPU,
+						assignedGPU:  bound.Accelerator,
+					}, nil
+				}
+				targetSess = bound
+			} else if bound.Status == models.SessionLost {
+				reclaimedSticky = bound
+			}
 		}
+		if targetSess == nil && reclaimedSticky == nil {
+			reclaimedSticky = s.consumeRecentReclaimedStickySession(ctx, cctx)
+		}
+	}
+
+	waitlistAttempts := 0
+	newlyProvisioned := false
+	if targetSess == nil {
+		provisioned, attempts, normReq, pErr := s.createSessionWithGrabber(ctx, cctx, args, explicitSession, models.AcceleratorG4)
+		if pErr != nil {
+			return nil, traceSummary{reqGPU: normReq}, s.recordCreateCapacityFailureAndHint(cctx.stickyKey, normReq, pErr)
+		}
+		s.resetCreateCapacityStreak(cctx.stickyKey, normReq)
+		targetSess = provisioned
+		waitlistAttempts = attempts
+		autoGPU = normReq
+		newlyProvisioned = true
+	}
+
+	targetSessionID := explicitSession
+	if targetSess != nil {
+		targetSessionID = targetSess.ID
 	}
 
 	inlineImg := argBool(args, "inline_images", false)
 	res, err := s.runtime.ExecuteCode(ctx, models.KernelExecRequest{
-		SessionID:        explicitSession,
+		SessionID:        targetSessionID,
 		Code:             code,
 		IdleTimeoutSec:   argFloat(args, "timeout_sec", 120),
 		StoreHistory:     true,
@@ -1371,8 +2222,13 @@ func (s *Server) toolExecuteCode(ctx context.Context, cctx callContext, args map
 	}
 
 	// Do NOT populate `cuDelta` here (#129 P1-4): CU burn is tracked canonically by the runtime watchdog loop.
+	sess := targetSess
+	if freshSess, sErr := s.runtime.GetSession(ctx, firstStr(res.Session, targetSessionID)); sErr == nil && freshSess != nil {
+		sess = freshSess
+	}
+
 	tr := traceSummary{reqGPU: autoGPU}
-	if sess, sErr := s.runtime.GetSession(ctx, res.Session); sErr == nil && sess != nil {
+	if sess != nil {
 		tr.sessionID = sess.ID
 		tr.accountID = sess.AccountID
 		tr.accountEmail = sess.AccountEmail
@@ -1383,7 +2239,7 @@ func (s *Server) toolExecuteCode(ctx context.Context, cctx callContext, args map
 		res = redactExecResultForScopedKey(res, s.pooledEmailsForRedaction(ctx, tr.accountEmail))
 	}
 
-	// Build Google-compliant ExecuteCodeResult JSON + optional native MCP ImageContent blocks.
+	// Build Google-compliant ExecuteCodeResult JSON + v1.2 session metadata + loud downgrade banner + optional ImageContent blocks.
 	summaryCopy := *res
 	if !inlineImg && len(summaryCopy.RichOutputs) > 0 {
 		stripped := make([]models.KernelRichOutput, len(summaryCopy.RichOutputs))
@@ -1393,8 +2249,60 @@ func (s *Server) toolExecuteCode(ctx context.Context, cctx callContext, args map
 		}
 		summaryCopy.RichOutputs = stripped
 	}
-	encoded, _ := json.MarshalIndent(summaryCopy, "", "  ")
-	blocks := []ContentBlock{{Type: "text", Text: string(encoded)}}
+
+	payload := kernelExecResultToMap(summaryCopy)
+	var downgradeWarning string
+	if sess != nil {
+		checkReqGPU := sess.Accelerator
+		switch {
+		case newlyProvisioned:
+			if sess.RequestedAccelerator != "" {
+				checkReqGPU = sess.RequestedAccelerator
+			} else {
+				checkReqGPU = autoGPU
+			}
+		case explicitGPU:
+			checkReqGPU = autoGPU
+		case sess.FallbackApplied && sess.RequestedAccelerator != "":
+			checkReqGPU = sess.RequestedAccelerator
+		}
+		wasDowngraded, warn := populateSessionMetaFields(payload, sess, checkReqGPU, waitlistAttempts)
+		if wasDowngraded {
+			downgradeWarning = warn
+			tr.fallback = fmt.Sprintf("%s -> %s", checkReqGPU, sess.Accelerator)
+		}
+	}
+
+	var reclaimBanner string
+	if reclaimedSticky != nil {
+		reason := reclaimedSticky.TerminationReason
+		if reason == "" {
+			reason = models.TerminationUpstreamPreempted
+		}
+		payload["previous_session_reclaimed"] = map[string]any{
+			"session_id":         reclaimedSticky.ID,
+			"gpu":                string(reclaimedSticky.Accelerator),
+			"termination_reason": string(reason),
+			"status_message":     reclaimedSticky.StatusMessage,
+			"uptime_sec":         reclaimedSticky.UptimeSec,
+		}
+		newID := targetSessionID
+		if sess != nil && sess.ID != "" {
+			newID = sess.ID
+		}
+		reclaimBanner = fmt.Sprintf(
+			"⚠️ PREVIOUS SESSION RECLAIMED BY GOOGLE (%s, %s, reason=%s, ran %s) — NEW CLEAN VM PROVISIONED (%s). Previous /content files & GPU variables were wiped; restore checkpoints before continuing.",
+			reclaimedSticky.ID, reclaimedSticky.Accelerator, reason, formatLifetimeDuration(reclaimedSticky.UptimeSec), newID,
+		)
+	}
+
+	fullBanner := joinMCPBanners(reclaimBanner, downgradeWarning, buildLifetimeWarningBanner(sess))
+	encoded, _ := json.MarshalIndent(payload, "", "  ")
+	textOut := string(encoded)
+	if fullBanner != "" {
+		textOut = fullBanner + "\n\n" + textOut
+	}
+	blocks := []ContentBlock{{Type: "text", Text: textOut}}
 	if inlineImg {
 		for _, ro := range res.RichOutputs {
 			if ro.InlineBase64 != "" {
@@ -1416,12 +2324,15 @@ func (s *Server) toolExecuteCode(ctx context.Context, cctx callContext, args map
 
 	return &CallToolResult{
 		Content:           blocks,
-		StructuredContent: summaryCopy,
+		StructuredContent: payload,
 		IsError:           res.Status == "error",
 	}, tr, nil
 }
 
 func (s *Server) toolColabExec(ctx context.Context, cctx callContext, args map[string]any) (*CallToolResult, traceSummary, error) {
+	if s.runtime == nil {
+		return nil, traceSummary{}, errors.New("runtime engine unavailable")
+	}
 	const blockedMsg = "host filesystem 'local_file' is not permitted over remote or API-key MCP; pass inline 'code' instead"
 	localFile := strings.TrimSpace(argStr(args, "local_file"))
 	code := argStr(args, "code")
@@ -1447,10 +2358,55 @@ func (s *Server) toolColabExec(ctx context.Context, cctx callContext, args map[s
 			execLocalPath = ""
 		}
 	}
+
+	explicitSession := firstStr(argStr(args, "session"), argStr(args, "runtime"), argStr(args, "session_id"))
+	rawSpecifiedGPU := firstStr(argStr(args, "gpu"), argStr(args, "tpu"), argStr(args, "accelerator"))
+	explicitGPU := rawSpecifiedGPU != ""
+	var reqGPU models.AcceleratorType
+	if explicitGPU {
+		norm, normErr := models.NormalizeAccelerator(rawSpecifiedGPU)
+		if normErr != nil {
+			return nil, traceSummary{}, normErr
+		}
+		reqGPU = norm
+	}
+
+	var targetSess *models.RuntimeSession
+	waitlistAttempts := 0
+	newlyProvisioned := false
+
 	sid, err := s.resolveTargetSessionID(ctx, cctx, args)
 	if err != nil {
-		return nil, traceSummary{}, err
+		if strings.Contains(strings.ToLower(err.Error()), "forbidden") {
+			return nil, traceSummary{reqGPU: reqGPU}, err
+		}
+		if !hasProvisionArgs(args) {
+			return nil, traceSummary{}, err
+		}
+		provisioned, attempts, normReq, pErr := s.createSessionWithGrabber(ctx, cctx, args, explicitSession, models.AcceleratorG4)
+		if pErr != nil {
+			return nil, traceSummary{reqGPU: normReq}, pErr
+		}
+		targetSess = provisioned
+		sid = provisioned.ID
+		waitlistAttempts = attempts
+		reqGPU = normReq
+		newlyProvisioned = true
+	} else if existing, gErr := s.runtime.GetSession(ctx, sid); gErr == nil && existing != nil {
+		if lockedRes, locked := s.checkSessionLeaseConflict(existing, cctx, args); locked {
+			return lockedRes, traceSummary{
+				sessionID:    existing.ID,
+				accountID:    existing.AccountID,
+				accountEmail: existing.AccountEmail,
+				reqGPU:       reqGPU,
+				assignedGPU:  existing.Accelerator,
+			}, nil
+		}
+		targetSess = existing
+	} else if lockedRes, locked := s.enforceSessionLeaseByID(ctx, cctx, sid, args); locked {
+		return lockedRes, traceSummary{sessionID: sid, reqGPU: reqGPU}, nil
 	}
+
 	envMap := argStringMap(args, "env")
 	res, err := s.runtime.ExecuteCode(ctx, models.KernelExecRequest{
 		SessionID:       sid,
@@ -1466,16 +2422,51 @@ func (s *Server) toolColabExec(ctx context.Context, cctx callContext, args map[s
 		AccountSelector: cctx.effectiveAccount(argStr(args, "account")),
 	})
 	if err != nil {
-		return nil, traceSummary{sessionID: sid}, err
+		return nil, traceSummary{sessionID: sid, reqGPU: reqGPU}, err
+	}
+
+	sess := targetSess
+	if freshSess, sErr := s.runtime.GetSession(ctx, firstStr(res.Session, sid)); sErr == nil && freshSess != nil {
+		sess = freshSess
+	}
+
+	tr := traceSummary{sessionID: sid, reqGPU: reqGPU}
+	if sess != nil {
+		tr.sessionID = sess.ID
+		tr.accountID = sess.AccountID
+		tr.accountEmail = sess.AccountEmail
+		tr.assignedGPU = sess.Accelerator
 	}
 	if cctx.apiKey != nil {
-		knownEmail := ""
-		if sess, sErr := s.runtime.GetSession(ctx, sid); sErr == nil && sess != nil {
-			knownEmail = sess.AccountEmail
-		}
-		res = redactExecResultForScopedKey(res, s.pooledEmailsForRedaction(ctx, knownEmail))
+		res = redactExecResultForScopedKey(res, s.pooledEmailsForRedaction(ctx, tr.accountEmail))
 	}
-	return jsonToolResult(res), traceSummary{sessionID: sid}, nil
+
+	payload := kernelExecResultToMap(*res)
+	var downgradeWarning string
+	if sess != nil {
+		checkReqGPU := sess.Accelerator
+		switch {
+		case newlyProvisioned:
+			if sess.RequestedAccelerator != "" {
+				checkReqGPU = sess.RequestedAccelerator
+			} else if reqGPU != "" {
+				checkReqGPU = reqGPU
+			}
+		case explicitGPU:
+			checkReqGPU = reqGPU
+		case sess.FallbackApplied && sess.RequestedAccelerator != "":
+			checkReqGPU = sess.RequestedAccelerator
+		}
+		wasDowngraded, warn := populateSessionMetaFields(payload, sess, checkReqGPU, waitlistAttempts)
+		if wasDowngraded {
+			downgradeWarning = warn
+			tr.fallback = fmt.Sprintf("%s -> %s", checkReqGPU, sess.Accelerator)
+		}
+	}
+
+	out := jsonToolResultWithBanner(downgradeWarning, payload)
+	out.IsError = res.Status == "error"
+	return out, tr, nil
 }
 
 func (s *Server) toolGetCells(ctx context.Context, cctx callContext, args map[string]any) (*CallToolResult, traceSummary, error) {
@@ -1522,6 +2513,8 @@ func (s *Server) toolAddCodeCell(ctx context.Context, cctx callContext, args map
 			return nil, traceSummary{}, cErr
 		}
 		sid = sess.ID
+	} else if lockedRes, locked := s.enforceSessionLeaseByID(ctx, cctx, sid, args); locked {
+		return lockedRes, traceSummary{sessionID: sid}, nil
 	}
 	idxPtr := argOptionalInt(args, "index")
 	runNow := argBool(args, "run", false)
@@ -1546,9 +2539,12 @@ func (s *Server) toolAddCodeCell(ctx context.Context, cctx callContext, args map
 }
 
 func (s *Server) toolAddTextCell(ctx context.Context, cctx callContext, args map[string]any) (*CallToolResult, traceSummary, error) {
-	sid, err := s.resolveTargetSessionID(ctx, cctx, args)
+	sid, lockedRes, err := s.resolveMutableTargetSession(ctx, cctx, args)
 	if err != nil {
 		return nil, traceSummary{}, err
+	}
+	if lockedRes != nil {
+		return lockedRes, traceSummary{sessionID: sid}, nil
 	}
 	cell, _, err := s.runtime.MutateCell(ctx, sid, models.CellMutationRequest{
 		Operation: "add_text",
@@ -1562,9 +2558,12 @@ func (s *Server) toolAddTextCell(ctx context.Context, cctx callContext, args map
 }
 
 func (s *Server) toolRunCodeCell(ctx context.Context, cctx callContext, args map[string]any) (*CallToolResult, traceSummary, error) {
-	sid, err := s.resolveTargetSessionID(ctx, cctx, args)
+	sid, lockedRes, err := s.resolveMutableTargetSession(ctx, cctx, args)
 	if err != nil {
 		return nil, traceSummary{}, err
+	}
+	if lockedRes != nil {
+		return lockedRes, traceSummary{sessionID: sid}, nil
 	}
 	_, execRes, err := s.runtime.MutateCell(ctx, sid, models.CellMutationRequest{
 		Operation:  "run",
@@ -1581,9 +2580,12 @@ func (s *Server) toolRunCodeCell(ctx context.Context, cctx callContext, args map
 }
 
 func (s *Server) toolUpdateCell(ctx context.Context, cctx callContext, args map[string]any) (*CallToolResult, traceSummary, error) {
-	sid, err := s.resolveTargetSessionID(ctx, cctx, args)
+	sid, lockedRes, err := s.resolveMutableTargetSession(ctx, cctx, args)
 	if err != nil {
 		return nil, traceSummary{}, err
+	}
+	if lockedRes != nil {
+		return lockedRes, traceSummary{sessionID: sid}, nil
 	}
 	cell, _, err := s.runtime.MutateCell(ctx, sid, models.CellMutationRequest{
 		Operation: "update",
@@ -1597,9 +2599,12 @@ func (s *Server) toolUpdateCell(ctx context.Context, cctx callContext, args map[
 }
 
 func (s *Server) toolDeleteCell(ctx context.Context, cctx callContext, args map[string]any) (*CallToolResult, traceSummary, error) {
-	sid, err := s.resolveTargetSessionID(ctx, cctx, args)
+	sid, lockedRes, err := s.resolveMutableTargetSession(ctx, cctx, args)
 	if err != nil {
 		return nil, traceSummary{}, err
+	}
+	if lockedRes != nil {
+		return lockedRes, traceSummary{sessionID: sid}, nil
 	}
 	cell, _, err := s.runtime.MutateCell(ctx, sid, models.CellMutationRequest{
 		Operation: "delete",
@@ -1617,9 +2622,12 @@ func (s *Server) toolDeleteCell(ctx context.Context, cctx callContext, args map[
 }
 
 func (s *Server) toolMoveCell(ctx context.Context, cctx callContext, args map[string]any) (*CallToolResult, traceSummary, error) {
-	sid, err := s.resolveTargetSessionID(ctx, cctx, args)
+	sid, lockedRes, err := s.resolveMutableTargetSession(ctx, cctx, args)
 	if err != nil {
 		return nil, traceSummary{}, err
+	}
+	if lockedRes != nil {
+		return lockedRes, traceSummary{sessionID: sid}, nil
 	}
 	newIdx := int(argFloat(args, "new_index", 0))
 	cell, _, err := s.runtime.MutateCell(ctx, sid, models.CellMutationRequest{
@@ -1637,9 +2645,12 @@ func (s *Server) toolMoveCell(ctx context.Context, cctx callContext, args map[st
 }
 
 func (s *Server) toolKernelRestart(ctx context.Context, cctx callContext, args map[string]any) (*CallToolResult, traceSummary, error) {
-	sid, err := s.resolveTargetSessionID(ctx, cctx, args)
+	sid, lockedRes, err := s.resolveMutableTargetSession(ctx, cctx, args)
 	if err != nil {
 		return nil, traceSummary{}, err
+	}
+	if lockedRes != nil {
+		return lockedRes, traceSummary{sessionID: sid}, nil
 	}
 	if err := s.runtime.RestartKernel(ctx, sid); err != nil {
 		return nil, traceSummary{sessionID: sid}, err
@@ -1652,9 +2663,12 @@ func (s *Server) toolKernelRestart(ctx context.Context, cctx callContext, args m
 }
 
 func (s *Server) toolKernelInterrupt(ctx context.Context, cctx callContext, args map[string]any) (*CallToolResult, traceSummary, error) {
-	sid, err := s.resolveTargetSessionID(ctx, cctx, args)
+	sid, lockedRes, err := s.resolveMutableTargetSession(ctx, cctx, args)
 	if err != nil {
 		return nil, traceSummary{}, err
+	}
+	if lockedRes != nil {
+		return lockedRes, traceSummary{sessionID: sid}, nil
 	}
 	if err := s.runtime.InterruptKernel(ctx, sid); err != nil {
 		return nil, traceSummary{sessionID: sid}, err
@@ -1670,9 +2684,12 @@ func (s *Server) toolFileUpload(ctx context.Context, cctx callContext, args map[
 			return nil, traceSummary{}, err
 		}
 	}
-	sid, err := s.resolveTargetSessionID(ctx, cctx, args)
+	sid, lockedRes, err := s.resolveMutableTargetSession(ctx, cctx, args)
 	if err != nil {
 		return nil, traceSummary{}, err
+	}
+	if lockedRes != nil {
+		return lockedRes, traceSummary{sessionID: sid}, nil
 	}
 	remotePath := argStr(args, "remote_path")
 	var data []byte
@@ -1770,9 +2787,12 @@ func (s *Server) toolFileList(ctx context.Context, cctx callContext, args map[st
 }
 
 func (s *Server) toolFileRemove(ctx context.Context, cctx callContext, args map[string]any) (*CallToolResult, traceSummary, error) {
-	sid, err := s.resolveTargetSessionID(ctx, cctx, args)
+	sid, lockedRes, err := s.resolveMutableTargetSession(ctx, cctx, args)
 	if err != nil {
 		return nil, traceSummary{}, err
+	}
+	if lockedRes != nil {
+		return lockedRes, traceSummary{sessionID: sid}, nil
 	}
 	remPath := argStr(args, "remote_path")
 	if err := s.runtime.DeleteFile(ctx, sid, remPath); err != nil {
@@ -1789,9 +2809,12 @@ func (s *Server) toolInstallPackages(ctx context.Context, cctx callContext, args
 			return nil, traceSummary{}, err
 		}
 	}
-	sid, err := s.resolveTargetSessionID(ctx, cctx, args)
+	sid, lockedRes, err := s.resolveMutableTargetSession(ctx, cctx, args)
 	if err != nil {
 		return nil, traceSummary{}, err
+	}
+	if lockedRes != nil {
+		return lockedRes, traceSummary{sessionID: sid}, nil
 	}
 	pkgs := argStringSlice(args, "packages")
 	reqTxt := argStr(args, "requirements_txt")
@@ -2016,6 +3039,14 @@ func (s *Server) toolExperimentCollectAndTeardown(ctx context.Context, cctx call
 	if err != nil {
 		return nil, traceSummary{}, err
 	}
+	for _, sh := range exp.Shards {
+		if strings.TrimSpace(sh.SessionID) == "" {
+			continue
+		}
+		if blocked, isBlocked := s.enforceSessionLeaseByID(ctx, cctx, sh.SessionID, args); isBlocked {
+			return blocked, traceSummary{sessionID: sh.SessionID, assignedGPU: exp.Accelerator}, nil
+		}
+	}
 	res, err := s.runtime.CollectAndTeardownExperiment(
 		ctx,
 		exp.ID,
@@ -2051,6 +3082,61 @@ func argBool(args map[string]any, key string, def bool) bool {
 		}
 	}
 	return def
+}
+
+func argOptionalBool(args map[string]any, key string) (bool, bool) {
+	if v, ok := args[key]; ok && v != nil {
+		if b, okBool := v.(bool); okBool {
+			return b, true
+		}
+	}
+	return false, false
+}
+
+func argIntSlice(args map[string]any, key string) ([]int, error) {
+	raw, ok := args[key]
+	if !ok || raw == nil {
+		return nil, nil
+	}
+	switch v := raw.(type) {
+	case []int:
+		out := make([]int, len(v))
+		for i, n := range v {
+			if n < 0 {
+				return nil, fmt.Errorf("invalid %s: GPU index %d must be >= 0", key, n)
+			}
+			out[i] = n
+		}
+		return out, nil
+	case []any:
+		out := make([]int, 0, len(v))
+		for _, item := range v {
+			var f float64
+			switch n := item.(type) {
+			case float64:
+				f = n
+			case int:
+				f = float64(n)
+			case int64:
+				f = float64(n)
+			case json.Number:
+				parsed, err := n.Float64()
+				if err != nil {
+					return nil, fmt.Errorf("invalid %s: %w", key, err)
+				}
+				f = parsed
+			default:
+				return nil, fmt.Errorf("invalid %s: expected integer GPU indices", key)
+			}
+			if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || math.Trunc(f) != f {
+				return nil, fmt.Errorf("invalid %s: GPU index %v must be a non-negative integer", key, item)
+			}
+			out = append(out, int(f))
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("invalid %s: expected array of non-negative integers", key)
+	}
 }
 
 func argFloat(args map[string]any, key string, def float64) float64 {

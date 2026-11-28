@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { startTransition, useCallback, useEffect, useMemo, useState } from 'react';
 import { IS_STATIC_DEMO_BUILD, isDemoSiteMode } from '../../lib/demoSiteAdapter';
 
 export type AppSection =
@@ -210,7 +210,9 @@ export function useRouter(): ParsedRoute & { navigate: (to: string, replace?: bo
     if (typeof window === 'undefined') return;
 
     const syncLocation = () => {
-      setLoc({ pathname: window.location.pathname, search: window.location.search });
+      startTransition(() => {
+        setLoc({ pathname: window.location.pathname, search: window.location.search });
+      });
     };
 
     const handleDocClick = (e: MouseEvent) => {

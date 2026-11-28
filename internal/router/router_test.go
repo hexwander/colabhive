@@ -316,8 +316,8 @@ func TestSchedulingStrategiesAndFallback(t *testing.T) {
 	_ = st.SaveAccount(ctx, accContribFloor)
 	_ = st.SaveAccount(ctx, accFree)
 
-	// 1. Auto-GPU-Tier-Fallback: H100 restricted across pool -> automatically steps down to G4,
-	//    and Waste-Zero selects acc_exp because it has 45 CU expiring in 48h!
+	// 1. Auto-GPU-Tier-Fallback: H100 restricted across pool -> automatically steps down to A100
+	//    (A100-first default fallback chain), and Waste-Zero selects acc_exp because it has 45 CU expiring in 48h!
 	acc, tier, err := svc.SelectAccountAndTier(ctx, models.SessionAllocRequest{
 		Accelerator:  models.AcceleratorH100,
 		Strategy:     models.StrategyWasteZero,
@@ -326,8 +326,8 @@ func TestSchedulingStrategiesAndFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SelectAccountAndTier failed: %v", err)
 	}
-	if tier != models.AcceleratorG4 {
-		t.Fatalf("expected fallback tier G4, got %s", tier)
+	if tier != models.AcceleratorA100 {
+		t.Fatalf("expected fallback tier A100, got %s", tier)
 	}
 	if acc.ID != "acc_exp" {
 		t.Fatalf("expected waste-zero to pick expiring account acc_exp, got %s", acc.ID)

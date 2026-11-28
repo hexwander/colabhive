@@ -43,7 +43,7 @@ export const zhCN = {
   'footer.daemon_offline': '正在重新连接…',
   'footer.keepalive': '防掉线保活',
   'footer.anti_zombie': '卡死任务自动清理已开启',
-  'footer.firewall': '好友账号安全保护已开启',
+  'footer.firewall': '多账号凭证隔离保护已开启',
   'footer.ws_latency': '实时连接延迟',
 
   // v4 Stardust structured navigation, search & live blocks
@@ -94,6 +94,7 @@ export const zhCN = {
   'matrix.zero_extra_cu': '多张卡同时跑能成倍缩短等待时间，总消耗额度完全不变',
   'matrix.free_window': '有免费卡可用',
   'matrix.locked': '当前套餐不支持',
+  'matrix.cooldown': '区域暂时缺卡（冷却中）',
 
   // Account Pool & Onboarding (`/pool`)
   'pool.title': 'Colab 账号与算力池',
@@ -116,10 +117,6 @@ export const zhCN = {
   'pool.remaining': '可用余额',
   'pool.reserve_floor': '保底留存',
   'pool.contributor_badge': '好友共享',
-  'pool.free_first_title': '🎁 优先烧免费额度 (Free-First)',
-  'pool.free_first_desc': '开启后交互式应用与 AI 聊天优先调度 Google Colab 免费 T4 窗口，零元用满后再顺延至付费 CU 账号。',
-  'pool.free_first_on': '免费优先已开启',
-  'pool.free_first_off': '一键开启免费优先',
   'pool.badge_colab': 'Colab',
 
   // Live Experiment Workbench (`/exp`)
@@ -138,7 +135,6 @@ export const zhCN = {
 
   // Agent Session Router & Control Plane (`/router` & `/cfg`)
   'router.title': 'AI 助手接入与智能选号规则',
-  'router.free_first': '🎁 优先烧免费额度（先用满 Colab 免费卡）',
   'router.waste_zero': '快过期额度优先（自动防浪费）',
   'router.max_balance': '余额最多优先（适合长时训练）',
   'router.sticky': '固定同一台实例（保留显存与模型缓存）',
@@ -147,6 +143,9 @@ export const zhCN = {
   'router.fallback_chain': '显卡缺货或报错时，自动换用其他型号',
   'router.sticky_table': '当前固定在同一实例上的会话',
   'router.trace_inspector': 'AI 助手调用记录（实时）',
+  'router.warm_pool_title': '稀缺旗舰显卡热池保活',
+  'router.warm_pool_note': '仅对 Colab 稀缺旗舰卡（G4 / H100 / A100）生效：任务结束后先清显存并保留约 60GB 模型权重，下次调用 0ms 零等待接力、直接绕过 503 排队；SSH 显卡机器会话用完即刻释放。',
+  'router.warm_pool_ttl': '热池保活时长（分钟）',
 
   // Keys, Proxies & 1-Click Agent Connect Drawer
   'cfg.api_keys': 'AI 助手访问密钥 (ch_sk_...)',
@@ -183,17 +182,17 @@ export const zhCN = {
   'quickstart.helper_title_demo': '两步接入你的真实账号',
   'quickstart.helper_title_real': '你的账号是这样被保护的',
   'quickstart.safe_oauth_title': '走 Google 官方登录，不经手密码',
-  'quickstart.safe_oauth_body': '好友通过共享链接授权时只申请运行 Colab 必需的权限，不含 Google 云盘；添加你自己的账号时，权限与官方 colab 命令行工具一致。',
+  'quickstart.safe_oauth_body': '通过 Google 官方 OAuth 授权，仅申请运行 Colab 必需的权限，与官方 colab 命令行工具一致，不经手你的密码。',
   'quickstart.safe_vault_title': '登录凭证只存在本机',
   'quickstart.safe_vault_body': '凭证用 AES-256-GCM 加密后保存在运行 ColabHive 的这台机器上。',
   'quickstart.safe_revoke_title': '随时可以收回',
-  'quickstart.safe_revoke_body': '在「账号与共享」里移除账号，或到 Google 账号的安全设置里撤销授权。',
+  'quickstart.safe_revoke_body': '在「账号与算力池」里移除账号，或到 Google 账号的安全设置里撤销授权。',
   'quickstart.step': '第 {n} 步',
   'quickstart.done': '已完成',
-  'quickstart.s1_title': '添加或共享 Colab 账号',
-  'quickstart.s1_body': '用 OAuth 安全登录自己的 Google 账号，或生成免密链接邀请朋友共享闲置额度（严禁读取云盘，可设保底水位）。',
+  'quickstart.s1_title': '添加 Colab 账号',
+  'quickstart.s1_body': '用 OAuth 安全登录你的 Google 账号，或导入本机 / WSL2 中已有的 Colab 凭证汇入统一算力池。',
   'quickstart.s1_primary': '添加我的账号',
-  'quickstart.s1_secondary': '邀请朋友共享',
+  'quickstart.s1_secondary': '导入本机凭证',
   'quickstart.s1_demo_badge': '当前含 {n} 个演示账号',
   'quickstart.s1_live_badge': '已接入 {n} 个账号',
   'quickstart.s1_todo_badge': '还没有添加账号',
@@ -226,7 +225,6 @@ export const zhCN = {
   'common.expired': '需重新登录',
   'quick.chat': '无审查大模型部署 (/v1)',
   'quick.apps': 'WanGP 视频 & AI 应用商店',
-  'quick.free_first': '免费额度优先开关',
 } as const;
 
 export type TranslationKey = keyof typeof zhCN;
@@ -308,6 +306,7 @@ export const enUS: Record<TranslationKey, string> = {
   'matrix.zero_extra_cu': 'Running across multiple GPUs cuts wait time with zero extra CU cost',
   'matrix.free_window': 'Free GPU Ready',
   'matrix.locked': 'Unavailable on Plan',
+  'matrix.cooldown': 'Capacity Cooldown',
 
   // Account Pool & Onboarding (`/pool`)
   'pool.title': 'Colab Accounts & Compute Pool',
@@ -330,10 +329,6 @@ export const enUS: Record<TranslationKey, string> = {
   'pool.remaining': 'Available',
   'pool.reserve_floor': 'Safety Reserve',
   'pool.contributor_badge': 'Friend Shared',
-  'pool.free_first_title': '🎁 Zero-Dollar Priority (Free-First)',
-  'pool.free_first_desc': 'Prioritizes $0 Google Colab Free T4 windows for apps and AI Chat before falling back to paid CU accounts.',
-  'pool.free_first_on': 'Free-First Active',
-  'pool.free_first_off': 'Enable Free-First',
   'pool.badge_colab': 'Colab',
 
   // Live Experiment Workbench (`/exp`)
@@ -352,7 +347,6 @@ export const enUS: Record<TranslationKey, string> = {
 
   // Agent Session Router & Control Plane (`/router` & `/cfg`)
   'router.title': 'AI Agent Hub & Smart Account Routing',
-  'router.free_first': '🎁 Free-First (Drain Free Colab First)',
   'router.waste_zero': 'Expiring Quota First (Zero Waste)',
   'router.max_balance': 'Highest Balance First (Long Runs)',
   'router.sticky': 'Keep Same GPU Session (Preserve Cache)',
@@ -361,6 +355,9 @@ export const enUS: Record<TranslationKey, string> = {
   'router.fallback_chain': 'Auto-Switch GPU Model When Out of Stock',
   'router.sticky_table': 'Sessions Pinned to One GPU',
   'router.trace_inspector': 'Live AI Assistant Call Log',
+  'router.warm_pool_title': 'Scarce Flagship GPU Warm Pool',
+  'router.warm_pool_note': 'Applies strictly to scarce Google Colab GPUs (G4 / H100 / A100): keeps the VM warm for 0ms cross-session lease handoff (preserving ~60GB cached weights and skipping 503 queues). SSH GPU sessions release immediately upon completion.',
+  'router.warm_pool_ttl': 'Warm Pool TTL (minutes)',
 
   // Keys, Proxies & 1-Click Agent Connect Drawer
   'cfg.api_keys': 'AI Assistant Access Keys (ch_sk_...)',
@@ -397,17 +394,17 @@ export const enUS: Record<TranslationKey, string> = {
   'quickstart.helper_title_demo': 'Connect your real accounts in two steps',
   'quickstart.helper_title_real': 'How your accounts are protected',
   'quickstart.safe_oauth_title': "Google's own sign-in, no passwords",
-  'quickstart.safe_oauth_body': 'Friend-share links request only what Colab needs, with no Google Drive access. Adding your own account uses the same permissions as the official colab CLI.',
+  'quickstart.safe_oauth_body': 'Uses Google official OAuth with the same minimal Colab permissions as the official colab CLI — never touches your password.',
   'quickstart.safe_vault_title': 'Sign-in data stays on this machine',
   'quickstart.safe_vault_body': 'Credentials are encrypted with AES-256-GCM and stored on the machine that runs ColabHive.',
   'quickstart.safe_revoke_title': 'Take it back anytime',
-  'quickstart.safe_revoke_body': 'Remove an account in Accounts & Share, or revoke access from your Google Account security settings.',
+  'quickstart.safe_revoke_body': 'Remove an account in Account Pool, or revoke access from your Google Account security settings.',
   'quickstart.step': 'Step {n}',
   'quickstart.done': 'Done',
-  'quickstart.s1_title': 'Add or Share Colab Accounts',
-  'quickstart.s1_body': 'Sign in to your own Google account with OAuth, or send a password-free link so a friend can share idle quota (no Drive access, with a reserve floor).',
+  'quickstart.s1_title': 'Add Colab Accounts',
+  'quickstart.s1_body': 'Sign in to your Google account with OAuth, or import existing local / WSL2 Colab credentials into the unified pool.',
   'quickstart.s1_primary': 'Add My Account',
-  'quickstart.s1_secondary': 'Invite a Friend',
+  'quickstart.s1_secondary': 'Import Local Credentials',
   'quickstart.s1_demo_badge': '{n} demo accounts shown',
   'quickstart.s1_live_badge': '{n} accounts connected',
   'quickstart.s1_todo_badge': 'No account added yet',
@@ -440,7 +437,6 @@ export const enUS: Record<TranslationKey, string> = {
   'common.expired': 'Sign in Again',
   'quick.chat': 'Uncensored LLM Deploy (/v1)',
   'quick.apps': 'WanGP Video & AI App Store',
-  'quick.free_first': 'Free-First Toggle',
 };
 
 const dictionaries: Record<Locale, Record<string, string>> = {

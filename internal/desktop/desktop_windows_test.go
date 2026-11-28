@@ -321,9 +321,30 @@ func TestWin32MinimizedLifecycleSingletonAndQuit(t *testing.T) {
 		}
 	}
 
-	// If Edge WebView2 Evergreen Runtime is installed on this host, verify real Chromium controller
-	// initialization + `window.chrome.webview.postMessage({type:'colabhive:desktop-action',...})` round-trip!
+	// Verify lazy WebView2 startup on `--minimized`: zero Chromium surfaces spawned before user opens UI!
+	if app := currentApp(); app != nil {
+		lazyCh := make(chan bool, 1)
+		app.dispatch(func() {
+			lazyCh <- (app.wvMgr == nil && app.mainSurface == nil && app.traySurface == nil)
+		})
+		select {
+		case isLazy := <-lazyCh:
+			if !isLazy {
+				cancel()
+				t.Fatalf("expected --minimized startup to defer WebView2 manager/main/tray initialization until first open")
+			}
+		case <-time.After(1 * time.Second):
+		}
+	}
+
+	// If Edge WebView2 Evergreen Runtime is installed on this host, open the tray flyout on demand
+	// and verify real Chromium controller initialization + `window.chrome.webview.postMessage(...)` round-trip!
 	if isWebView2RuntimeInstalled() {
+		if app := currentApp(); app != nil {
+			app.dispatch(func() {
+				app.showTrayFlyout()
+			})
+		}
 		wvDeadline := time.Now().Add(6 * time.Second)
 		wvReady := false
 		for time.Now().Before(wvDeadline) {
@@ -406,5 +427,68 @@ func TestWin32MinimizedLifecycleSingletonAndQuit(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		cancel()
 		t.Fatalf("timed out waiting for Run() message pump to terminate after quit")
+	}
+}
+
+func TestWin32HideVisibilityAndSuspendTimerLifecycle(t *testing.T) {
+	staticCls, _ := windows.UTF16PtrFromString("STATIC")
+	hwndMain, _, err := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(staticCls)), 0, 0, 0, 0, 10, 10, 0, 0, 0, 0)
+	if hwndMain == 0 {
+		t.Fatalf("CreateWindowExW main failed: %v", err)
+	}
+	defer procDestroyWindow.Call(hwndMain)
+
+	hwndTray, _, err := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(staticCls)), 0, 0, 0, 0, 10, 10, 0, 0, 0, 0)
+	if hwndTray == 0 {
+		t.Fatalf("CreateWindowExW tray failed: %v", err)
+	}
+	defer procDestroyWindow.Call(hwndTray)
+
+	app := &desktopApp{
+		hwndMain:       hwndMain,
+		hwndTrayFlyout: hwndTray,
+		debouncer:      NewToggleDebouncer(400 * time.Millisecond),
+	}
+	app.minimizeHintSent.Store(true)
+	app.setCP(&ControlPlaneHandle{BaseURL: "http://127.0.0.1:17860"})
+
+	mainSurf := newWebviewSurface(hwndMain, "http://127.0.0.1:17860/", false, true, false, nil, nil, nil, nil)
+	traySurf := newWebviewSurface(hwndTray, "http://127.0.0.1:17860/tray?native=1", true, true, false, nil, nil, nil, nil)
+	app.mainSurface = mainSurf
+	app.traySurface = traySurf
+	app.mainWindowVisible = true
+	app.trayVisible = true
+
+	// 1. Hiding tray flyout MUST immediately mark traySurface invisible (stopping JS polling/CSS animations)
+	// and schedule the idle TrySuspend timer.
+	app.hideTrayFlyout()
+	if app.trayVisible {
+		t.Fatalf("expected trayVisible=false after hideTrayFlyout")
+	}
+	if traySurf.visible {
+		t.Fatalf("expected traySurface.visible=false after hideTrayFlyout")
+	}
+	if app.traySuspendTimer == nil {
+		t.Fatalf("expected traySuspendTimer to be scheduled after hideTrayFlyout")
+	}
+	app.cancelSuspendTimer(&app.traySuspendTimer)
+	if app.traySuspendTimer != nil {
+		t.Fatalf("expected cancelSuspendTimer to clear traySuspendTimer")
+	}
+
+	// 2. Minimizing main window to tray MUST mark mainSurface invisible and schedule mainSuspendTimer.
+	app.minimizeMainWindowToTray()
+	if app.mainWindowVisible {
+		t.Fatalf("expected mainWindowVisible=false after minimizeMainWindowToTray")
+	}
+	if mainSurf.visible {
+		t.Fatalf("expected mainSurface.visible=false after minimizeMainWindowToTray")
+	}
+	if app.mainSuspendTimer == nil {
+		t.Fatalf("expected mainSuspendTimer to be scheduled after minimizeMainWindowToTray")
+	}
+	app.cancelSuspendTimer(&app.mainSuspendTimer)
+	if app.mainSuspendTimer != nil {
+		t.Fatalf("expected cancelSuspendTimer to clear mainSuspendTimer")
 	}
 }

@@ -37,6 +37,7 @@ import type {
   AppTemplate,
   AssetKind,
   CapabilitiesSnapshot,
+  LLMGatewayStatus,
   MediaAsset,
   MediaEngineSummary,
   MediaJob,
@@ -51,6 +52,8 @@ import {
   setStudioPinnedToSidebar,
 } from '../lib/pluginSdk';
 import { v11Api } from '../lib/apiV11';
+import { isDemoSiteMode } from '../lib/demoSiteAdapter';
+import { generateLaunchOpId } from '../lib/reusableSessions';
 import { AppLaunchDrawer } from '../components/ui/AppLaunchDrawer';
 import {
   ActionButton,
@@ -64,6 +67,7 @@ import {
 export interface MediaStudioPageProps {
   accounts: Account[];
   summary: QuotaSummary;
+  deploymentMode?: 'local' | 'cloud';
   onNavigate?: (path: string) => void;
 }
 
@@ -226,9 +230,14 @@ function formatBytesShort(n?: number): string {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export default function MediaStudioPage({ accounts, onNavigate }: MediaStudioPageProps) {
+export default function MediaStudioPage({
+  accounts,
+  deploymentMode,
+  onNavigate,
+}: MediaStudioPageProps) {
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
+  const isCloudMode = deploymentMode === 'cloud' && !isDemoSiteMode();
 
   // Host SDK state (strictly public `/sdk/v1/*`)
   const [caps, setCaps] = useState<CapabilitiesSnapshot | null>(null);
@@ -277,15 +286,71 @@ export default function MediaStudioPage({ accounts, onNavigate }: MediaStudioPag
   const [launchDrawerOpen, setLaunchDrawerOpen] = useState<boolean>(false);
   const [launchingEngine, setLaunchingEngine] = useState<boolean>(false);
   const [launchingInst, setLaunchingInst] = useState<AppInstance | null>(null);
+  const [drawerLaunchError, setDrawerLaunchError] = useState<string | null>(null);
+  const [cancelingLaunch, setCancelingLaunch] = useState<boolean>(false);
   const [stoppingEngine, setStoppingEngine] = useState<boolean>(false);
+  const [appInstances, setAppInstances] = useState<AppInstance[]>([]);
+  const [llmStatus, setLlmStatus] = useState<LLMGatewayStatus | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const activeSseUnsubRef = useRef<(() => void) | null>(null);
+  const launchPollRef = useRef<number | null>(null);
+  const mountedRef = useRef<boolean>(true);
+  const appInstancesRef = useRef<AppInstance[]>(appInstances);
+  appInstancesRef.current = appInstances;
+  const activeLaunchOpRef = useRef<{
+    opId: string;
+    templateId: string;
+    preLaunchIds: ReadonlySet<string>;
+  } | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (launchPollRef.current !== null) {
+        window.clearInterval(launchPollRef.current);
+        launchPollRef.current = null;
+      }
+    };
+  }, []);
 
   const activeEngine = useMemo(
     () => engines.find((e) => e.instance_id === selectedInstanceId) ?? engines[0] ?? null,
     [engines, selectedInstanceId],
   );
+
+  const activeAppInstance = useMemo(
+    () => (activeEngine ? appInstances.find((i) => i.id === activeEngine.instance_id) ?? null : null),
+    [activeEngine, appInstances],
+  );
+
+  const busyAppSessionIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const inst of appInstances) {
+      if (
+        inst.session_id &&
+        (inst.state === 'running' ||
+          inst.state === 'starting' ||
+          inst.state === 'failover' ||
+          inst.state === 'stopping' ||
+          inst.state === 'error')
+      ) {
+        ids.add(inst.session_id);
+      }
+    }
+    if (
+      llmStatus?.session_id &&
+      (llmStatus.running ||
+        llmStatus.state === 'starting' ||
+        llmStatus.state === 'pulling' ||
+        llmStatus.state === 'ready' ||
+        llmStatus.state === 'failover')
+    ) {
+      ids.add(llmStatus.session_id);
+    }
+    return Array.from(ids);
+  }, [appInstances, llmStatus]);
 
   const activeJob = useMemo(
     () => jobs.find((j) => j.state === 'running' || j.state === 'queued') ?? null,
@@ -303,14 +368,19 @@ export default function MediaStudioPage({ accounts, onNavigate }: MediaStudioPag
 
   const refreshHostState = useCallback(async () => {
     try {
-      const [c, eng, jList] = await Promise.all([
+      const [c, eng, jList, instList, llmSt] = await Promise.all([
         pluginSdk.getCapabilities(),
         pluginSdk.listMediaEngines(),
         pluginSdk.listMediaJobs(),
+        v11Api.getAppInstances().catch(() => null),
+        v11Api.getLLMStatus().catch(() => null),
       ]);
+      if (!mountedRef.current) return;
       setCaps(c);
       setEngines(Array.isArray(eng) ? eng : []);
       setJobs(Array.isArray(jList) ? jList : []);
+      if (Array.isArray(instList)) setAppInstances(instList);
+      if (llmSt) setLlmStatus(llmSt);
       if (Array.isArray(eng) && eng.length > 0) {
         setSelectedInstanceId((prev) =>
           prev && eng.some((e) => e.instance_id === prev) ? prev : eng[0].instance_id,
@@ -622,20 +692,48 @@ export default function MediaStudioPage({ accounts, onNavigate }: MediaStudioPag
   };
 
   const handleLaunchEngine = async (req: AppLaunchRequest) => {
+    const launchOpId = req.launch_op_id || generateLaunchOpId();
+    const reqWithOp: AppLaunchRequest = { ...req, launch_op_id: launchOpId };
+    const preLaunchIds = new Set(appInstancesRef.current.map((i) => i.id));
+    activeLaunchOpRef.current = { opId: launchOpId, templateId: req.template_id, preLaunchIds };
     setLaunchingEngine(true);
+    setDrawerLaunchError(null);
     setBanner(null);
+
+    if (launchPollRef.current !== null) {
+      window.clearInterval(launchPollRef.current);
+      launchPollRef.current = null;
+    }
     const poll = window.setInterval(async () => {
       try {
         const list = await v11Api.getAppInstances();
-        const cur = list.find((x) => x.template_id === req.template_id && x.state === 'starting');
-        if (cur) setLaunchingInst(cur);
+        if (!mountedRef.current || activeLaunchOpRef.current?.opId !== launchOpId) return;
+        setAppInstances(list);
+        const byOpId = list.find((x) => x.launch_op_id === launchOpId);
+        // Never match an instance carrying a DIFFERENT launch_op_id (XCODEX-02).
+        const cur =
+          byOpId ??
+          list.find(
+            (x) =>
+              !x.launch_op_id &&
+              !preLaunchIds.has(x.id) &&
+              x.template_id === req.template_id &&
+              (x.state === 'starting' || x.state === 'failover'),
+          );
+        if (cur) {
+          setLaunchingInst(cur.state === 'starting' || cur.state === 'failover' ? cur : null);
+        }
       } catch {
         // ignore
       }
     }, 1500);
+    launchPollRef.current = poll;
+
     try {
-      const inst = await v11Api.launchApp(req);
+      const inst = await v11Api.launchApp(reqWithOp);
+      if (!mountedRef.current) return;
       setLaunchingInst(inst);
+      setDrawerLaunchError(null);
       setLaunchDrawerOpen(false);
       await refreshHostState();
       if (inst.launch_mode === 'native_webui' && inst.local_url) {
@@ -649,30 +747,53 @@ export default function MediaStudioPage({ accounts, onNavigate }: MediaStudioPag
         });
       }
     } catch (err) {
-      setBanner({ tone: 'error', text: err instanceof Error ? err.message : String(err) });
+      const rawErr = err instanceof Error ? err.message : String(err);
+      if (mountedRef.current) {
+        setDrawerLaunchError(rawErr);
+        setBanner({ tone: 'error', text: rawErr });
+      }
     } finally {
-      window.clearInterval(poll);
-      setLaunchingEngine(false);
-      setLaunchingInst(null);
+      if (launchPollRef.current === poll) {
+        window.clearInterval(poll);
+        launchPollRef.current = null;
+      } else {
+        window.clearInterval(poll);
+      }
+      if (mountedRef.current) {
+        setLaunchingEngine(false);
+        setLaunchingInst(null);
+        if (activeLaunchOpRef.current?.opId === launchOpId) {
+          activeLaunchOpRef.current = null;
+        }
+      }
     }
   };
 
-  const handleStopActiveEngine = async () => {
+  const handleStopActiveEngine = async (releaseGpu?: boolean) => {
     if (!activeEngine) return;
+    const isBorrowed = Boolean(activeAppInstance?.reused_session);
+    const keepBorrowedGpu = isBorrowed && releaseGpu !== true;
     setStoppingEngine(true);
     try {
-      await v11Api.stopApp(activeEngine.instance_id, true);
+      await v11Api.stopAppInstance(activeEngine.instance_id, {
+        force: false,
+        releaseGpu: isBorrowed ? Boolean(releaseGpu) : undefined,
+      });
       setBanner({
         tone: 'success',
-        text: zh
-          ? `已释放云端 ${activeEngine.assigned_gpu} 显卡（当前 0 消耗），本地画廊作品已永久保留。`
-          : `Released cloud ${activeEngine.assigned_gpu} (0 CU/h burn). Local gallery remains intact.`,
+        text: keepBorrowedGpu
+          ? zh
+            ? `已停止创作台引擎，复用的 ${activeEngine.assigned_gpu} 显卡已保留供工作台继续使用，本地画廊作品已永久保留。`
+            : `Stopped engine while keeping your reused ${activeEngine.assigned_gpu} GPU alive. Local gallery remains intact.`
+          : zh
+            ? `已释放云端 ${activeEngine.assigned_gpu} 显卡（当前 0 消耗），本地画廊作品已永久保留。`
+            : `Released cloud ${activeEngine.assigned_gpu} (0 CU/h burn). Local gallery remains intact.`,
       });
       await refreshHostState();
     } catch (err) {
       setBanner({ tone: 'error', text: err instanceof Error ? err.message : String(err) });
     } finally {
-      setStoppingEngine(false);
+      if (mountedRef.current) setStoppingEngine(false);
     }
   };
 
@@ -789,15 +910,37 @@ export default function MediaStudioPage({ accounts, onNavigate }: MediaStudioPag
                       : 'Classic WebUI mode'}
                 </div>
               </div>
-              <ActionButton
-                variant="danger"
-                size="xs"
-                loading={stoppingEngine}
-                onClick={handleStopActiveEngine}
-                icon={<Square className="w-3 h-3" />}
-              >
-                {zh ? '释放显卡' : 'Stop GPU'}
-              </ActionButton>
+              {activeAppInstance?.reused_session ? (
+                <>
+                  <ActionButton
+                    variant="secondary"
+                    size="xs"
+                    loading={stoppingEngine}
+                    onClick={() => void handleStopActiveEngine(false)}
+                    icon={<Square className="w-3 h-3" />}
+                  >
+                    {zh ? '停止应用（保留显卡）' : 'Stop App (Keep GPU)'}
+                  </ActionButton>
+                  <ActionButton
+                    variant="danger"
+                    size="xs"
+                    loading={stoppingEngine}
+                    onClick={() => void handleStopActiveEngine(true)}
+                  >
+                    {zh ? '释放显卡' : 'Release GPU'}
+                  </ActionButton>
+                </>
+              ) : (
+                <ActionButton
+                  variant="danger"
+                  size="xs"
+                  loading={stoppingEngine}
+                  onClick={() => void handleStopActiveEngine()}
+                  icon={<Square className="w-3 h-3" />}
+                >
+                  {zh ? '释放显卡' : 'Stop GPU'}
+                </ActionButton>
+              )}
             </div>
           ) : (
             <ActionButton
@@ -1638,15 +1781,50 @@ export default function MediaStudioPage({ accounts, onNavigate }: MediaStudioPag
         open={launchDrawerOpen}
         template={wangpTemplate}
         accounts={accounts}
+        busyAppSessionIds={busyAppSessionIds}
         launching={launchingEngine}
         launchingInstance={launchingInst}
-        onClose={() => setLaunchDrawerOpen(false)}
+        launchError={drawerLaunchError}
+        cancelingLaunch={cancelingLaunch}
+        isCloudMode={isCloudMode}
+        onClose={() => {
+          setLaunchDrawerOpen(false);
+          setDrawerLaunchError(null);
+        }}
         onConfirm={handleLaunchEngine}
         onCancelLaunch={async (instId) => {
+          const activeOpId = activeLaunchOpRef.current?.opId;
+          const current = appInstancesRef.current.find((x) => x.id === instId);
+          // XCODEX-02: Require exact active operation match and never force-cancel a running instance!
+          if (!activeOpId || (current?.launch_op_id && current.launch_op_id !== activeOpId)) {
+            return;
+          }
+          if (current?.state === 'running') {
+            setBanner({
+              tone: 'info',
+              text: zh
+                ? '云端算力引擎刚刚启动完成，未执行强制取消；如需关闭请点击右上角停止按钮。'
+                : 'Cloud engine just finished starting and was not force-canceled; use the Stop button in the header.',
+            });
+            await refreshHostState();
+            return;
+          }
+          setCancelingLaunch(true);
           try {
-            await v11Api.stopApp(instId, true);
-          } catch {
-            // ignore
+            await v11Api.stopAppInstance(instId, {
+              force: true,
+              launchOpId: activeOpId,
+              releaseGpu: current?.reused_session ? false : undefined,
+            });
+            await refreshHostState();
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (mountedRef.current) {
+              setDrawerLaunchError(msg);
+              setBanner({ tone: 'error', text: msg });
+            }
+          } finally {
+            if (mountedRef.current) setCancelingLaunch(false);
           }
         }}
       />

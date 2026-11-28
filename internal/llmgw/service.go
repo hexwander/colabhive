@@ -22,8 +22,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/colabhive/colabhive/internal/commtunnel"
 	"github.com/colabhive/colabhive/internal/models"
+	"github.com/colabhive/colabhive/internal/runtime"
 )
 
 var (
@@ -99,6 +99,14 @@ type activeRuntimeSnap struct {
 	lifecycleGen uint64
 }
 
+type llmAllocPrefs struct {
+	provider              models.ProviderType
+	gpuCount              int
+	gpuIndices            []int
+	maxPriceUSDHr         float64
+	allowExternalFallback bool
+}
+
 // Service manages the 1-Click Private AI Chat lifecycle, remote Ollama kernel bridge,
 // idle auto-shutdown reaper, and automatic cross-account preemption failover.
 type Service struct {
@@ -118,16 +126,22 @@ type Service struct {
 	preferredGPU    models.AcceleratorType
 	explicitGPU     bool
 	pinnedAccountID string
+	allocPrefs      llmAllocPrefs
 	liveOllama      bool
 	lifecycleGen    uint64
 	totalGenTimeNs  int64
+	attachment      runtime.AttachSessionResult
+	bootID          string
+	launchOpID      string
+	lastLeaseRenew  time.Time
 
 	inFlight atomic.Int64
 	inferSem chan struct{} // 1-slot FIFO fallback queue when Jupyter execute_request bridge is used instead of multiplexed Comm TCP tunnel
 
-	tunnelMu      sync.Mutex
-	ollamaTunnels map[string]*commtunnel.Tunnel
-	ollamaPort    int // default 11434; overridable in unit tests
+	tunnelMu           sync.Mutex
+	ollamaTunnels      map[string]ollamaTunnelCloser
+	sessionOllamaPorts map[string]int
+	ollamaPort         int // default 11434; overridable in unit tests
 
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
@@ -179,7 +193,7 @@ func NewService(
 		bgCtx:         bgCtx,
 		bgCancel:      bgCancel,
 		inferSem:      make(chan struct{}, 1),
-		ollamaTunnels: make(map[string]*commtunnel.Tunnel),
+		ollamaTunnels: make(map[string]ollamaTunnelCloser),
 	}
 
 	svc.rehydrateActiveSession()
@@ -190,6 +204,12 @@ func NewService(
 }
 
 type persistedGatewayState struct {
+	runtime.AttachSessionResult
+	ReusedSession   bool                   `json:"reused_session,omitempty"`
+	BootID          string                 `json:"boot_id,omitempty"`
+	LaunchOpID      string                 `json:"launch_op_id,omitempty"`
+	OllamaPort      int                    `json:"ollama_port,omitempty"`
+	CleanupPending  bool                   `json:"cleanup_pending,omitempty"`
 	SessionID       string                 `json:"session_id"`
 	ModelID         string                 `json:"model_id"`
 	ModelName       string                 `json:"model_name,omitempty"`
@@ -216,23 +236,30 @@ func (s *Service) stateFilePath() string {
 func (s *Service) persistStateLocked() {
 	path := s.stateFilePath()
 	isDeploying := s.status.State == models.LLMStatePulling || s.status.State == models.LLMStateFailover
-	if path == "" || (!s.status.Running && !isDeploying) || strings.TrimSpace(s.status.SessionID) == "" {
+	isCleanupPending := s.status.State == models.LLMStateError
+	if path == "" || (!s.status.Running && !isDeploying && !isCleanupPending) || strings.TrimSpace(s.status.SessionID) == "" {
 		return
 	}
 	ps := persistedGatewayState{
-		SessionID:       s.status.SessionID,
-		ModelID:         s.activeSpec.ID,
-		ModelName:       s.activeSpec.DisplayNameZh,
-		OllamaTag:       s.activeSpec.OllamaTag,
-		Engine:          s.status.Engine,
-		Strategy:        s.status.Strategy,
-		IdleAutoStopMin: s.status.IdleAutoStopMin,
-		AutoFailover:    s.status.AutoFailover,
-		PreferredGPU:    s.preferredGPU,
-		ExplicitGPU:     s.explicitGPU,
-		PinnedAccountID: s.pinnedAccountID,
-		Deploying:       !s.status.Running && isDeploying,
-		StartedAt:       s.status.StartedAt,
+		AttachSessionResult: s.attachment,
+		ReusedSession:       s.status.ReusedSession,
+		BootID:              s.bootID,
+		LaunchOpID:          s.launchOpID,
+		OllamaPort:          s.effectiveOllamaPortForSession(s.status.SessionID),
+		CleanupPending:      isCleanupPending,
+		SessionID:           s.status.SessionID,
+		ModelID:             s.activeSpec.ID,
+		ModelName:           s.activeSpec.DisplayNameZh,
+		OllamaTag:           s.activeSpec.OllamaTag,
+		Engine:              s.status.Engine,
+		Strategy:            s.status.Strategy,
+		IdleAutoStopMin:     s.status.IdleAutoStopMin,
+		AutoFailover:        s.status.AutoFailover,
+		PreferredGPU:        s.preferredGPU,
+		ExplicitGPU:         s.explicitGPU,
+		PinnedAccountID:     s.pinnedAccountID,
+		Deploying:           !s.status.Running && isDeploying,
+		StartedAt:           s.status.StartedAt,
 	}
 	raw, err := json.MarshalIndent(ps, "", "  ")
 	if err != nil {
@@ -309,7 +336,7 @@ func (s *Service) rehydrateActiveSession() {
 	defer cancel()
 
 	sessions, err := s.rt.ListSessions(ctx, models.SessionFilter{})
-	if err != nil || len(sessions) == 0 {
+	if err != nil {
 		return
 	}
 
@@ -321,7 +348,7 @@ func (s *Service) rehydrateActiveSession() {
 			continue
 		}
 		liveByID[sess.ID] = sess
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(sess.Name)), "llmgw-") {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(sess.Name)), "llmgw-") && (sess.LeaseHolder == "" || strings.EqualFold(sess.LeaseHolder, "llmgw")) {
 			liveLLMSessions = append(liveLLMSessions, sess)
 		}
 	}
@@ -331,7 +358,7 @@ func (s *Service) rehydrateActiveSession() {
 	var usedPersisted *persistedGatewayState
 
 	if persisted != nil {
-		if liveSess, ok := liveByID[persisted.SessionID]; ok {
+		if liveSess, ok := liveByID[persisted.SessionID]; ok && (persisted.LeaseID == "" || liveSess.LeaseID == persisted.LeaseID) {
 			matchedSess = liveSess
 			usedPersisted = persisted
 			if persisted.ModelID != "" {
@@ -355,6 +382,9 @@ func (s *Service) rehydrateActiveSession() {
 			return liveLLMSessions[i].CreatedAt.After(liveLLMSessions[j].CreatedAt)
 		})
 		for _, cand := range liveLLMSessions {
+			if persisted != nil && persisted.SessionID == cand.ID {
+				continue
+			}
 			slug := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(cand.Name)), "llmgw-")
 			if resolved, ok := s.resolveSpecFromSessionSlug(slug); ok {
 				matchedSess = cand
@@ -376,6 +406,8 @@ func (s *Service) rehydrateActiveSession() {
 	provider := models.ProviderColab
 	if acc != nil {
 		provider = acc.EffectiveProvider()
+	} else if strings.TrimSpace(string(matchedSess.Provider)) != "" {
+		provider = models.NormalizeProviderType(string(matchedSess.Provider))
 	}
 	freeTierActive := isSessionFreeTier(acc, matchedSess, spec)
 
@@ -432,10 +464,23 @@ func (s *Service) rehydrateActiveSession() {
 	s.status.Engine = engine
 	s.status.Strategy = strategy
 	s.status.SessionID = matchedSess.ID
+	s.attachment = runtime.AttachSessionResult{LeaseID: matchedSess.LeaseID, LeaseHolder: matchedSess.LeaseHolder}
+	s.status.LeaseID = matchedSess.LeaseID
+	if usedPersisted != nil {
+		if usedPersisted.LeaseID != "" {
+			s.attachment = usedPersisted.AttachSessionResult
+		}
+		s.status.ReusedSession, s.bootID = usedPersisted.ReusedSession, usedPersisted.BootID
+		s.launchOpID = usedPersisted.LaunchOpID
+		s.setSessionOllamaPort(matchedSess.ID, usedPersisted.OllamaPort)
+	}
 	s.status.AccountID = matchedSess.AccountID
 	s.status.AccountLabel = accLabel
 	s.status.Provider = provider
 	s.status.AssignedGPU = matchedSess.Accelerator
+	s.status.GPUIndices = append([]int(nil), matchedSess.GPUIndices...)
+	s.status.HourlyCostUSD = matchedSess.HourlyCostUSD
+	s.status.RemoteGPUName = matchedSess.RemoteGPUName
 	s.status.FreeTierActive = freeTierActive
 	s.status.AutoFailover = autoFailover
 	s.status.IdleAutoStopMin = idleMin
@@ -443,7 +488,12 @@ func (s *Service) rehydrateActiveSession() {
 	s.status.LastActiveAt = &now
 	s.status.ErrorMessage = ""
 	gen := s.lifecycleGen
-	if wasDeploying && !s.cfg.DemoMode {
+	cleanupPending := usedPersisted != nil && usedPersisted.CleanupPending
+	if cleanupPending {
+		s.status.Running = false
+		s.status.State = models.LLMStateError
+		s.status.StatusStep = "Previous cleanup incomplete — retry Stop"
+	} else if wasDeploying && !s.cfg.DemoMode {
 		s.status.Running = false
 		s.status.State = models.LLMStatePulling
 		s.status.StatusStep = fmt.Sprintf("Resuming in-progress deployment of %s on %s (%s)...", spec.DisplayName, matchedSess.Accelerator, accLabel)
@@ -458,7 +508,7 @@ func (s *Service) rehydrateActiveSession() {
 	s.persistStateLocked()
 	s.stateMu.Unlock()
 
-	if !s.cfg.DemoMode {
+	if !s.cfg.DemoMode && !cleanupPending {
 		sessCopy := *matchedSess
 		s.bgWg.Add(1)
 		go s.reconcileRehydratedBootstrap(&sessCopy, spec, accLabel, gen, wasDeploying)
@@ -483,8 +533,15 @@ func (s *Service) reconcileRehydratedBootstrap(
 		return
 	}
 
-	probeScript := `import json, os, sys
-p = "/tmp/ch_ollama_boot.json"
+	statusPath := "/tmp/ch_ollama_boot.json"
+	if sess.RemoteWorkDir != "" && sess.Provider == models.ProviderSSH {
+		statusPath = strings.TrimRight(sess.RemoteWorkDir, "/") + "/ollama/boot.json"
+	}
+	s.stateMu.RLock()
+	bootID := s.bootID
+	s.stateMu.RUnlock()
+	probeScript := fmt.Sprintf(`import json, os, sys
+p = %s
 if not os.path.exists(p):
     sys.stdout.write("COLABHIVE_LLM_REHYDRATE:{\"state\":\"absent\"}\n")
 else:
@@ -500,9 +557,9 @@ else:
                 raw2 = fh2.read().strip()
             data = json.loads(raw2) if raw2 else data
             if data.get("state") == "running":
-                data = {"state": "error", "error": "background Ollama installer exited unexpectedly"}
+                data.update(state="error", error="background Ollama installer exited unexpectedly")
     sys.stdout.write("COLABHIVE_LLM_REHYDRATE:" + json.dumps(data) + "\n")
-`
+`, strconv.Quote(statusPath))
 	probeCtx, probeCancel := context.WithTimeout(s.bgCtx, 12*time.Second)
 	res, err := s.rt.ExecuteCode(probeCtx, models.KernelExecRequest{
 		SessionID:               sess.ID,
@@ -542,6 +599,8 @@ else:
 	}
 
 	handleFailed := func(reason string) {
+		s.lifecycleMu.Lock()
+		defer s.lifecycleMu.Unlock()
 		redacted := ScrubRawEmails(strings.TrimSpace(reason))
 		if redacted == "" {
 			redacted = "remote Ollama bootstrap failed"
@@ -556,7 +615,7 @@ else:
 		s.stateMu.Unlock()
 
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
-		stopErr := s.rt.StopSession(stopCtx, sess.ID)
+		stopErr := s.teardownCurrentBinding(stopCtx, sess.ID, false)
 		stopCancel()
 
 		s.stateMu.Lock()
@@ -567,7 +626,7 @@ else:
 		s.status.Running = false
 		s.status.State = models.LLMStateError
 		s.liveOllama = false
-		if stopErr != nil && !isNotFoundError(stopErr) {
+		if stopErr != nil && !isNotFoundError(stopErr) && !errors.Is(stopErr, models.ErrSessionLeaseMismatch) {
 			redStop := ScrubRawEmails(stopErr.Error())
 			s.status.SessionID = sess.ID
 			s.status.StatusStep = "Engine bootstrap failed and GPU teardown failed — retry Stop to prevent idle billing"
@@ -575,11 +634,14 @@ else:
 			s.status.ErrorMessage = redacted + " (rollback teardown failed: " + redStop + ")"
 			s.appendDeployLogLocked("自动释放显卡失败：" + redStop)
 		} else {
-			s.status.SessionID = ""
+			s.clearGatewayBindingLocked()
 			s.status.AccountID = ""
 			s.status.AccountLabel = ""
 			s.status.Provider = ""
 			s.status.AssignedGPU = ""
+			s.status.GPUIndices = nil
+			s.status.HourlyCostUSD = 0
+			s.status.RemoteGPUName = ""
 			s.status.FreeTierActive = false
 			s.status.StatusStep = "Engine bootstrap failed · cloud GPU automatically released (0 burn)"
 			s.status.StatusStepZh = "远程推理引擎启动失败 · 已自动释放云端显卡（当前 0 消耗）"
@@ -587,6 +649,7 @@ else:
 			s.appendDeployLogLocked("已自动释放云端显卡会话，当前 0 额度消耗")
 			s.clearPersistedState()
 		}
+		s.persistStateLocked()
 		snap := cloneGatewayStatus(s.status)
 		s.stateMu.Unlock()
 		s.publishStatus(snap)
@@ -603,14 +666,26 @@ else:
 		line = line[:nl]
 	}
 	var st struct {
-		State  string `json:"state"`
-		Step   string `json:"step"`
-		StepZh string `json:"step_zh"`
-		Error  string `json:"error"`
+		BootID     string `json:"boot_id"`
+		OllamaPort int    `json:"ollama_port"`
+		State      string `json:"state"`
+		Step       string `json:"step"`
+		StepZh     string `json:"step_zh"`
+		Error      string `json:"error"`
 	}
 	if jErr := json.Unmarshal([]byte(strings.TrimSpace(line)), &st); jErr != nil {
 		return
 	}
+	if bootID != "" && st.BootID != bootID {
+		return
+	}
+	s.stateMu.RLock()
+	if s.lifecycleGen != expectedGen || s.status.SessionID != sess.ID {
+		s.stateMu.RUnlock()
+		return
+	}
+	s.setSessionOllamaPort(sess.ID, st.OllamaPort)
+	s.stateMu.RUnlock()
 
 	switch st.State {
 	case "ready":
@@ -651,7 +726,7 @@ else:
 			s.startCancelMu.Unlock()
 		}()
 
-		_, pollErr := s.pollDetachedOllamaBootstrap(opCtx, sess.ID, spec, "/tmp/ch_ollama_boot.json")
+		_, pollErr := s.pollDetachedOllamaBootstrap(opCtx, sess.ID, spec, statusPath)
 		if pollErr != nil {
 			if errors.Is(pollErr, context.Canceled) {
 				return
@@ -730,6 +805,9 @@ func cloneGatewayStatus(in models.LLMGatewayStatus) models.LLMGatewayStatus {
 	if in.LastActiveAt != nil {
 		t := *in.LastActiveAt
 		out.LastActiveAt = &t
+	}
+	if len(in.GPUIndices) > 0 {
+		out.GPUIndices = append([]int(nil), in.GPUIndices...)
 	}
 	if len(in.DeployLogs) > 0 {
 		out.DeployLogs = append([]string(nil), in.DeployLogs...)
@@ -833,10 +911,32 @@ func (s *Service) Start(ctx context.Context, req models.LLMStartRequest) (*model
 		s.startCancelMu.Unlock()
 	}()
 
+	requestedSessionID := strings.TrimSpace(req.SessionID)
+	var target *models.RuntimeSession
+	if requestedSessionID != "" {
+		target, err = s.rt.GetSession(opCtx, requestedSessionID)
+		if err != nil {
+			return nil, err
+		}
+		if target == nil {
+			return nil, models.ErrSessionNotFound
+		}
+		requestedSessionID = target.ID
+	}
+
 	s.stateMu.RLock()
 	curStatus := cloneGatewayStatus(s.status)
 	curSessID := s.status.SessionID
+	curAttachment, curBootID := s.attachment, s.bootID
 	s.stateMu.RUnlock()
+	if target != nil && target.ID == curSessID {
+		if curAttachment.LeaseID != "" && target.LeaseID != curAttachment.LeaseID {
+			return nil, models.ErrSessionLeaseMismatch
+		}
+		if !isLiveGatewayRuntimeSession(target) {
+			return nil, fmt.Errorf("%w: session is %s", models.ErrSessionNotReusable, target.Status)
+		}
+	}
 
 	autoFailover := curStatus.AutoFailover
 	if req.AutoFailover != nil {
@@ -851,22 +951,35 @@ func (s *Service) Start(ctx context.Context, req models.LLMStartRequest) (*model
 	}
 
 	accountID := strings.TrimSpace(req.AccountID)
+	var reqProvider models.ProviderType
+	if strings.TrimSpace(string(req.Provider)) != "" {
+		reqProvider = models.NormalizeProviderType(string(req.Provider))
+	}
+	prefs := llmAllocPrefs{
+		provider:              reqProvider,
+		gpuCount:              req.GPUCount,
+		gpuIndices:            append([]int(nil), req.GPUIndices...),
+		maxPriceUSDHr:         req.MaxPriceUSDHr,
+		allowExternalFallback: req.AllowExternalFallback,
+	}
 
-	// Idempotent fast-path if the exact model (and optional pinned account/GPU) is already running on a healthy session.
+	// Idempotent fast-path if the exact model (and optional pinned session/account/GPU/provider) is already running on a healthy session.
 	if curStatus.Running &&
 		curStatus.State == models.LLMStateReady &&
 		curStatus.ActiveModelID == spec.ID &&
+		(requestedSessionID == "" || curSessID == requestedSessionID) &&
 		(req.PreferredGPU == "" || curStatus.AssignedGPU == preferredGPU) &&
 		(accountID == "" || curStatus.AccountID == accountID) &&
+		(reqProvider == "" || curStatus.Provider == reqProvider) &&
 		curSessID != "" &&
-		s.isSessionHealthy(ctx, curSessID) {
+		s.isSessionHealthyWithLease(ctx, curSessID, curAttachment.LeaseID) {
 		now := s.nowUTC()
 		s.stateMu.Lock()
 		s.status.AutoFailover = autoFailover
 		s.status.IdleAutoStopMin = idleMin
 		s.status.Strategy = strategy
 		s.status.LastActiveAt = &now
-		// Always bind newly requested GPU/account pins even on warm fast-path reuse so future failovers honor them!
+		// Always bind newly requested GPU/account/provider pins even on warm fast-path reuse so future failovers honor them!
 		if explicitGPU {
 			s.preferredGPU = preferredGPU
 			s.explicitGPU = true
@@ -874,10 +987,33 @@ func (s *Service) Start(ctx context.Context, req models.LLMStartRequest) (*model
 		if accountID != "" {
 			s.pinnedAccountID = accountID
 		}
+		if reqProvider != "" || req.GPUCount > 0 || len(req.GPUIndices) > 0 || req.MaxPriceUSDHr > 0 || req.AllowExternalFallback {
+			s.allocPrefs = prefs
+		}
 		snap := cloneGatewayStatus(s.status)
 		s.stateMu.Unlock()
+		s.renewGatewayLease(opCtx)
 		s.publishStatus(snap)
 		return &snap, nil
+	}
+
+	var reserved *gatewaySessionReservation
+	if target != nil {
+		if target.ID == curSessID {
+			reserved = &gatewaySessionReservation{session: target, attachment: curAttachment, reused: curStatus.ReusedSession}
+		} else if attacher, ok := s.rt.(runtime.ServiceSessionAttacher); ok {
+			attached, attachErr := attacher.AttachExistingSession(opCtx, target.ID, "llmgw", firstNonEmpty(spec.DisplayNameZh, spec.ID), 180*time.Minute)
+			if attachErr != nil {
+				return nil, attachErr
+			}
+			reserved = &gatewaySessionReservation{session: attached.Session, attachment: *attached, reused: true}
+			reserved.attachment.Session = nil
+		} else {
+			if target.Status != models.SessionIdle || target.LeaseID != "" {
+				return nil, models.ErrSessionNotReusable
+			}
+			reserved = &gatewaySessionReservation{session: target, reused: true}
+		}
 	}
 
 	// Bump monotonic lifecycle generation BEFORE stopping the prior session so no in-flight failover
@@ -887,11 +1023,22 @@ func (s *Service) Start(ctx context.Context, req models.LLMStartRequest) (*model
 	s.status.Running = false
 	s.stateMu.Unlock()
 
-	// If switching models or restarting from a stale session, release the previous session cleanly.
-	// If teardown fails (not "not found"), preserve SessionID & mark LLMStateError so no billing GPU leaks!
+	// If switching models or restarting from a stale session, release the previous session cleanly
+	// UNLESS the caller explicitly asked to reuse that exact same session_id!
 	if curSessID != "" {
 		s.closeOllamaTunnel(curSessID)
-		if stopErr := s.rt.StopSession(ctx, curSessID); stopErr != nil && !isNotFoundError(stopErr) {
+		var stopErr error
+		if curSessID == requestedSessionID {
+			stopErr = runtime.RevokeServiceBoot(opCtx, s.rt, curSessID, curAttachment.LeaseID, "COLABHIVE_LLM_BOOT_ID", curBootID)
+		} else {
+			stopErr = s.teardownCurrentBinding(opCtx, curSessID, false)
+		}
+		if stopErr != nil && !isNotFoundError(stopErr) && !(curSessID != requestedSessionID && errors.Is(stopErr, models.ErrSessionLeaseMismatch)) {
+			if reserved != nil && reserved.session.ID != curSessID {
+				rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(opCtx), 15*time.Second)
+				stopErr = errors.Join(stopErr, s.teardownGatewaySession(rollbackCtx, reserved.session.ID, reserved.attachment, reserved.reused, "", false))
+				cancel()
+			}
 			redacted := ScrubRawEmails(stopErr.Error())
 			s.stateMu.Lock()
 			s.status.Running = false
@@ -901,37 +1048,75 @@ func (s *Service) Start(ctx context.Context, req models.LLMStartRequest) (*model
 			s.status.StatusStepZh = "切换模型前释放旧显卡失败 — 请先重试停止，避免旧显卡继续计费"
 			s.status.ErrorMessage = redacted
 			s.liveOllama = false
+			s.persistStateLocked()
 			errSnap := cloneGatewayStatus(s.status)
 			s.stateMu.Unlock()
 			s.publishStatus(errSnap)
-			return nil, errors.New(redacted)
+			return nil, fmt.Errorf("%s: %w", redacted, stopErr)
 		}
-		s.stateMu.Lock()
-		if s.status.SessionID == curSessID {
-			s.status.SessionID = ""
+		if curSessID != requestedSessionID {
+			s.stateMu.Lock()
+			s.clearGatewayBindingLocked()
+			s.stateMu.Unlock()
+			s.clearPersistedState()
 		}
-		s.stateMu.Unlock()
 	}
 
-	return s.provisionAndBootstrapLocked(opCtx, spec, engine, strategy, preferredGPU, explicitGPU, accountID, autoFailover, idleMin, nil, false, "")
+	return s.provisionAndBootstrapLocked(opCtx, spec, engine, strategy, preferredGPU, explicitGPU, accountID, prefs, autoFailover, idleMin, nil, false, "", reserved)
 }
 
 // Stop tears down the active GPU session (or cancels an in-flight Start / failover) so zero idle compute units or free GPU hours are wasted.
 func (s *Service) Stop(ctx context.Context) (*models.LLMGatewayStatus, error) {
+	return s.StopWithOptions(ctx, false)
+}
+
+func (s *Service) StopWithOptions(ctx context.Context, releaseGPU bool) (*models.LLMGatewayStatus, error) {
+	return s.StopWithExpectedSession(ctx, releaseGPU, "")
+}
+
+// StopWithExpectedSession stops the gateway, optionally fenced to expectedSessionID so a concurrent
+// gateway switch to a different GPU session cannot be torn down by a stale caller (AGY-02 / XCODEX-04).
+func (s *Service) StopWithExpectedSession(ctx context.Context, releaseGPU bool, expectedSessionID string) (*models.LLMGatewayStatus, error) {
+	wantSess := strings.TrimSpace(expectedSessionID)
+	if wantSess != "" {
+		s.stateMu.RLock()
+		curSess := strings.TrimSpace(s.status.SessionID)
+		curRunning := s.status.Running
+		s.stateMu.RUnlock()
+		if curRunning && curSess != "" && curSess != wantSess {
+			return nil, fmt.Errorf("%w: LLM gateway is now bound to session %q instead of %q", models.ErrSessionLeaseMismatch, curSess, wantSess)
+		}
+	}
+
 	// Cancel any in-flight Start/failover before waiting on lifecycleMu so the user can abort slow probes or pulls immediately.
-	s.startCancelMu.Lock()
-	cancelFn := s.startCancel
-	s.startCancelMu.Unlock()
-	if cancelFn != nil {
-		cancelFn()
+	if wantSess == "" {
+		s.startCancelMu.Lock()
+		cancelFn := s.startCancel
+		s.startCancelMu.Unlock()
+		if cancelFn != nil {
+			cancelFn()
+		}
 	}
 
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
-	return s.stopLocked(ctx, "Gateway stopped · zero GPU quota burning", "已停止 · 当前不消耗任何显卡时长")
+	if wantSess != "" {
+		s.stateMu.RLock()
+		curSess := strings.TrimSpace(s.status.SessionID)
+		curRunning := s.status.Running
+		s.stateMu.RUnlock()
+		if curSess != "" && curSess != wantSess {
+			return nil, fmt.Errorf("%w: LLM gateway is now bound to session %q instead of %q", models.ErrSessionLeaseMismatch, curSess, wantSess)
+		}
+		if !curRunning && curSess == "" {
+			st := s.Status()
+			return &st, nil
+		}
+	}
+	return s.stopLocked(ctx, "Gateway stopped", "已停止推理网关", releaseGPU)
 }
 
-func (s *Service) stopLocked(ctx context.Context, stepEn, stepZh string) (*models.LLMGatewayStatus, error) {
+func (s *Service) stopLocked(ctx context.Context, stepEn, stepZh string, releaseGPU bool) (*models.LLMGatewayStatus, error) {
 	// Bump lifecycleGen and mark Running=false BEFORE invoking rt.StopSession so any in-flight
 	// inference turn that fails due to session termination immediately observes the generation bump
 	// and NEVER resurrects the gateway via failover!
@@ -945,11 +1130,11 @@ func (s *Service) stopLocked(ctx context.Context, stepEn, stepZh string) (*model
 	if oldSessID != "" {
 		s.closeOllamaTunnel(oldSessID)
 		if s.rt != nil {
-			stopErr = s.rt.StopSession(ctx, oldSessID)
+			stopErr = s.teardownCurrentBinding(ctx, oldSessID, releaseGPU)
 		}
 	}
 
-	if stopErr != nil && !isNotFoundError(stopErr) {
+	if stopErr != nil && !isNotFoundError(stopErr) && !errors.Is(stopErr, models.ErrSessionLeaseMismatch) {
 		redacted := ScrubRawEmails(stopErr.Error())
 		s.stateMu.Lock()
 		s.status.Running = false
@@ -959,11 +1144,12 @@ func (s *Service) stopLocked(ctx context.Context, stepEn, stepZh string) (*model
 		s.status.StatusStepZh = "停止显卡会话失败 — 请重试停止，避免云端显卡继续计费"
 		s.status.ErrorMessage = redacted
 		s.liveOllama = false
+		s.persistStateLocked()
 		snap := cloneGatewayStatus(s.status)
 		s.stateMu.Unlock()
 
 		s.publishStatus(snap)
-		return &snap, errors.New(redacted)
+		return &snap, fmt.Errorf("%s: %w", redacted, stopErr)
 	}
 
 	s.stateMu.Lock()
@@ -971,11 +1157,14 @@ func (s *Service) stopLocked(ctx context.Context, stepEn, stepZh string) (*model
 	s.status.State = models.LLMStateStopped
 	s.status.StatusStep = stepEn
 	s.status.StatusStepZh = stepZh
-	s.status.SessionID = ""
+	s.clearGatewayBindingLocked()
 	s.status.AccountID = ""
 	s.status.AccountLabel = ""
 	s.status.Provider = ""
 	s.status.AssignedGPU = ""
+	s.status.GPUIndices = nil
+	s.status.HourlyCostUSD = 0
+	s.status.RemoteGPUName = ""
 	s.status.FreeTierActive = false
 	s.status.StartedAt = nil
 	s.status.ErrorMessage = ""
@@ -985,7 +1174,55 @@ func (s *Service) stopLocked(ctx context.Context, stepEn, stepZh string) (*model
 
 	s.clearPersistedState()
 	s.publishStatus(snap)
+	if releaseGPU && errors.Is(stopErr, models.ErrSessionLeaseMismatch) {
+		return &snap, stopErr
+	}
 	return &snap, nil
+}
+
+type gatewaySessionReservation struct {
+	session    *models.RuntimeSession
+	attachment runtime.AttachSessionResult
+	reused     bool
+}
+
+func (s *Service) teardownCurrentBinding(ctx context.Context, sessionID string, releaseGPU bool) error {
+	s.stateMu.RLock()
+	attachment, reused, bootID := s.attachment, s.status.ReusedSession, s.bootID
+	s.stateMu.RUnlock()
+	return s.teardownGatewaySession(ctx, sessionID, attachment, reused, bootID, releaseGPU)
+}
+
+func (s *Service) teardownGatewaySession(ctx context.Context, sessionID string, attachment runtime.AttachSessionResult, reused bool, bootID string, releaseGPU bool) error {
+	if !reused || releaseGPU {
+		return runtime.StopBoundSession(ctx, s.rt, sessionID, attachment.LeaseID)
+	}
+	return runtime.DetachBoundSession(ctx, s.rt, sessionID, attachment, "COLABHIVE_LLM_BOOT_ID", bootID)
+}
+
+func (s *Service) clearGatewayBindingLocked() {
+	s.status.SessionID, s.status.LeaseID = "", ""
+	s.status.ReusedSession = false
+	s.attachment = runtime.AttachSessionResult{}
+	s.bootID = ""
+	s.launchOpID = ""
+	s.lastLeaseRenew = time.Time{}
+}
+
+func (s *Service) renewGatewayLease(ctx context.Context) {
+	now := s.nowUTC()
+	s.stateMu.Lock()
+	state := s.status.State
+	if s.status.SessionID == "" || s.attachment.LeaseID == "" || (state != models.LLMStateReady && state != models.LLMStateStarting && state != models.LLMStatePulling && state != models.LLMStateFailover) || now.Sub(s.lastLeaseRenew) < time.Minute {
+		s.stateMu.Unlock()
+		return
+	}
+	sessionID, leaseID, holder := s.status.SessionID, s.attachment.LeaseID, s.attachment.LeaseHolder
+	s.lastLeaseRenew = now
+	s.stateMu.Unlock()
+	renewCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_ = runtime.RenewBoundSession(renewCtx, s.rt, sessionID, leaseID, holder)
 }
 
 func (s *Service) provisionAndBootstrapLocked(
@@ -996,13 +1233,15 @@ func (s *Service) provisionAndBootstrapLocked(
 	preferredGPU models.AcceleratorType,
 	explicitGPU bool,
 	accountID string,
+	prefs llmAllocPrefs,
 	autoFailover bool,
 	idleMin int,
 	excludedAccountIDs []string,
 	isFailover bool,
 	prevAccountLabel string,
+	reserved *gatewaySessionReservation,
 ) (*models.LLMGatewayStatus, error) {
-	if s.pool != nil {
+	if reserved == nil && s.pool != nil {
 		accs, err := s.pool.ListAccounts(ctx)
 		if err == nil && len(accs) == 0 {
 			s.stateMu.Lock()
@@ -1021,7 +1260,10 @@ func (s *Service) provisionAndBootstrapLocked(
 	initialState := models.LLMStateStarting
 	stepEn := fmt.Sprintf("Allocating %s GPU from pool (%s)...", preferredGPU, strategy)
 	stepZh := fmt.Sprintf("正在从算力池分配 %s 显卡（策略：%s）...", preferredGPU, friendlyStrategyZh(strategy))
-	if isFailover {
+	if reserved != nil {
+		stepEn = fmt.Sprintf("Starting on existing GPU session %s...", reserved.session.ID)
+		stepZh = fmt.Sprintf("正在连接已有 GPU 实例 %s...", reserved.session.ID)
+	} else if isFailover {
 		initialState = models.LLMStateFailover
 		stepEn = "Active session interrupted — failing over to next healthy GPU account..."
 		stepZh = "检测到原账号时长耗尽或掉线，正在自动无感切换至下一健康账号..."
@@ -1047,6 +1289,13 @@ func (s *Service) provisionAndBootstrapLocked(
 	s.preferredGPU = preferredGPU
 	s.explicitGPU = explicitGPU
 	s.pinnedAccountID = strings.TrimSpace(accountID)
+	s.allocPrefs = llmAllocPrefs{
+		provider:              prefs.provider,
+		gpuCount:              prefs.gpuCount,
+		gpuIndices:            append([]int(nil), prefs.gpuIndices...),
+		maxPriceUSDHr:         prefs.maxPriceUSDHr,
+		allowExternalFallback: prefs.allowExternalFallback,
+	}
 	startSnap := cloneGatewayStatus(s.status)
 	s.stateMu.Unlock()
 	s.publishStatus(startSnap)
@@ -1061,16 +1310,21 @@ func (s *Service) provisionAndBootstrapLocked(
 		fallbackChain = buildGPUFallbackChain(preferredGPU, spec.MinVRAMGB)
 	}
 	allocReq := models.SessionAllocRequest{
-		Name:               "llmgw-" + safeSessionSlug(spec.ID),
-		Accelerator:        preferredGPU,
-		HighMem:            spec.MinVRAMGB >= 22,
-		RequireLargeVRAM:   spec.MinVRAMGB >= 40,
-		Strategy:           strategy,
-		AccountSelector:    accountSelector,
-		ExcludedAccountIDs: excludedAccountIDs,
-		AutoFallback:       !explicitGPU,
-		FallbackChain:      fallbackChain,
-		CallerName:         "llmgw",
+		Name:                  "llmgw-" + safeSessionSlug(spec.ID),
+		Accelerator:           preferredGPU,
+		HighMem:               spec.MinVRAMGB >= 22,
+		RequireLargeVRAM:      spec.MinVRAMGB >= 40,
+		Strategy:              strategy,
+		AccountSelector:       accountSelector,
+		ExcludedAccountIDs:    excludedAccountIDs,
+		AutoFallback:          !explicitGPU,
+		FallbackChain:         fallbackChain,
+		CallerName:            "llmgw",
+		Provider:              prefs.provider,
+		GPUCount:              prefs.gpuCount,
+		GPUIndices:            append([]int(nil), prefs.gpuIndices...),
+		MaxPriceUSDHr:         prefs.maxPriceUSDHr,
+		AllowExternalFallback: prefs.allowExternalFallback,
 		OnProgress: func(stepEn, stepZh string) {
 			s.stateMu.Lock()
 			if s.status.State == models.LLMStateStarting || s.status.State == models.LLMStateFailover {
@@ -1086,11 +1340,38 @@ func (s *Service) provisionAndBootstrapLocked(
 		},
 	}
 
-	sess, err := s.rt.CreateSession(ctx, allocReq)
-	if err != nil && isFailover && len(excludedAccountIDs) > 0 && ctx.Err() == nil {
-		// Single-account pool resilience: if no other account exists, allow re-provisioning on the same account.
-		allocReq.ExcludedAccountIDs = nil
+	var sess *models.RuntimeSession
+	var err error
+	reusedSession := false
+	var attachment runtime.AttachSessionResult
+	if reserved != nil {
+		sess, reusedSession, attachment = reserved.session, reserved.reused, reserved.attachment
+	} else {
 		sess, err = s.rt.CreateSession(ctx, allocReq)
+		if err != nil && isFailover && len(excludedAccountIDs) > 0 && ctx.Err() == nil {
+			// Single-account pool resilience: if no other account exists, allow re-provisioning on the same account.
+			allocReq.ExcludedAccountIDs = nil
+			sess, err = s.rt.CreateSession(ctx, allocReq)
+		}
+		if err != nil && ctx.Err() == nil && prefs.allowExternalFallback && (prefs.provider == "" || prefs.provider == models.ProviderColab) && isTransientLLMShortageErr(err) {
+			for _, extProv := range s.resolveExternalFallbackProviders(ctx) {
+				if ctx.Err() != nil {
+					break
+				}
+				fbReq := allocReq
+				fbReq.Provider = extProv
+				fbReq.AccountSelector = ""
+				fbReq.AllowExternalFallback = false
+				if fbSess, fbErr := s.rt.CreateSession(ctx, fbReq); fbErr == nil && fbSess != nil {
+					sess = fbSess
+					err = nil
+					break
+				}
+			}
+		}
+	}
+	if err == nil && sess == nil {
+		err = models.ErrSessionNotFound
 	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -1119,6 +1400,13 @@ func (s *Service) provisionAndBootstrapLocked(
 		s.publishStatus(failSnap)
 		return nil, friendlyErr
 	}
+	if reserved == nil {
+		attachment = runtime.AttachSessionResult{LeaseID: sess.LeaseID, LeaseHolder: sess.LeaseHolder}
+	}
+	bootID := ""
+	if !s.cfg.DemoMode {
+		bootID = models.NewPrefixedID("boot_")
+	}
 
 	var acc *models.Account
 	if s.pool != nil && sess.AccountID != "" {
@@ -1128,6 +1416,8 @@ func (s *Service) provisionAndBootstrapLocked(
 	provider := models.ProviderColab
 	if acc != nil {
 		provider = acc.EffectiveProvider()
+	} else if strings.TrimSpace(string(sess.Provider)) != "" {
+		provider = models.NormalizeProviderType(string(sess.Provider))
 	}
 	freeTierActive := isSessionFreeTier(acc, sess, spec)
 
@@ -1139,26 +1429,42 @@ func (s *Service) provisionAndBootstrapLocked(
 	s.activeSpec = spec
 	s.status.State = pullState
 	s.status.SessionID = sess.ID
+	s.status.LeaseID, s.status.ReusedSession = attachment.LeaseID, reusedSession
+	s.attachment, s.bootID = attachment, bootID
+	s.launchOpID = models.NewPrefixedID("llmop_")
+	s.lastLeaseRenew = time.Time{}
 	s.status.AccountID = sess.AccountID
 	s.status.AccountLabel = accLabel
 	s.status.Provider = provider
 	s.status.AssignedGPU = sess.Accelerator
+	s.status.GPUIndices = append([]int(nil), sess.GPUIndices...)
+	s.status.HourlyCostUSD = sess.HourlyCostUSD
+	s.status.RemoteGPUName = sess.RemoteGPUName
 	s.status.FreeTierActive = freeTierActive
 	s.status.StatusStep = fmt.Sprintf("Bootstrapping %s (%s) on %s...", spec.DisplayName, spec.OllamaTag, sess.Accelerator)
 	s.status.StatusStepZh = fmt.Sprintf("正在 %s (%s) 上加载模型 %s...", accLabel, sess.Accelerator, spec.DisplayNameZh)
-	s.appendDeployLogLocked(fmt.Sprintf("已分配云端显卡：%s · %s（会话 %s）", sess.Accelerator, accLabel, sess.ID))
+	if reusedSession {
+		s.appendDeployLogLocked(fmt.Sprintf("⚡ 0 秒直连复用已有云端显卡：%s · %s（会话 %s）", sess.Accelerator, accLabel, sess.ID))
+	} else {
+		s.appendDeployLogLocked(fmt.Sprintf("已分配云端显卡：%s · %s（会话 %s）", sess.Accelerator, accLabel, sess.ID))
+	}
 	s.appendDeployLogLocked(s.status.StatusStepZh)
 	s.persistStateLocked()
 	pullSnap := cloneGatewayStatus(s.status)
 	s.stateMu.Unlock()
 	s.publishStatus(pullSnap)
 
-	liveMode, bootErr := s.bootstrapRemoteOllama(ctx, sess, spec)
+	liveMode, bootErr := s.bootstrapRemoteOllama(ctx, sess, spec, bootID, reusedSession)
+	bootErr = errors.Join(bootErr, ctx.Err())
 	if bootErr != nil {
 		redactedBoot := ScrubRawEmails(bootErr.Error())
 		s.stateMu.Lock()
 		s.appendDeployLogLocked("部署失败：" + redactedBoot)
-		s.appendDeployLogLocked(fmt.Sprintf("正在自动释放云端显卡（%s · %s）以避免继续计费...", sess.Accelerator, sess.ID))
+		if reusedSession {
+			s.appendDeployLogLocked(fmt.Sprintf("已安全保留你复用的云端显卡（%s · %s，未销毁），修正后可直接再次复用", sess.Accelerator, sess.ID))
+		} else {
+			s.appendDeployLogLocked(fmt.Sprintf("正在自动释放云端显卡（%s · %s）以避免继续计费...", sess.Accelerator, sess.ID))
+		}
 		rollingSnap := cloneGatewayStatus(s.status)
 		s.stateMu.Unlock()
 		s.publishStatus(rollingSnap)
@@ -1168,12 +1474,12 @@ func (s *Service) provisionAndBootstrapLocked(
 		if stopCtx.Err() != nil {
 			stopCtx, stopCancel = context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		}
-		stopErr := s.rt.StopSession(stopCtx, sess.ID)
+		stopErr := s.teardownGatewaySession(stopCtx, sess.ID, attachment, reusedSession, bootID, false)
 		if stopCancel != nil {
 			stopCancel()
 		}
 
-		if stopErr != nil && !isNotFoundError(stopErr) {
+		if stopErr != nil && !isNotFoundError(stopErr) && !errors.Is(stopErr, models.ErrSessionLeaseMismatch) {
 			redactedStop := ScrubRawEmails(stopErr.Error())
 			combinedErr := fmt.Sprintf(
 				"%s (rollback teardown of GPU session %s failed: %s — session ID retained so you can retry Stop to prevent idle billing)",
@@ -1188,6 +1494,7 @@ func (s *Service) provisionAndBootstrapLocked(
 			s.status.ErrorMessage = combinedErr
 			s.appendDeployLogLocked("自动释放显卡失败：" + redactedStop + "（已保留会话 ID，请点击停止按钮重试）")
 			s.liveOllama = false
+			s.persistStateLocked()
 			errSnap := cloneGatewayStatus(s.status)
 			s.stateMu.Unlock()
 			s.publishStatus(errSnap)
@@ -1197,16 +1504,26 @@ func (s *Service) provisionAndBootstrapLocked(
 		s.stateMu.Lock()
 		s.status.Running = false
 		s.status.State = models.LLMStateError
-		s.status.SessionID = ""
+		s.clearGatewayBindingLocked()
 		s.status.AccountID = ""
 		s.status.AccountLabel = ""
 		s.status.Provider = ""
 		s.status.AssignedGPU = ""
+		s.status.GPUIndices = nil
+		s.status.HourlyCostUSD = 0
+		s.status.RemoteGPUName = ""
 		s.status.FreeTierActive = false
-		s.status.StatusStep = "Engine bootstrap failed · cloud GPU automatically released (0 burn)"
-		s.status.StatusStepZh = "远程推理引擎启动失败 · 已自动释放云端显卡（当前 0 消耗）"
-		s.status.ErrorMessage = redactedBoot
-		s.appendDeployLogLocked("已自动释放云端显卡会话，当前 0 额度消耗")
+		if reusedSession {
+			s.status.StatusStep = "Engine bootstrap failed · reused GPU session preserved"
+			s.status.StatusStepZh = "远程推理引擎启动失败 · 已安全保留你复用的云端显卡（未销毁）"
+			s.status.ErrorMessage = redactedBoot
+			s.appendDeployLogLocked("已解除绑定并安全保留原云端显卡实例")
+		} else {
+			s.status.StatusStep = "Engine bootstrap failed · cloud GPU automatically released (0 burn)"
+			s.status.StatusStepZh = "远程推理引擎启动失败 · 已自动释放云端显卡（当前 0 消耗）"
+			s.status.ErrorMessage = redactedBoot
+			s.appendDeployLogLocked("已自动释放云端显卡会话，当前 0 额度消耗")
+		}
 		s.liveOllama = false
 		errSnap := cloneGatewayStatus(s.status)
 		s.stateMu.Unlock()
@@ -1230,6 +1547,9 @@ func (s *Service) provisionAndBootstrapLocked(
 	s.status.AccountLabel = accLabel
 	s.status.Provider = provider
 	s.status.AssignedGPU = sess.Accelerator
+	s.status.GPUIndices = append([]int(nil), sess.GPUIndices...)
+	s.status.HourlyCostUSD = sess.HourlyCostUSD
+	s.status.RemoteGPUName = sess.RemoteGPUName
 	s.status.FreeTierActive = freeTierActive
 	s.status.AutoFailover = autoFailover
 	s.status.IdleAutoStopMin = idleMin
@@ -1269,6 +1589,8 @@ func (s *Service) bootstrapRemoteOllama(
 	ctx context.Context,
 	sess *models.RuntimeSession,
 	spec models.LLMModelSpec,
+	bootID string,
+	reused bool,
 ) (bool, error) {
 	// Simulated inference is permitted STRICTLY ONLY when DemoMode == true!
 	if s.cfg.DemoMode {
@@ -1293,9 +1615,8 @@ func (s *Service) bootstrapRemoteOllama(
 		return false, nil
 	}
 
-	bootID := models.NewPrefixedID("boot_")
 	numParallel, numCtx := safeOllamaConcurrency(sess.Accelerator, spec)
-	script := buildOllamaBootstrapPythonWithID(spec.OllamaTag, bootID, numCtx, numParallel)
+	script := buildOllamaBootstrapPythonWithID(spec.OllamaTag, bootID, numCtx, numParallel, reused)
 	var (
 		res *models.KernelExecResult
 		err error
@@ -1342,6 +1663,16 @@ func (s *Service) bootstrapRemoteOllama(
 			errVal = "remote kernel returned error during Ollama bootstrap"
 		}
 		return false, errors.New(errVal)
+	}
+
+	if portIdx := strings.Index(res.Stdout, "COLABHIVE_LLM_PORT:"); portIdx >= 0 {
+		pRest := res.Stdout[portIdx+len("COLABHIVE_LLM_PORT:"):]
+		if nl := strings.IndexAny(pRest, "\r\n"); nl >= 0 {
+			pRest = pRest[:nl]
+		}
+		if chosenPort, pErr := strconv.Atoi(strings.TrimSpace(pRest)); pErr == nil && chosenPort > 0 && chosenPort <= 65535 {
+			s.setSessionOllamaPort(sess.ID, chosenPort)
+		}
 	}
 
 	if strings.Contains(res.Stdout, "COLABHIVE_LLM_LIVE:") {
@@ -1405,8 +1736,11 @@ else:
             if data.get("state") == "running":
                 data = {"state": "error", "error": "background Ollama installer exited unexpectedly"}
     try:
-        if os.path.exists("/tmp/colabhive_ollama.log"):
-            with open("/tmp/colabhive_ollama.log", "r", encoding="utf-8", errors="replace") as __lf:
+        __ollama_log = os.path.join(os.path.dirname(p), "ollama.log") if os.path.dirname(p) != "/tmp" else "/tmp/colabhive_ollama.log"
+        if not os.path.exists(__ollama_log) and os.path.exists("/tmp/colabhive_ollama.log"):
+            __ollama_log = "/tmp/colabhive_ollama.log"
+        if os.path.exists(__ollama_log):
+            with open(__ollama_log, "r", encoding="utf-8", errors="replace") as __lf:
                 __lf.seek(0, os.SEEK_END)
                 __sz = __lf.tell()
                 __lf.seek(max(0, __sz - 8192))
@@ -1465,9 +1799,13 @@ else:
 				Step          string   `json:"step"`
 				StepZh        string   `json:"step_zh"`
 				Error         string   `json:"error"`
+				OllamaPort    int      `json:"ollama_port,omitempty"`
 				OllamaLogTail []string `json:"ollama_log_tail,omitempty"`
 			}
 			if jErr := json.Unmarshal([]byte(strings.TrimSpace(line)), &st); jErr == nil {
+				if st.OllamaPort > 0 && st.OllamaPort <= 65535 {
+					s.setSessionOllamaPort(sessionID, st.OllamaPort)
+				}
 				var freshOllamaLines []string
 				for _, ol := range st.OllamaLogTail {
 					trimmed := strings.TrimSpace(ol)
@@ -1713,6 +2051,7 @@ func (s *Service) Chat(
 }
 
 func (s *Service) ensureReadyForChat(ctx context.Context, requestedModel string) (activeRuntimeSnap, error) {
+	s.renewGatewayLease(ctx)
 	trimmedModel := strings.TrimSpace(requestedModel)
 	var reqSpec models.LLMModelSpec
 	hasExplicitModel := trimmedModel != "" && !IsProprietaryClientModelAlias(trimmedModel)
@@ -1743,6 +2082,15 @@ func (s *Service) ensureReadyForChat(ctx context.Context, requestedModel string)
 			lifecycleGen: s.lifecycleGen,
 		}
 		s.stateMu.RUnlock()
+		if snap.status.LeaseID != "" {
+			sess, err := s.rt.GetSession(ctx, snap.sessionID)
+			if err != nil && !errors.Is(err, models.ErrSessionNotFound) {
+				return activeRuntimeSnap{}, err
+			}
+			if isLiveGatewayRuntimeSession(sess) && sess.LeaseID != snap.status.LeaseID {
+				return activeRuntimeSnap{}, models.ErrSessionLeaseMismatch
+			}
+		}
 		return snap, nil
 	}
 	s.stateMu.RUnlock()
@@ -1832,15 +2180,33 @@ func (s *Service) failoverFromDeadSession(ctx context.Context, deadSnap activeRu
 		hasCandidate = true
 	}
 	s.stateMu.RUnlock()
-	if hasCandidate && s.isSessionHealthy(ctx, reused.sessionID) {
-		return reused, nil
+	if hasCandidate {
+		current, err := s.rt.GetSession(opCtx, reused.sessionID)
+		if err != nil && !errors.Is(err, models.ErrSessionNotFound) {
+			return activeRuntimeSnap{}, err
+		}
+		if isLiveGatewayRuntimeSession(current) && (reused.status.LeaseID == "" || current.LeaseID == reused.status.LeaseID) {
+			return reused, nil
+		}
+		deadSnap = reused
+	} else if deadSnap.sessionID != "" && s.rt != nil {
+		if _, err := s.rt.GetSession(opCtx, deadSnap.sessionID); err != nil && !errors.Is(err, models.ErrSessionNotFound) {
+			return activeRuntimeSnap{}, err
+		}
 	}
 
 	if deadSnap.sessionID != "" {
 		s.closeOllamaTunnel(deadSnap.sessionID)
 		if s.rt != nil {
-			_ = s.rt.StopSession(ctx, deadSnap.sessionID)
+			stopErr := s.teardownCurrentBinding(opCtx, deadSnap.sessionID, false)
+			if stopErr != nil && !isNotFoundError(stopErr) && !errors.Is(stopErr, models.ErrSessionLeaseMismatch) {
+				return activeRuntimeSnap{}, stopErr
+			}
 		}
+		s.stateMu.Lock()
+		s.clearGatewayBindingLocked()
+		s.stateMu.Unlock()
+		s.clearPersistedState()
 	}
 
 	spec := deadSnap.spec
@@ -1863,6 +2229,13 @@ func (s *Service) failoverFromDeadSession(ctx context.Context, deadSnap activeRu
 	savedPreferredGPU := s.preferredGPU
 	savedExplicitGPU := s.explicitGPU
 	savedPinnedAccountID := s.pinnedAccountID
+	savedPrefs := llmAllocPrefs{
+		provider:              s.allocPrefs.provider,
+		gpuCount:              s.allocPrefs.gpuCount,
+		gpuIndices:            append([]int(nil), s.allocPrefs.gpuIndices...),
+		maxPriceUSDHr:         s.allocPrefs.maxPriceUSDHr,
+		allowExternalFallback: s.allocPrefs.allowExternalFallback,
+	}
 	s.stateMu.RUnlock()
 
 	preferredGPU := savedPreferredGPU
@@ -1886,11 +2259,13 @@ func (s *Service) failoverFromDeadSession(ctx context.Context, deadSnap activeRu
 		preferredGPU,
 		savedExplicitGPU,
 		savedPinnedAccountID,
+		savedPrefs,
 		deadSnap.status.AutoFailover,
 		deadSnap.status.IdleAutoStopMin,
 		excluded,
 		true,
 		deadSnap.status.AccountLabel,
+		nil,
 	); err != nil {
 		return activeRuntimeSnap{}, err
 	}
@@ -2002,11 +2377,15 @@ func (s *Service) shouldTriggerFailover(ctx context.Context, snap activeRuntimeS
 }
 
 func (s *Service) isSessionHealthy(ctx context.Context, sessionID string) bool {
+	return s.isSessionHealthyWithLease(ctx, sessionID, "")
+}
+
+func (s *Service) isSessionHealthyWithLease(ctx context.Context, sessionID, leaseID string) bool {
 	if s.rt == nil || strings.TrimSpace(sessionID) == "" {
 		return false
 	}
 	sess, err := s.rt.GetSession(ctx, sessionID)
-	if err != nil || sess == nil {
+	if err != nil || sess == nil || (leaseID != "" && sess.LeaseID != leaseID) {
 		return false
 	}
 	switch sess.Status {
@@ -2334,7 +2713,14 @@ func (s *Service) runLiveOllamaChat(
 			}
 		}
 
-		inferCode := buildOllamaInferPython(payloadB64, numCtx, numParallel)
+		s.stateMu.RLock()
+		bootID := s.bootID
+		current := s.lifecycleGen == snap.lifecycleGen && (s.status.SessionID == snap.sessionID || snap.status.LeaseID == "")
+		s.stateMu.RUnlock()
+		if !current {
+			return nil, false, ErrGatewayStopped
+		}
+		inferCode := buildOllamaInferPythonForBinding(payloadB64, numCtx, numParallel, s.effectiveOllamaPortForSession(snap.sessionID), bootID, snap.status.ReusedSession)
 		for attempt := 0; attempt < 2; attempt++ {
 			res, err = s.rt.ExecuteCode(execCtx, models.KernelExecRequest{
 				SessionID:               snap.sessionID,
@@ -2602,7 +2988,7 @@ func (s *Service) runSimulatedChat(
 
 func (s *Service) idleWatchdogLoop() {
 	defer s.bgWg.Done()
-	ticker := time.NewTicker(s.cfg.IdleCheckInterval)
+	ticker := time.NewTicker(min(s.cfg.IdleCheckInterval, 5*time.Minute))
 	defer ticker.Stop()
 
 	for {
@@ -2610,6 +2996,7 @@ func (s *Service) idleWatchdogLoop() {
 		case <-s.bgCtx.Done():
 			return
 		case <-ticker.C:
+			s.renewGatewayLease(s.bgCtx)
 			if s.inFlight.Load() > 0 {
 				continue
 			}
@@ -2642,6 +3029,7 @@ func (s *Service) idleWatchdogLoop() {
 						stopCtx,
 						fmt.Sprintf("Auto-stopped after %d min idle to save GPU quota", curMin),
 						fmt.Sprintf("已闲置满 %d 分钟，自动释放显卡为您节省免费额度", curMin),
+						false,
 					)
 					cancel()
 				}
@@ -2715,9 +3103,72 @@ func FormatAccountLabel(acc *models.Account, fallbackEmail string, accountID str
 	return "算力池显卡节点"
 }
 
+func (s *Service) resolveExternalFallbackProviders(ctx context.Context) []models.ProviderType {
+	canonicalOrder := []models.ProviderType{
+		models.ProviderSSH,
+	}
+	if s.pool == nil {
+		return canonicalOrder
+	}
+	accs, err := s.pool.ListAccounts(ctx)
+	if err != nil || len(accs) == 0 {
+		return canonicalOrder
+	}
+	present := make(map[models.ProviderType]bool, 1)
+	for _, a := range accs {
+		if a == nil || !a.Enabled {
+			continue
+		}
+		p := a.EffectiveProvider()
+		if p == models.ProviderSSH {
+			present[p] = true
+		}
+	}
+	if len(present) == 0 {
+		return nil
+	}
+	out := make([]models.ProviderType, 0, len(present))
+	for _, p := range canonicalOrder {
+		if present[p] {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func isTransientLLMShortageErr(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	for _, kw := range []string{
+		"http 503",
+		"http 412",
+		"http 429",
+		"max_concurrency",
+		"capacity",
+		"no eligible pooled account",
+		"cooldown",
+		"resource exhausted",
+		"temporarily unavailable",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 func friendlyAccountBadge(acc *models.Account) string {
 	if acc == nil {
 		return "Colab GPU"
+	}
+	switch acc.EffectiveProvider() {
+	case models.ProviderSSH:
+		if acc.ProviderMeta != nil && strings.TrimSpace(acc.ProviderMeta.RemoteVendor) != "" {
+			return strings.TrimSpace(acc.ProviderMeta.RemoteVendor)
+		}
+		return "SSH GPU"
 	}
 	switch acc.SubscriptionTier {
 	case models.TierFree:
@@ -2750,7 +3201,13 @@ func friendlyStrategyZh(st models.RoutingStrategy) string {
 }
 
 func isSessionFreeTier(acc *models.Account, sess *models.RuntimeSession, spec models.LLMModelSpec) bool {
+	if sess != nil && strings.TrimSpace(string(sess.Provider)) != "" && models.NormalizeProviderType(string(sess.Provider)) != models.ProviderColab {
+		return false
+	}
 	if acc != nil {
+		if acc.EffectiveProvider() != models.ProviderColab {
+			return false
+		}
 		if acc.SubscriptionTier == models.TierFree {
 			return true
 		}
@@ -3007,7 +3464,7 @@ func buildOllamaBootstrapPython(ollamaTag string) string {
 	return buildOllamaBootstrapPythonWithID(ollamaTag, "", 8192, 2)
 }
 
-func buildOllamaBootstrapPythonWithID(ollamaTag string, bootID string, numCtx int, numParallel int) string {
+func buildOllamaBootstrapPythonWithID(ollamaTag string, bootID string, numCtx int, numParallel int, isolated ...bool) string {
 	if numCtx <= 0 {
 		numCtx = 8192
 	}
@@ -3015,25 +3472,34 @@ func buildOllamaBootstrapPythonWithID(ollamaTag string, bootID string, numCtx in
 		numParallel = 1
 	}
 	tagB64 := base64.StdEncoding.EncodeToString([]byte(ollamaTag))
-	workerPy := fmt.Sprintf(`import base64, json, os, platform, shutil, subprocess, sys, time, urllib.request
+	workerPy := fmt.Sprintf(`import base64, json, os, platform, shutil, socket, subprocess, sys, time, urllib.request
 
 __ch_tag = base64.b64decode(%q).decode("utf-8")
 __ch_boot_id = %s
 __ch_num_ctx = %d
 __ch_num_parallel = %d
-__ch_status_path = "/tmp/ch_ollama_boot.json"
+__ch_wd = os.environ.get("COLABHIVE_WORK_DIR", "").strip()
+__ch_status_path = os.environ.get("COLABHIVE_OLLAMA_STATUS_PATH") or "/tmp/ch_ollama_boot.json"
+__ch_log_path = os.environ.get("COLABHIVE_OLLAMA_LOG_PATH") or "/tmp/colabhive_ollama.log"
+__ch_port_str = os.environ.get("COLABHIVE_OLLAMA_PORT", "").strip()
+__ch_port = int(__ch_port_str) if __ch_port_str.isdigit() and 0 < int(__ch_port_str) <= 65535 else 11434
+__ch_base_url = "http://127.0.0.1:" + str(__ch_port)
 __ch_pid = os.getpid()
 
 def __ch_write_status(state, step="", step_zh="", error=""):
     tmp = __ch_status_path + ".tmp"
-    payload = {"boot_id": __ch_boot_id, "state": state, "pid": __ch_pid, "step": step, "step_zh": step_zh, "error": error, "tag": __ch_tag}
+    payload = {"boot_id": __ch_boot_id, "state": state, "pid": __ch_pid, "step": step, "step_zh": step_zh, "error": error, "tag": __ch_tag, "ollama_port": __ch_port}
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, ensure_ascii=False)
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
     os.replace(tmp, __ch_status_path)
 
 def __ch_ollama_tags_ready():
     try:
-        with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=3) as r:
+        with urllib.request.urlopen("http://127.0.0.1:11434/api/tags".replace(":11434", ":" + str(__ch_port)), timeout=3) as r:
             if r.status != 200:
                 return False
             data = json.loads(r.read().decode("utf-8", errors="replace"))
@@ -3041,57 +3507,100 @@ def __ch_ollama_tags_ready():
     except Exception:
         return False
 
+def __ch_find_ollama_bin():
+    if __ch_wd:
+        for cand in (
+            os.path.join(__ch_wd, "ollama_bin", "bin", "ollama"),
+            os.path.join(__ch_wd, "bin", "ollama"),
+        ):
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+    return shutil.which("ollama") or ("/usr/local/bin/ollama" if os.path.exists("/usr/local/bin/ollama") else None)
+
 try:
     __ch_write_status("running", "Checking Ollama installation...", "正在检查云端 Ollama 推理环境...")
-    __ch_bin = shutil.which("ollama") or ("/usr/local/bin/ollama" if os.path.exists("/usr/local/bin/ollama") else None)
+    __ch_bin = __ch_find_ollama_bin()
     if not __ch_bin:
         if platform.system() != "Linux":
             raise RuntimeError("ollama binary not found and automatic install is only supported on Linux GPU VMs")
         __ch_write_status("running", "Installing Ollama engine on GPU VM...", "正在云端显卡安装 Ollama 推理引擎...")
-        __ch_inst = subprocess.run(
-            "(command -v zstd >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq zstd pciutils)) && curl -fsSL https://ollama.com/install.sh | sh",
-            shell=True,
-            check=False,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=300,
-        )
-        if __ch_inst.returncode != 0:
-            __ch_err = (__ch_inst.stdout or "").strip()
-            if len(__ch_err) > 400:
-                __ch_err = __ch_err[-400:]
-            raise RuntimeError("ollama install failed (exit " + str(__ch_inst.returncode) + "): " + (__ch_err or "unknown error"))
-        __ch_bin = shutil.which("ollama") or ("/usr/local/bin/ollama" if os.path.exists("/usr/local/bin/ollama") else None)
+        if __ch_wd:
+            # Multi-tenant / non-root SSH host: install portable Ollama tarball inside the session's
+            # work directory instead of mutating host /usr/local/bin or systemd via install.sh.
+            __arch = "arm64" if platform.machine().lower() in ("aarch64", "arm64") else "amd64"
+            __inst_dir = os.path.join(__ch_wd, "ollama_bin")
+            os.makedirs(__inst_dir, mode=0o700, exist_ok=True)
+            __tgz_url = "https://ollama.com/download/ollama-linux-" + __arch + ".tgz"
+            __ch_inst = subprocess.run(
+                ["/bin/sh", "-c", "curl -fsSL " + __tgz_url + " | tar -xz -C " + __inst_dir],
+                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=300,
+            )
+            if __ch_inst.returncode != 0:
+                __ch_err = (__ch_inst.stdout or "").strip()
+                if len(__ch_err) > 400:
+                    __ch_err = __ch_err[-400:]
+                raise RuntimeError("portable ollama install failed (exit " + str(__ch_inst.returncode) + "): " + (__ch_err or "unknown error"))
+        else:
+            __ch_inst = subprocess.run(
+                "(command -v zstd >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq zstd pciutils)) && curl -fsSL https://ollama.com/install.sh | sh",
+                shell=True,
+                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=300,
+            )
+            if __ch_inst.returncode != 0:
+                __ch_err = (__ch_inst.stdout or "").strip()
+                if len(__ch_err) > 400:
+                    __ch_err = __ch_err[-400:]
+                raise RuntimeError("ollama install failed (exit " + str(__ch_inst.returncode) + "): " + (__ch_err or "unknown error"))
+        __ch_bin = __ch_find_ollama_bin()
 
     if not __ch_bin:
         raise RuntimeError("ollama binary not found after install; verify remote VM permissions and network access")
 
+    __ch_env = dict(os.environ)
+    __ch_env["OLLAMA_HOST"] = "127.0.0.1:" + str(__ch_port)
+    __ch_env["OLLAMA_KEEP_ALIVE"] = "30m"
+    __ch_env["OLLAMA_CONTEXT_LENGTH"] = str(__ch_num_ctx)
+    __ch_env["OLLAMA_FLASH_ATTENTION"] = "1"
+    __ch_env["OLLAMA_KV_CACHE_TYPE"] = "q8_0"
+    __ch_env["OLLAMA_NUM_PARALLEL"] = str(__ch_num_parallel)
+    __ch_env["OLLAMA_MAX_LOADED_MODELS"] = "1"
+    if __ch_wd:
+        __models_dir = os.path.join(__ch_wd, "ollama_models")
+        os.makedirs(__models_dir, mode=0o700, exist_ok=True)
+        __ch_env["OLLAMA_MODELS"] = __models_dir
+
     if not __ch_ollama_tags_ready():
         __ch_write_status("running", "Starting local Ollama daemon...", "正在启动云端 Ollama 推理服务...")
-        __ch_env = dict(os.environ)
-        __ch_env["OLLAMA_HOST"] = "127.0.0.1:11434"
-        __ch_env["OLLAMA_KEEP_ALIVE"] = "30m"
-        __ch_env["OLLAMA_CONTEXT_LENGTH"] = str(__ch_num_ctx)
-        __ch_env["OLLAMA_FLASH_ATTENTION"] = "1"
-        __ch_env["OLLAMA_KV_CACHE_TYPE"] = "q8_0"
-        __ch_env["OLLAMA_NUM_PARALLEL"] = str(__ch_num_parallel)
-        __ch_env["OLLAMA_MAX_LOADED_MODELS"] = "1"
-        with open("/tmp/colabhive_ollama.log", "ab") as __ch_log:
-            subprocess.Popen([__ch_bin, "serve"], env=__ch_env, stdin=subprocess.DEVNULL, stdout=__ch_log, stderr=__ch_log, start_new_session=True)
+        with open(__ch_log_path, "ab") as __ch_log:
+            __ch_srv = subprocess.Popen([__ch_bin, "serve"], env=__ch_env, stdin=subprocess.DEVNULL, stdout=__ch_log, stderr=__ch_log, start_new_session=True)
+        if __ch_wd and getattr(__ch_srv, "pid", 0) > 0:
+            try:
+                os.makedirs(__ch_wd, mode=0o700, exist_ok=True)
+                with open(os.path.join(__ch_wd, "managed.pids"), "a", encoding="utf-8") as __mfh:
+                    __mfh.write(str(__ch_srv.pid) + "\n")
+            except Exception:
+                pass
         for _ in range(40):
             if __ch_ollama_tags_ready():
                 break
             time.sleep(0.5)
 
     if not __ch_ollama_tags_ready():
-        raise RuntimeError("ollama daemon failed readiness check at http://127.0.0.1:11434/api/tags")
+        raise RuntimeError("ollama daemon failed readiness check at " + __ch_base_url + "/api/tags")
 
     __ch_write_status("running", "Connecting to Hugging Face to pull " + __ch_tag + "...", "正在连接 Hugging Face 获取模型清单...")
     __ch_pull_via_http_ok = False
     try:
         __ch_pull_req = urllib.request.Request(
-            "http://127.0.0.1:11434/api/pull",
+            "http://127.0.0.1:11434/api/pull".replace(":11434", ":" + str(__ch_port)),
             data=json.dumps({"name": __ch_tag, "stream": True}).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
@@ -3157,7 +3666,7 @@ try:
 
     if not __ch_pull_via_http_ok:
         __ch_write_status("running", "Pulling GGUF weights (" + __ch_tag + ")...", "正在拉取 Hugging Face 无审查模型权重（首次约 30~90 秒）...")
-        __ch_pull = subprocess.run([__ch_bin, "pull", __ch_tag], shell=False, check=False, capture_output=True, text=True, timeout=900)
+        __ch_pull = subprocess.run([__ch_bin, "pull", __ch_tag], env=__ch_env, shell=False, check=False, capture_output=True, text=True, timeout=900)
         if __ch_pull.returncode != 0:
             __ch_perr = (__ch_pull.stderr or __ch_pull.stdout or ("exit " + str(__ch_pull.returncode))).strip()
             if len(__ch_perr) > 300:
@@ -3165,7 +3674,7 @@ try:
             raise RuntimeError("ollama pull failed: " + __ch_perr)
 
     if not __ch_ollama_tags_ready():
-        raise RuntimeError("ollama daemon failed post-pull readiness check at http://127.0.0.1:11434/api/tags")
+        raise RuntimeError("ollama daemon failed post-pull readiness check at " + __ch_base_url + "/api/tags")
 
     __ch_write_status("running", "Loading weights into GPU VRAM & warming CUDA kernels...", "正在将模型权重载入显存并预热 CUDA 内核（预热后首字约 1~2 秒）...")
     for __ch_warm_payload in (
@@ -3174,7 +3683,7 @@ try:
     ):
         try:
             __ch_wreq = urllib.request.Request(
-                "http://127.0.0.1:11434/api/chat",
+                "http://127.0.0.1:11434/api/chat".replace(":11434", ":" + str(__ch_port)),
                 data=json.dumps(__ch_warm_payload).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
                 method="POST",
@@ -3190,11 +3699,81 @@ except Exception as __exc:
     __ch_write_status("error", "Bootstrap failed", "模型加载失败", str(__exc))
 `, tagB64, strconv.Quote(bootID), numCtx, numParallel)
 
-	return fmt.Sprintf(`import json, os, subprocess, sys
+	isolate := "False"
+	if len(isolated) > 0 && isolated[0] {
+		isolate = "True"
+	}
+	return fmt.Sprintf(`import json, os, socket, subprocess, sys
 __worker = %s
 __boot_id = %s
-__worker_path = "/tmp/ch_ollama_boot.py"
-__status_path = "/tmp/ch_ollama_boot.json"
+__isolated = %s
+__ch_wd = os.environ.get("COLABHIVE_WORK_DIR", "").strip()
+__child_env = dict(os.environ)
+__child_env["COLABHIVE_LLM_BOOT_ID"] = __boot_id
+__chosen_port = 11434
+if __ch_wd:
+    __ollama_dir = os.path.join(__ch_wd, "ollama")
+    os.makedirs(__ollama_dir, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(__ollama_dir, 0o700)
+    except OSError:
+        pass
+    __worker_path = os.path.join(__ollama_dir, "boot.py")
+    __status_path = os.path.join(__ollama_dir, "boot.json")
+    __boot_log_path = os.path.join(__ollama_dir, "boot.log")
+    __ollama_log_path = os.path.join(__ollama_dir, "ollama.log")
+    __port_file = os.path.join(__ollama_dir, "port")
+    if os.path.exists(__port_file):
+        try:
+            __saved_p = int(open(__port_file, "r", encoding="utf-8").read().strip() or "0")
+            if 0 < __saved_p <= 65535:
+                __chosen_port = __saved_p
+        except Exception:
+            pass
+    if __isolated or (__chosen_port == 11434 and not os.path.exists(__port_file)):
+        # On shared multi-GPU SSH hosts, check whether 11434 is already bound by a host daemon
+        # or sibling session; if occupied, pick a dedicated loopback port for this session.
+        __busy = False
+        __ps = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            __ps.settimeout(0.3)
+            if __ps.connect_ex(("127.0.0.1", 11434)) == 0:
+                __busy = True
+        except Exception:
+            pass
+        finally:
+            __ps.close()
+        if __busy or __isolated:
+            __ep = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                __ep.bind(("127.0.0.1", 0))
+                __chosen_port = int(__ep.getsockname()[1])
+            finally:
+                __ep.close()
+    try:
+        with open(__port_file, "w", encoding="utf-8") as __pfh:
+            __pfh.write(str(__chosen_port) + "\n")
+        os.chmod(__port_file, 0o600)
+    except OSError:
+        pass
+    __child_env["COLABHIVE_OLLAMA_STATUS_PATH"] = __status_path
+    __child_env["COLABHIVE_OLLAMA_LOG_PATH"] = __ollama_log_path
+    __child_env["COLABHIVE_OLLAMA_PORT"] = str(__chosen_port)
+    sys.stdout.write("COLABHIVE_LLM_PORT:" + str(__chosen_port) + "\n")
+else:
+    __worker_path = "/tmp/ch_ollama_boot.py"
+    __status_path = "/tmp/ch_ollama_boot.json"
+    __boot_log_path = "/tmp/ch_ollama_boot.log"
+    if __isolated:
+        __ep = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            __ep.bind(("127.0.0.1", 0))
+            __chosen_port = int(__ep.getsockname()[1])
+        finally:
+            __ep.close()
+        __child_env["COLABHIVE_OLLAMA_PORT"] = str(__chosen_port)
+        sys.stdout.write("COLABHIVE_LLM_PORT:" + str(__chosen_port) + "\n")
+
 __already_started = False
 if __boot_id and os.path.exists(__status_path):
     try:
@@ -3212,14 +3791,19 @@ if not __already_started:
             pass
     with open(__worker_path, "w", encoding="utf-8") as __fh:
         __fh.write(__worker)
+    try:
+        os.chmod(__worker_path, 0o600)
+    except OSError:
+        pass
     __spawner = subprocess.Popen(
         [
             sys.executable,
             "-c",
-            "import os, subprocess, sys\nwith open('/tmp/ch_ollama_boot.log', 'ab') as lf:\n    p = subprocess.Popen([sys.executable, sys.argv[1]], env=dict(os.environ), stdin=subprocess.DEVNULL, stdout=lf, stderr=lf, start_new_session=True)\n    print(p.pid)\n",
+            "import os, subprocess, sys\nwith open(sys.argv[2], 'ab') as lf:\n    p = subprocess.Popen([sys.executable, sys.argv[1]], env=dict(os.environ), stdin=subprocess.DEVNULL, stdout=lf, stderr=lf, start_new_session=True)\n    print(p.pid)\n",
             __worker_path,
+            __boot_log_path,
         ],
-        env=dict(os.environ),
+        env=__child_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -3227,31 +3811,64 @@ if not __already_started:
     )
     __out, _ = __spawner.communicate(timeout=15)
     __pid = int((__out or "0").strip().splitlines()[-1] or "0") if (__out or "").strip() else 0
+    if __ch_wd and __pid > 0:
+        try:
+            os.makedirs(__ch_wd, mode=0o700, exist_ok=True)
+            with open(os.path.join(__ch_wd, "managed.pids"), "a", encoding="utf-8") as __mfh:
+                __mfh.write(str(__pid) + "\n")
+        except Exception:
+            pass
     try:
         with open(__status_path, "x", encoding="utf-8") as __sfh:
-            json.dump({"boot_id": __boot_id, "state": "running", "pid": __pid, "step": "Installing Ollama & pulling weights...", "step_zh": "正在后台安装 Ollama 并拉取模型权重..."}, __sfh, ensure_ascii=False)
+            json.dump({"boot_id": __boot_id, "state": "running", "pid": __pid, "ollama_port": __chosen_port, "step": "Installing Ollama & pulling weights...", "step_zh": "正在后台安装 Ollama 并拉取模型权重..."}, __sfh, ensure_ascii=False)
+        os.chmod(__status_path, 0o600)
     except FileExistsError:
         pass
 sys.stdout.write("COLABHIVE_LLM_BG:" + __status_path + "\n")
-`, strconv.Quote(workerPy), strconv.Quote(bootID))
+`, strconv.Quote(workerPy), strconv.Quote(bootID), isolate)
 }
 
 func buildOllamaInferPython(payloadB64 string, numCtx int, numParallel int) string {
+	return buildOllamaInferPythonForBinding(payloadB64, numCtx, numParallel, 11434, "", false)
+}
+
+func buildOllamaInferPythonForBinding(payloadB64 string, numCtx, numParallel, port int, bootID string, borrowed bool) string {
 	if numCtx <= 0 {
 		numCtx = 8192
 	}
 	if numParallel <= 0 {
 		numParallel = 1
 	}
+	borrowedFlag := "False"
+	if borrowed {
+		borrowedFlag = "True"
+	}
 	return fmt.Sprintf(`import base64, json, os, shutil, subprocess, sys, time, urllib.error, urllib.request
 
 __ch_req_bytes = base64.b64decode(%q)
 __ch_num_ctx = %d
 __ch_num_parallel = %d
+__ch_wd = os.environ.get("COLABHIVE_WORK_DIR", "").strip()
+__ch_port = %d
+__ch_boot_id = %q
+__ch_borrowed = %s
+__ch_log_path = "/tmp/colabhive_ollama.log"
+if __ch_wd:
+    __ch_log_path = os.path.join(__ch_wd, "ollama", "ollama.log")
+    os.makedirs(os.path.dirname(__ch_log_path), mode=0o700, exist_ok=True)
+    __pf = os.path.join(__ch_wd, "ollama", "port")
+    if os.path.exists(__pf):
+        try:
+            __pv = int(open(__pf, "r", encoding="utf-8").read().strip() or "0")
+            if 0 < __pv <= 65535:
+                __ch_port = __pv
+        except Exception:
+            pass
+__ch_base_url = "http://127.0.0.1:" + str(__ch_port)
 
 def __ch_open_chat():
     __ch_req = urllib.request.Request(
-        "http://127.0.0.1:11434/api/chat",
+        "http://127.0.0.1:11434/api/chat".replace(":11434", ":" + str(__ch_port)),
         data=__ch_req_bytes,
         headers={"Content-Type": "application/json"},
         method="POST",
@@ -3278,22 +3895,41 @@ try:
 except urllib.error.HTTPError as __he:
     __ch_handle_http_err(__he)
 except urllib.error.URLError:
-    __ch_bin = shutil.which("ollama") or ("/usr/local/bin/ollama" if os.path.exists("/usr/local/bin/ollama") else None)
+    if __ch_borrowed:
+        raise
+    __ch_bin = None
+    if __ch_wd:
+        for __cand in (os.path.join(__ch_wd, "ollama_bin", "bin", "ollama"), os.path.join(__ch_wd, "bin", "ollama")):
+            if os.path.isfile(__cand) and os.access(__cand, os.X_OK):
+                __ch_bin = __cand
+                break
+    if not __ch_bin:
+        __ch_bin = shutil.which("ollama") or ("/usr/local/bin/ollama" if os.path.exists("/usr/local/bin/ollama") else None)
     if __ch_bin:
         __ch_env = dict(os.environ)
-        __ch_env["OLLAMA_HOST"] = "127.0.0.1:11434"
+        __ch_env["COLABHIVE_LLM_BOOT_ID"] = __ch_boot_id
+        __ch_env["OLLAMA_HOST"] = "127.0.0.1:" + str(__ch_port)
         __ch_env["OLLAMA_KEEP_ALIVE"] = "30m"
         __ch_env["OLLAMA_CONTEXT_LENGTH"] = str(__ch_num_ctx)
         __ch_env["OLLAMA_FLASH_ATTENTION"] = "1"
         __ch_env["OLLAMA_KV_CACHE_TYPE"] = "q8_0"
         __ch_env["OLLAMA_NUM_PARALLEL"] = str(__ch_num_parallel)
         __ch_env["OLLAMA_MAX_LOADED_MODELS"] = "1"
-        with open("/tmp/colabhive_ollama.log", "ab") as __ch_log:
-            subprocess.Popen([__ch_bin, "serve"], env=__ch_env, stdin=subprocess.DEVNULL, stdout=__ch_log, stderr=__ch_log, start_new_session=True)
+        if __ch_wd:
+            __ch_env["OLLAMA_MODELS"] = os.path.join(__ch_wd, "ollama_models")
+        with open(__ch_log_path, "ab") as __ch_log:
+            __ch_srv = subprocess.Popen([__ch_bin, "serve"], env=__ch_env, stdin=subprocess.DEVNULL, stdout=__ch_log, stderr=__ch_log, start_new_session=True)
+        if __ch_wd and getattr(__ch_srv, "pid", 0) > 0:
+            try:
+                os.makedirs(__ch_wd, mode=0o700, exist_ok=True)
+                with open(os.path.join(__ch_wd, "managed.pids"), "a", encoding="utf-8") as __mfh:
+                    __mfh.write(str(__ch_srv.pid) + "\n")
+            except Exception:
+                pass
         for _ in range(20):
             time.sleep(0.4)
             try:
-                with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=2) as __r:
+                with urllib.request.urlopen(__ch_base_url + "/api/tags", timeout=2) as __r:
                     if __r.status == 200:
                         break
             except Exception:
@@ -3321,7 +3957,7 @@ with __ch_stream as __ch_resp:
 
 if not __ch_done:
     raise RuntimeError("ollama NDJSON stream terminated before done=true")
-`, payloadB64, numCtx, numParallel)
+`, payloadB64, numCtx, numParallel, port, bootID, borrowedFlag)
 }
 
 func synthesizeContextualReply(

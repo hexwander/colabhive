@@ -101,7 +101,14 @@ func (c *daemonHTTPClient) doJSON(ctx context.Context, method string, path strin
 	}
 	defer resp.Body.Close()
 
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	const maxCLIRespBytes = 64 << 20
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxCLIRespBytes+1))
+	if readErr != nil {
+		return resp.StatusCode, fmt.Errorf("read response from ColabHive daemon: %w", readErr)
+	}
+	if len(raw) > maxCLIRespBytes {
+		return resp.StatusCode, fmt.Errorf("response from ColabHive daemon exceeded %d MiB limit", maxCLIRespBytes>>20)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var errObj struct {
 			Error   string `json:"error"`
@@ -111,7 +118,10 @@ func (c *daemonHTTPClient) doJSON(ctx context.Context, method string, path strin
 		msg := firstVal(errObj.Error, errObj.Message, strings.TrimSpace(string(raw)), resp.Status)
 		return resp.StatusCode, fmt.Errorf("HTTP %d: %s", resp.StatusCode, msg)
 	}
-	if respDst != nil && len(bytes.TrimSpace(raw)) > 0 {
+	if respDst != nil {
+		if len(bytes.TrimSpace(raw)) == 0 {
+			return resp.StatusCode, fmt.Errorf("HTTP %d: unexpected empty JSON response body", resp.StatusCode)
+		}
 		if err := json.Unmarshal(raw, respDst); err != nil {
 			return resp.StatusCode, err
 		}

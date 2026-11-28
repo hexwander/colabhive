@@ -63,6 +63,34 @@ export function formatFriendlyAppError(rawInput: unknown, zh: boolean): Friendly
     };
   }
 
+  // 1b. Session reuse conflict / cleanup pending / lease ownership errors (never offer waitlist retry)
+  if (
+    low.includes('session_cleanup_pending') ||
+    low.includes('cleanup_pending') ||
+    low.includes('session_busy') ||
+    low.includes('session_lease_changed') ||
+    low.includes('cannot be reused') ||
+    low.includes('already bound') ||
+    low.includes('exclusively locked')
+  ) {
+    return {
+      title: zh ? '目标显卡当前不可复用' : 'Target GPU Session Unavailable for Reuse',
+      summary: low.includes('cleanup_pending')
+        ? zh
+          ? '该显卡正在完成上一次任务的进程清理，清理完成前暂不可重新挂载。'
+          : 'This GPU session is finishing cleanup from a previous workload and cannot be attached yet.'
+        : zh
+          ? '所选显卡当前正忙、已停止或租约归属已变化，为避免冲突已拒绝复用（未误开新卡）。'
+          : 'The selected GPU session is busy, stopped, or owned by another lease. Attach was safely rejected without allocating a new GPU.',
+      suggestion: zh
+        ? '请点击刷新显卡列表查看最新状态，或手动点击「改用新卡重新分配」申请新显卡。'
+        : 'Refresh live sessions to check status, or explicitly click "Switch to new GPU" to allocate a fresh card.',
+      canQueueRetry: false,
+      gpu,
+      raw,
+    };
+  }
+
   // 2. Waitlist timed out after polite retries
   if (low.includes('gpu waitlist timed out')) {
     return {

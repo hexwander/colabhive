@@ -29,7 +29,24 @@ import type {
   SavingsReceiptStats,
 } from '../types';
 import { APIError, UNAUTHORIZED_EVENT, getStoredAdminToken } from './api';
-import { isDemoSiteMode } from './demoSiteAdapter';
+import {
+  attachDemoSessionForReuse,
+  detachDemoSessionFromReuse,
+  getDemoSnapshot,
+  isDemoSiteMode,
+} from './demoSiteAdapter';
+import { getAccountProvider } from './providers';
+
+export interface StopAppOptions {
+  force?: boolean;
+  releaseGpu?: boolean;
+  launchOpId?: string;
+}
+
+export interface StopLLMOptions {
+  releaseGpu?: boolean;
+  sessionId?: string;
+}
 
 // ============================================================================
 // Chat Streaming Types
@@ -732,11 +749,18 @@ const demoState: DemoV11State = {
 };
 
 function buildDemoSavingsReceipt(): SavingsReceiptStats {
+  const snap = getDemoSnapshot();
+  const provSet = new Set<string>();
+  for (const a of snap.accounts) {
+    const p = getAccountProvider(a);
+    if (p === 'ssh') provSet.add('SSH GPU');
+    else provSet.add('Google Colab');
+  }
   return {
     generated_at: nowIso(),
     pool_title: 'ColabHive 私人聚合算力池',
-    total_accounts: 4,
-    providers_connected: ['Google Colab'],
+    total_accounts: snap.accounts.length || 5,
+    providers_connected: provSet.size > 0 ? Array.from(provSet) : ['Google Colab', 'SSH GPU'],
     total_gpu_hours: 186.5,
     free_gpu_hours_harvested: 92.4,
     g4_equivalent_hours: 64.8,
@@ -1218,10 +1242,10 @@ export const v11Api = {
     return list;
   },
 
-  getLLMStatus: async (): Promise<LLMGatewayStatus> => {
+  getLLMStatus: async (signal?: AbortSignal): Promise<LLMGatewayStatus> => {
     const status = await v11Request<LLMGatewayStatus>(
       '/api/v1/llm/status',
-      {},
+      { signal },
       () => {
         const zh = isZhDemoLocale();
         const spec = DEMO_LLM_CATALOG.find((m) => m.id === demoState.llmStatus.active_model_id);
@@ -1265,34 +1289,108 @@ export const v11Api = {
       async () => {
         const spec = resolveLLMModelSpec(parsed.modelId);
         registerDemoCustomModel(spec);
-        const gpu = normalizedReq.preferred_gpu ?? spec.recommended_gpu;
-        const isFree = spec.free_tier_ready && (gpu === 'T4' || gpu === 'CPU');
-        const chosenAccountId = normalizedReq.account_id?.trim() || (isFree ? 'acc_free_04' : 'acc_ultra_01');
-        const chosenAccountLabel = normalizedReq.account_id?.trim()
-          ? `指定 Colab 账号 (${normalizedReq.account_id.trim()})`
-          : isFree
-            ? 'Free-T4-Standby (Colab 免费卡 T4)'
-            : `AI-Ultra-01 (Colab ${gpu})`;
+        const snap = getDemoSnapshot();
+        const requestedSid = normalizedReq.session_id?.trim();
+        if (requestedSid) {
+          const attached = attachDemoSessionForReuse(requestedSid, 'llmgw', `LLM ${spec.id}`);
+          if (!attached) {
+            throw new APIError(
+              `Session ${requestedSid} is unavailable or cannot be reused right now`,
+              409,
+            );
+          }
+          const matchedAcc = snap.accounts.find((a) => a.id === attached.account_id);
+          const resolvedProvider = attached.provider ?? (matchedAcc ? getAccountProvider(matchedAcc) : 'colab');
+          const gpu = attached.accelerator;
+          const isFree = resolvedProvider === 'colab' && (gpu === 'T4' || gpu === 'CPU');
+          const chosenAccountLabel = matchedAcc
+            ? `${matchedAcc.alias || matchedAcc.display_name || matchedAcc.email} (${resolvedProvider.toUpperCase()} ${gpu})`
+            : `${attached.account_email} (${resolvedProvider.toUpperCase()} ${gpu})`;
+          demoState.llmStatus = {
+            ...demoState.llmStatus,
+            running: true,
+            state: 'ready',
+            status_step: `0s Reused ${attached.name || attached.id} (${gpu}) · Serving ${spec.display_name}`,
+            status_step_zh: `已 0 秒复用 ${attached.name || attached.id} (${gpu}) · ${spec.display_name_zh} 就绪`,
+            active_model_id: spec.id,
+            active_model_name: isZhDemoLocale() ? spec.display_name_zh : spec.display_name,
+            engine: normalizedReq.engine ?? spec.default_engine,
+            strategy: normalizedReq.strategy ?? 'waste-zero',
+            session_id: attached.id,
+            lease_id: attached.lease_id,
+            reused_session: true,
+            account_id: attached.account_id,
+            account_label: chosenAccountLabel,
+            provider: resolvedProvider,
+            assigned_gpu: gpu,
+            gpu_indices: attached.gpu_indices,
+            hourly_cost_usd: attached.hourly_cost_usd,
+            free_tier_active: isFree,
+            auto_failover: normalizedReq.auto_failover ?? true,
+            idle_auto_stop_min:
+              normalizedReq.idle_auto_stop_min ?? demoState.llmStatus.idle_auto_stop_min ?? 30,
+            avg_tokens_per_sec: resolvedProvider === 'ssh' ? 74.2 : isFree ? 51.2 : 58.6,
+            started_at: nowIso(),
+            last_active_at: nowIso(),
+            error_message: undefined,
+          };
+          notifyV11StateChanged();
+          return { ...demoState.llmStatus };
+        }
+        const pickedAcc = normalizedReq.account_id?.trim()
+          ? snap.accounts.find((a) => a.id === normalizedReq.account_id?.trim())
+          : normalizedReq.provider
+            ? snap.accounts.find((a) => getAccountProvider(a) === normalizedReq.provider)
+            : undefined;
+        const resolvedProvider = pickedAcc
+          ? getAccountProvider(pickedAcc)
+          : normalizedReq.provider ?? 'colab';
+        const gpu =
+          normalizedReq.preferred_gpu ??
+          (resolvedProvider === 'ssh'
+            ? pickedAcc?.provider_meta?.gpu_slots?.[0]?.tier ?? 'A100'
+            : spec.recommended_gpu);
+        const isFree =
+          resolvedProvider === 'colab' && spec.free_tier_ready && (gpu === 'T4' || gpu === 'CPU');
+        const chosenAccountId =
+          pickedAcc?.id ||
+          normalizedReq.account_id?.trim() ||
+          (isFree ? 'acc_free_04' : 'acc_ultra_01');
+        const gpuIndicesLabel =
+          normalizedReq.gpu_indices && normalizedReq.gpu_indices.length > 0
+            ? ` [GPU #${normalizedReq.gpu_indices.join(',#')}]`
+            : '';
+        const chosenAccountLabel = pickedAcc
+          ? `${pickedAcc.alias || pickedAcc.display_name || pickedAcc.email} (${resolvedProvider.toUpperCase()} ${gpu}${gpuIndicesLabel})`
+          : normalizedReq.account_id?.trim()
+            ? `Target Node (${normalizedReq.account_id.trim()})`
+            : isFree
+              ? 'Free-T4-Standby (Colab T4)'
+              : `AI-Ultra-01 (Colab ${gpu})`;
         demoState.llmStatus = {
           ...demoState.llmStatus,
           running: true,
           state: 'ready',
-          status_step: `Running ${spec.display_name} on ${gpu}`,
-          status_step_zh: `已在 Colab ${gpu} 加载 ${spec.display_name_zh} · 随时可聊`,
+          status_step: `Running ${spec.display_name} on ${resolvedProvider.toUpperCase()} ${gpu}${gpuIndicesLabel}`,
+          status_step_zh: `已在 ${resolvedProvider.toUpperCase()} ${gpu}${gpuIndicesLabel} 加载 ${spec.display_name_zh} · 随时可聊`,
           active_model_id: spec.id,
-          active_model_name: spec.display_name_zh,
+          active_model_name: isZhDemoLocale() ? spec.display_name_zh : spec.display_name,
           engine: normalizedReq.engine ?? spec.default_engine,
           strategy: normalizedReq.strategy ?? (isFree ? 'free-first' : 'waste-zero'),
-          session_id: isFree ? 'sess-free-colab-01' : 'sess-colab-gpu-01',
+          session_id: isFree ? 'sess-free-colab-01' : `sess-${resolvedProvider}-${gpu.toLowerCase()}-01`,
+          reused_session: false,
+          lease_id: undefined,
           account_id: chosenAccountId,
           account_label: chosenAccountLabel,
-          provider: 'colab',
+          provider: resolvedProvider,
           assigned_gpu: gpu,
+          gpu_indices: normalizedReq.gpu_indices,
+          hourly_cost_usd: undefined,
           free_tier_active: isFree,
           auto_failover: normalizedReq.auto_failover ?? true,
           idle_auto_stop_min:
             normalizedReq.idle_auto_stop_min ?? demoState.llmStatus.idle_auto_stop_min ?? 30,
-          avg_tokens_per_sec: isFree ? 51.2 : 44.8,
+          avg_tokens_per_sec: resolvedProvider === 'ssh' ? 74.2 : isFree ? 51.2 : 44.8,
           started_at: nowIso(),
           last_active_at: nowIso(),
           error_message: undefined,
@@ -1304,17 +1402,39 @@ export const v11Api = {
     );
   },
 
-  stopLLM: async (): Promise<LLMGatewayStatus> => {
+  stopLLM: async (options?: StopLLMOptions): Promise<LLMGatewayStatus> => {
+    const params = new URLSearchParams();
+    if (options?.releaseGpu !== undefined) {
+      params.set('release_gpu', options.releaseGpu ? 'true' : 'false');
+    }
+    if (options?.sessionId && options.sessionId.trim()) {
+      params.set('session_id', options.sessionId.trim());
+    }
+    const qs = params.toString();
     return v11Request<LLMGatewayStatus>(
-      '/api/v1/llm/stop',
+      `/api/v1/llm/stop${qs ? `?${qs}` : ''}`,
       { method: 'POST' },
       async () => {
+        const wasReused = Boolean(demoState.llmStatus.reused_session);
+        const prevSessionId = demoState.llmStatus.session_id;
+        if (wasReused && prevSessionId) {
+          detachDemoSessionFromReuse(prevSessionId, Boolean(options?.releaseGpu));
+        }
         demoState.llmStatus = {
           ...demoState.llmStatus,
           running: false,
           state: 'stopped',
-          status_step: 'Stopped · Burning 0 GPU quota',
-          status_step_zh: '已停止释放显卡 · 当前 0 额度消耗',
+          session_id: undefined,
+          lease_id: undefined,
+          reused_session: false,
+          status_step:
+            wasReused && !options?.releaseGpu
+              ? 'Stopped · Borrowed GPU kept warm for Workbench'
+              : 'Stopped · Burning 0 GPU quota',
+          status_step_zh:
+            wasReused && !options?.releaseGpu
+              ? '已停止推理服务 · 复用显卡已安全保留'
+              : '已停止释放显卡 · 当前 0 额度消耗',
         };
         notifyV11StateChanged();
         return { ...demoState.llmStatus };
@@ -2174,19 +2294,56 @@ export const v11Api = {
         }
 
         const matchedModel = tpl.model_options?.find((m) => m.id === req.selected_model_id);
+        const snap = getDemoSnapshot();
+        const requestedSid = req.session_id?.trim();
+        const attachedSession = requestedSid
+          ? attachDemoSessionForReuse(requestedSid, `appstore:${tpl.id}`, tpl.name)
+          : null;
+        if (requestedSid && !attachedSession) {
+          throw new APIError(
+            `Session ${requestedSid} is unavailable or cannot be reused right now`,
+            409,
+          );
+        }
+        const pickedAcc = attachedSession
+          ? snap.accounts.find((a) => a.id === attachedSession.account_id)
+          : req.account_id?.trim()
+            ? snap.accounts.find((a) => a.id === req.account_id?.trim())
+            : req.provider
+              ? snap.accounts.find((a) => getAccountProvider(a) === req.provider)
+              : undefined;
+        const resolvedProvider = attachedSession?.provider
+          ? attachedSession.provider
+          : pickedAcc
+            ? getAccountProvider(pickedAcc)
+            : req.provider ?? 'colab';
         const gpu =
-          req.preferred_gpu ?? matchedModel?.recommended_gpu ?? tpl.recommended_gpu ?? 'T4';
-        const isFree = gpu === 'T4' || gpu === 'CPU';
+          attachedSession?.accelerator ??
+          req.preferred_gpu ??
+          (resolvedProvider === 'ssh'
+            ? pickedAcc?.provider_meta?.gpu_slots?.[0]?.tier ?? 'A100'
+            : matchedModel?.recommended_gpu ?? tpl.recommended_gpu ?? 'T4');
+        const isFree = resolvedProvider === 'colab' && (gpu === 'T4' || gpu === 'CPU');
         const chosenAccountId =
-          req.account_id?.trim() || (isFree ? 'acc_free_04' : 'acc_proplus_02');
-        const chosenAccountLabel = req.account_id?.trim()
-          ? `指定 Colab 账号 (${req.account_id.trim()})`
-          : isFree
-            ? 'Free-T4-Standby (Colab 免费卡 T4)'
-            : `ProPlus-Alex (Colab ${gpu})`;
+          attachedSession?.account_id ||
+          pickedAcc?.id ||
+          req.account_id?.trim() ||
+          (isFree ? 'acc_free_04' : 'acc_proplus_02');
+        const gpuIndicesLabel =
+          req.gpu_indices && req.gpu_indices.length > 0
+            ? ` [GPU #${req.gpu_indices.join(',#')}]`
+            : '';
+        const chosenAccountLabel = pickedAcc
+          ? `${pickedAcc.alias || pickedAcc.display_name || pickedAcc.email} (${resolvedProvider.toUpperCase()} ${gpu}${gpuIndicesLabel})`
+          : req.account_id?.trim()
+            ? `Target Node (${req.account_id.trim()})`
+            : isFree
+              ? 'Free-T4-Standby (Colab T4)'
+              : `ProPlus-Alex (Colab ${gpu})`;
         const selectedModelName = req.model_download_url?.trim()
-          ? `自定义模型 (${req.model_download_url.trim().split('/').pop() || 'custom'})`
-          : matchedModel?.name_zh || matchedModel?.name || (tpl.id === 'comfyui' ? '空白环境' : undefined);
+          ? `${isZhDemoLocale() ? '自定义模型' : 'Custom Model'} (${req.model_download_url.trim().split('/').pop() || 'custom'})`
+          : (isZhDemoLocale() ? matchedModel?.name_zh || matchedModel?.name : matchedModel?.name || matchedModel?.name_zh) ||
+            (tpl.id === 'comfyui' ? (isZhDemoLocale() ? '空白环境' : 'Blank Environment') : undefined);
         const checkpointDir =
           tpl.id === 'comfyui'
             ? '/content/ComfyUI/output'
@@ -2201,14 +2358,23 @@ export const v11Api = {
           name_zh: req.name?.trim() || tpl.name_zh,
           category: tpl.category,
           state: 'running',
-          status_step: `Ready on private local port 127.0.0.1:${localPort}`,
-          status_step_zh: `云端 ${gpu} 已就绪 · 本机直连 127.0.0.1:${localPort} 已打通`,
+          status_step: attachedSession
+            ? `0s Reused ${attachedSession.name || attachedSession.id} (${gpu}) · 127.0.0.1:${localPort}`
+            : `Ready on ${resolvedProvider.toUpperCase()} ${gpu}${gpuIndicesLabel} · 127.0.0.1:${localPort}`,
+          status_step_zh: attachedSession
+            ? `已 0 秒复用 ${attachedSession.name || attachedSession.id} (${gpu}) · 本机直连 127.0.0.1:${localPort}`
+            : `${resolvedProvider.toUpperCase()} ${gpu}${gpuIndicesLabel} 已就绪 · 本机直连 127.0.0.1:${localPort} 已打通`,
           progress_pct: 100,
-          session_id: `sess-${id}`,
+          session_id: attachedSession ? attachedSession.id : `sess-${id}`,
+          reused_session: Boolean(attachedSession),
+          launch_op_id: req.launch_op_id,
+          lease_id: attachedSession?.lease_id,
           account_id: chosenAccountId,
           account_label: chosenAccountLabel,
-          provider: 'colab',
+          provider: resolvedProvider,
           assigned_gpu: gpu,
+          gpu_indices: attachedSession?.gpu_indices ?? req.gpu_indices,
+          hourly_cost_usd: attachedSession?.hourly_cost_usd,
           free_tier_active: isFree,
           remote_port: req.custom_remote_port ?? tpl.default_remote_port,
           local_port: localPort,
@@ -2262,18 +2428,41 @@ export const v11Api = {
     );
   },
 
-  stopApp: async (id: string, force = false): Promise<AppInstance | void> => {
-    const query = force ? '?force=true' : '';
+  stopApp: async (
+    id: string,
+    forceOrOptions: boolean | StopAppOptions = false,
+  ): Promise<AppInstance | void> => {
+    const opts: StopAppOptions =
+      typeof forceOrOptions === 'boolean' ? { force: forceOrOptions } : forceOrOptions || {};
+    const params = new URLSearchParams();
+    if (opts.force) params.set('force', 'true');
+    if (opts.releaseGpu !== undefined) {
+      params.set('release_gpu', opts.releaseGpu ? 'true' : 'false');
+    }
+    if (opts.launchOpId?.trim()) {
+      params.set('launch_op_id', opts.launchOpId.trim());
+    }
+    const qs = params.toString();
+    const query = qs ? `?${qs}` : '';
     return v11Request<AppInstance | void>(
       `/api/v1/apps/instances/${encodeURIComponent(id)}/stop${query}`,
       { method: 'POST' },
       async () => {
+        const target = demoState.appInstances.find((i) => i.id === id);
+        if (target?.reused_session && target.session_id) {
+          detachDemoSessionFromReuse(target.session_id, Boolean(opts.releaseGpu));
+        }
         demoState.appInstances = demoState.appInstances.filter((i) => i.id !== id);
         notifyV11StateChanged();
       },
       LONG_OPERATION_TIMEOUT_MS,
     );
   },
+
+  stopAppInstance: async (
+    id: string,
+    forceOrOptions: boolean | StopAppOptions = false,
+  ): Promise<AppInstance | void> => v11Api.stopApp(id, forceOrOptions),
 
   restartApp: async (id: string): Promise<AppInstance> => {
     return v11Request<AppInstance>(

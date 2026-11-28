@@ -38,14 +38,30 @@ import type {
   AppTemplate,
   CheckpointPolicy,
   CheckpointRecord,
+  LLMGatewayStatus,
   QuotaSummary,
+  RuntimeSession,
   WSEvent,
 } from '../types';
-import { formatBytes } from '../lib/api';
+import { api, formatBytes } from '../lib/api';
+import {
+  classifySessionReusability,
+  clearRequestedReuseSessionIdFromUrl,
+  describeSessionReuseBlockReason,
+  generateLaunchOpId,
+  readRequestedReuseSessionId,
+  setPendingReuseSessionId,
+} from '../lib/reusableSessions';
 import { formatFriendlyAppError } from '../lib/friendlyErrors';
 import { pluginSdk } from '../lib/pluginSdk';
 import { isDemoSiteMode } from '../lib/demoSiteAdapter';
-import { V11_DEMO_EVENT, WS_V11_EVENT, sanitizeAccountLabel, v11Api } from '../lib/apiV11';
+import {
+  V11_DEMO_EVENT,
+  WS_V11_EVENT,
+  sanitizeAccountLabel,
+  v11Api,
+  type StopAppOptions,
+} from '../lib/apiV11';
 import { useI18n } from '../i18n';
 import { navigate as fallbackNavigate } from '../components/layout/navigation';
 import {
@@ -633,10 +649,109 @@ export function AppStorePage({
 
   // Unified 3-Step Launch Drawer & Third-Party Plugin Modal
   const [drawerTemplate, setDrawerTemplate] = useState<AppTemplate | null>(null);
+  const [pinnedReuseSessionId, setPinnedReuseSessionId] = useState<string | null>(() =>
+    readRequestedReuseSessionId(),
+  );
+  const [pinnedReuseSession, setPinnedReuseSession] = useState<RuntimeSession | null>(null);
+  const [pinnedReuseLoading, setPinnedReuseLoading] = useState<boolean>(false);
+  const [llmStatus, setLlmStatus] = useState<LLMGatewayStatus | null>(null);
   const [pluginModalOpen, setPluginModalOpen] = useState(false);
+
+  const busyAppSessionIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const i of instances) {
+      if (
+        i.session_id &&
+        (i.state === 'running' ||
+          i.state === 'starting' ||
+          i.state === 'failover' ||
+          i.state === 'stopping' ||
+          i.state === 'error')
+      ) {
+        ids.add(i.session_id);
+      }
+    }
+    if (
+      llmStatus?.session_id &&
+      (llmStatus.running ||
+        llmStatus.state === 'starting' ||
+        llmStatus.state === 'pulling' ||
+        llmStatus.state === 'ready' ||
+        llmStatus.state === 'failover')
+    ) {
+      ids.add(llmStatus.session_id);
+    }
+    return Array.from(ids);
+  }, [instances, llmStatus]);
+
+  const busyAppSessionIdSet = useMemo(() => new Set(busyAppSessionIds), [busyAppSessionIds]);
+
+  const clearPinnedReuseSession = useCallback(() => {
+    clearRequestedReuseSessionIdFromUrl();
+    setPendingReuseSessionId(null);
+    setPinnedReuseSessionId(null);
+    setPinnedReuseSession(null);
+  }, []);
+
+  // Pick up `?session_id=` handoff from Workbench Grab Queue / Session view (single-consume)
+  useEffect(() => {
+    const syncReuse = () => {
+      const reqId = readRequestedReuseSessionId();
+      if (reqId) setPinnedReuseSessionId(reqId);
+    };
+    window.addEventListener('popstate', syncReuse);
+    window.addEventListener('colabhive:navigate', syncReuse);
+    return () => {
+      window.removeEventListener('popstate', syncReuse);
+      window.removeEventListener('colabhive:navigate', syncReuse);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!pinnedReuseSessionId) {
+      setPinnedReuseSession(null);
+      setPinnedReuseLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setPinnedReuseLoading(true);
+    void api
+      .listSessions()
+      .then((list) => {
+        if (cancelled) return;
+        const found = (Array.isArray(list) ? list : []).find((s) => s.id === pinnedReuseSessionId);
+        setPinnedReuseSession(found ?? null);
+      })
+      .catch(() => {
+        if (!cancelled) setPinnedReuseSession(null);
+      })
+      .finally(() => {
+        if (!cancelled) setPinnedReuseLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [pinnedReuseSessionId]);
+
+  const pinnedReuseKind = useMemo(() => {
+    if (!pinnedReuseSession) return null;
+    return classifySessionReusability(pinnedReuseSession, busyAppSessionIdSet);
+  }, [pinnedReuseSession, busyAppSessionIdSet]);
 
   // Action busy states & feedback
   const [launchingId, setLaunchingId] = useState<string | null>(null);
+  const [activeLaunchOp, setActiveLaunchOp] = useState<{
+    opId: string;
+    templateId: string;
+    preLaunchIds: ReadonlySet<string>;
+  } | null>(null);
+  const activeLaunchOpRef = useRef<{
+    opId: string;
+    templateId: string;
+    preLaunchIds: ReadonlySet<string>;
+  } | null>(null);
+  const instancesRef = useRef<AppInstance[]>(instances);
+  instancesRef.current = instances;
   const [deletingPluginId, setDeletingPluginId] = useState<string | null>(null);
   const [instanceBusyId, setInstanceBusyId] = useState<string | null>(null);
   const [stopErrorByInstId, setStopErrorByInstId] = useState<Record<string, string>>({});
@@ -715,15 +830,17 @@ export function AppStorePage({
     const seq = ++requestSeqRef.current;
 
     try {
-      const [insts, pol, ckpts] = await Promise.all([
+      const [insts, pol, ckpts, llmSt] = await Promise.all([
         v11Api.getAppInstances(ctrl.signal),
         v11Api.getCheckpointPolicy(ctrl.signal),
         v11Api.listCheckpoints(ctrl.signal),
+        v11Api.getLLMStatus(ctrl.signal).catch(() => null),
       ]);
       if (!mountedRef.current || ctrl.signal.aborted || seq !== requestSeqRef.current) return;
       setInstances(insts);
       setPolicy(pol);
       setCheckpoints(ckpts);
+      if (llmSt) setLlmStatus(llmSt);
       setLoadError(null);
     } catch (err) {
       if (!mountedRef.current || ctrl.signal.aborted || isAbortError(err) || seq !== requestSeqRef.current) {
@@ -753,6 +870,10 @@ export function AppStorePage({
   useEffect(() => {
     const onWsV11 = (e: Event) => {
       const evt = (e as CustomEvent<WSEvent>).detail;
+      if (evt?.type === 'llm_gateway_updated' && evt.payload && typeof evt.payload === 'object') {
+        setLlmStatus(evt.payload as LLMGatewayStatus);
+        return;
+      }
       if (evt?.type === 'app_instance_updated' || evt?.type === 'checkpoint_relay') {
         scheduleDynamicRefresh();
       }
@@ -796,13 +917,24 @@ export function AppStorePage({
   }, [hasStartingInstance]);
 
   const drawerLaunchingInstance = useMemo(() => {
-    if (!drawerTemplate) return null;
+    if (!drawerTemplate || !activeLaunchOp || activeLaunchOp.templateId !== drawerTemplate.id) {
+      return null;
+    }
+    const byOpId = instances.find((i) => i.launch_op_id === activeLaunchOp.opId);
+    if (byOpId) {
+      return byOpId.state === 'starting' || byOpId.state === 'failover' ? byOpId : null;
+    }
+    // Never match an instance carrying a DIFFERENT launch_op_id (XCODEX-02).
     return (
       instances.find(
-        (i) => i.template_id === drawerTemplate.id && (i.state === 'starting' || i.state === 'failover'),
+        (i) =>
+          !i.launch_op_id &&
+          !activeLaunchOp.preLaunchIds.has(i.id) &&
+          i.template_id === activeLaunchOp.templateId &&
+          (i.state === 'starting' || i.state === 'failover'),
       ) ?? null
     );
-  }, [drawerTemplate, instances]);
+  }, [drawerTemplate, activeLaunchOp, instances]);
 
   // At least one running app instance with a real session_id is required for manual snapshot
   const runningSnapshotTarget = useMemo(
@@ -922,18 +1054,34 @@ export function AppStorePage({
         return;
       }
 
+      const launchOpId = req.launch_op_id || generateLaunchOpId();
+      const reqWithOp: AppLaunchRequest = { ...req, launch_op_id: launchOpId };
+      const preLaunchIds = new Set(instancesRef.current.map((i) => i.id));
+      const opMeta = { opId: launchOpId, templateId: req.template_id, preLaunchIds };
+      activeLaunchOpRef.current = opMeta;
+      setActiveLaunchOp(opMeta);
       setLaunchingId(req.template_id);
       setDrawerLaunchError(null);
       setActionBanner(null);
       try {
-        const launched = await v11Api.launchApp(req);
+        const launched = await v11Api.launchApp(reqWithOp);
         if (!mountedRef.current) return;
         setLastFailedLaunchReq(null);
         setDrawerLaunchError(null);
         setDrawerTemplate(null);
+        if (reqWithOp.session_id) {
+          setPinnedReuseSessionId((prev) => {
+            if (prev === reqWithOp.session_id) {
+              clearRequestedReuseSessionIdFromUrl();
+              setPendingReuseSessionId(null);
+              return null;
+            }
+            return prev;
+          });
+        }
         await refreshDynamic();
         const verifiedAddr = extractVerifiedLocalHostPort(launched);
-        const gpuLabel = launched.assigned_gpu ?? req.preferred_gpu ?? 'GPU';
+        const gpuLabel = launched.assigned_gpu ?? reqWithOp.preferred_gpu ?? 'GPU';
         showToast(
           verifiedAddr
             ? zh
@@ -947,12 +1095,18 @@ export function AppStorePage({
       } catch (err) {
         const rawErr = err instanceof Error ? err.message : String(err);
         if (mountedRef.current) {
-          setLastFailedLaunchReq(req);
+          setLastFailedLaunchReq(reqWithOp);
           setDrawerLaunchError(rawErr);
         }
         showToast(rawErr, 'err');
       } finally {
-        if (mountedRef.current) setLaunchingId(null);
+        if (mountedRef.current) {
+          setLaunchingId(null);
+          if (activeLaunchOpRef.current?.opId === launchOpId) {
+            activeLaunchOpRef.current = null;
+            setActiveLaunchOp(null);
+          }
+        }
       }
     },
     [isCloudDeployment, refreshDynamic, showToast, zh],
@@ -1014,7 +1168,12 @@ export function AppStorePage({
   );
 
   const handleStopInstance = useCallback(
-    async (inst: AppInstance, force = false) => {
+    async (inst: AppInstance, forceOrOpts: boolean | StopAppOptions = false) => {
+      const opts: StopAppOptions =
+        typeof forceOrOpts === 'boolean' ? { force: forceOrOpts } : forceOrOpts || {};
+      const force = Boolean(opts.force);
+      const releaseGpu = opts.releaseGpu;
+      const keepsBorrowedGpu = Boolean(inst.reused_session) && releaseGpu !== true;
       setInstanceBusyId(inst.id);
       setStopErrorByInstId((prev) => {
         if (!(inst.id in prev)) return prev;
@@ -1023,16 +1182,20 @@ export function AppStorePage({
         return next;
       });
       try {
-        await v11Api.stopApp(inst.id, force);
+        await v11Api.stopAppInstance(inst.id, opts);
         await refreshDynamic();
         showToast(
-          force
+          keepsBorrowedGpu
             ? zh
-              ? `已强制停止「${inst.name_zh}」并立即释放云端显卡`
-              : `Force-stopped "${inst.name}" and released cloud GPU`
-            : zh
-              ? `已安全停止「${inst.name_zh}」并释放云端显卡`
-              : `Stopped "${inst.name}" and released cloud GPU`,
+              ? `已安全停止应用「${inst.name_zh}」（复用的云端显卡已保留，可继续在工作台使用）`
+              : `Stopped "${inst.name}" while keeping your reused GPU session alive`
+            : force
+              ? zh
+                ? `已强制停止「${inst.name_zh}」并立即释放云端显卡`
+                : `Force-stopped "${inst.name}" and released cloud GPU`
+              : zh
+                ? `已安全停止「${inst.name_zh}」并释放云端显卡`
+                : `Stopped "${inst.name}" and released cloud GPU`,
           'ok',
         );
       } catch (err) {
@@ -1232,6 +1395,60 @@ export function AppStorePage({
       )}
 
       {/* Honest Live Load Error Banner */}
+      {pinnedReuseSessionId && (() => {
+        const isReadyPin = pinnedReuseKind === 'reusable' && Boolean(pinnedReuseSession);
+        const isBlockedPin = !pinnedReuseLoading && !isReadyPin;
+        return (
+          <div
+            role="status"
+            className="px-4 py-3 rounded-2xl border text-[13px] flex flex-wrap items-center justify-between gap-3 ui-enter"
+            style={
+              isBlockedPin
+                ? {
+                    backgroundColor: 'var(--amber-soft)',
+                    borderColor: 'var(--amber-border)',
+                    color: 'var(--amber-text)',
+                  }
+                : {
+                    backgroundColor: 'var(--emerald-soft)',
+                    borderColor: 'var(--emerald-border)',
+                    color: 'var(--emerald-text)',
+                  }
+            }
+          >
+            <span className="flex items-center gap-2 min-w-0">
+              <Zap className="w-4 h-4 shrink-0" />
+              <span className="font-medium">
+                {pinnedReuseLoading
+                  ? zh
+                    ? `正在校验待复用 GPU 实例（${pinnedReuseSessionId}）状态…`
+                    : `Verifying pinned GPU session (${pinnedReuseSessionId})...`
+                  : isReadyPin && pinnedReuseSession
+                    ? zh
+                      ? `已锁定你刚抢到的 ${pinnedReuseSession.accelerator} 实例（${pinnedReuseSession.name}）— 点击下方任意应用卡片即可 0 秒直接复用部署！`
+                      : `Locked your ready ${pinnedReuseSession.accelerator} session (${pinnedReuseSession.name}) — pick any app below to deploy in 0s!`
+                    : zh
+                      ? `锁定的 GPU 实例（${pinnedReuseSessionId}）暂不可复用：${describeSessionReuseBlockReason(pinnedReuseSession, busyAppSessionIdSet, true)}（为防误开新卡，复用提交将保持锁定，可取消锁定改用新卡）`
+                      : `Pinned GPU session (${pinnedReuseSessionId}) is currently unavailable: ${describeSessionReuseBlockReason(pinnedReuseSession, busyAppSessionIdSet, false)} (Clear to switch to new GPU)`}
+              </span>
+            </span>
+            <ActionButton
+              size="xs"
+              variant="secondary"
+              onClick={clearPinnedReuseSession}
+            >
+              {isBlockedPin
+                ? zh
+                  ? '改用新卡重新分配'
+                  : 'Switch to new GPU'
+                : zh
+                  ? '取消锁定'
+                  : 'Clear'}
+            </ActionButton>
+          </div>
+        );
+      })()}
+
       {loadError && (
         <div
           role="alert"
@@ -1304,7 +1521,10 @@ export function AppStorePage({
                     </div>
                   )}
                   <div className="flex flex-wrap items-center gap-3 pt-1">
-                    {friendlyErr.canQueueRetry && lastFailedLaunchReq && !launchingId && (
+                    {friendlyErr.canQueueRetry &&
+                      lastFailedLaunchReq &&
+                      !lastFailedLaunchReq.session_id &&
+                      !launchingId && (
                       <button
                         type="button"
                         onClick={() => {
@@ -1312,6 +1532,7 @@ export function AppStorePage({
                           if (targetTpl) setDrawerTemplate(targetTpl);
                           void handleConfirmLaunchFromDrawer({
                             ...lastFailedLaunchReq,
+                            launch_op_id: generateLaunchOpId(),
                             queue_retry_enabled: true,
                             queue_max_wait_sec: lastFailedLaunchReq.queue_max_wait_sec ?? 600,
                           });
@@ -1502,9 +1723,21 @@ export function AppStorePage({
                           variant="danger"
                           loading={isBusy}
                           icon={<Square />}
-                          onClick={() => void handleStopInstance(inst, true)}
+                          onClick={() =>
+                            void handleStopInstance(inst, {
+                              force: true,
+                              launchOpId: inst.launch_op_id,
+                              releaseGpu: inst.reused_session ? false : undefined,
+                            })
+                          }
                         >
-                          {zh ? '取消部署并释放显卡' : 'Cancel & Release GPU'}
+                          {inst.reused_session
+                            ? zh
+                              ? '取消部署（保留显卡）'
+                              : 'Cancel Deploy (Keep GPU)'
+                            : zh
+                              ? '取消部署并释放显卡'
+                              : 'Cancel & Release GPU'}
                         </ActionButton>
                       ) : (
                         <>
@@ -1517,15 +1750,41 @@ export function AppStorePage({
                           >
                             {zh ? '重启' : 'Restart'}
                           </ActionButton>
-                          <ActionButton
-                            size="sm"
-                            variant="secondary"
-                            loading={isBusy}
-                            icon={<Square />}
-                            onClick={() => void handleStopInstance(inst, false)}
-                          >
-                            {zh ? '停止释放' : 'Stop'}
-                          </ActionButton>
+                          {inst.reused_session ? (
+                            <>
+                              <ActionButton
+                                size="sm"
+                                variant="secondary"
+                                loading={isBusy}
+                                icon={<Square />}
+                                onClick={() =>
+                                  void handleStopInstance(inst, { force: false, releaseGpu: false })
+                                }
+                              >
+                                {zh ? '停止应用（保留显卡）' : 'Stop App (Keep GPU)'}
+                              </ActionButton>
+                              <ActionButton
+                                size="sm"
+                                variant="ghost"
+                                loading={isBusy}
+                                onClick={() =>
+                                  void handleStopInstance(inst, { force: false, releaseGpu: true })
+                                }
+                              >
+                                {zh ? '停机并释放显卡' : 'Stop & Release GPU'}
+                              </ActionButton>
+                            </>
+                          ) : (
+                            <ActionButton
+                              size="sm"
+                              variant="secondary"
+                              loading={isBusy}
+                              icon={<Square />}
+                              onClick={() => void handleStopInstance(inst, false)}
+                            >
+                              {zh ? '停止释放' : 'Stop'}
+                            </ActionButton>
+                          )}
                         </>
                       )}
                     </div>
@@ -2301,6 +2560,8 @@ export function AppStorePage({
         open={Boolean(drawerTemplate)}
         template={drawerTemplate}
         accounts={accounts}
+        initialSessionId={pinnedReuseSessionId}
+        busyAppSessionIds={busyAppSessionIds}
         defaultAutoResume={policy?.auto_resume_enabled ?? true}
         launching={Boolean(drawerTemplate && (launchingId === drawerTemplate.id || drawerLaunchingInstance))}
         launchingInstance={drawerLaunchingInstance}
@@ -2313,12 +2574,31 @@ export function AppStorePage({
         }}
         onConfirm={handleConfirmLaunchFromDrawer}
         onCancelLaunch={async (instId) => {
-          const target = instances.find((i) => i.id === instId);
+          const activeOpId = activeLaunchOpRef.current?.opId;
+          const target = instancesRef.current.find((i) => i.id === instId);
+          // XCODEX-02: Require exact active operation match and never force-cancel a running instance!
+          if (!activeOpId || (target?.launch_op_id && target.launch_op_id !== activeOpId)) {
+            return;
+          }
+          if (target?.state === 'running') {
+            showToast(
+              zh
+                ? '应用已启动就绪，未执行强制取消；如需关闭请在运行卡片点击停止。'
+                : 'App just finished starting and was not force-canceled; use Stop on the running card.',
+              'ok',
+            );
+            await refreshDynamic();
+            return;
+          }
           if (target) {
-            await handleStopInstance(target, true);
+            await handleStopInstance(target, {
+              force: true,
+              launchOpId: activeOpId,
+              releaseGpu: target.reused_session ? false : undefined,
+            });
           } else {
             try {
-              await v11Api.stopApp(instId, true);
+              await v11Api.stopAppInstance(instId, { force: true, launchOpId: activeOpId });
               await refreshDynamic();
             } catch {
               // ignore

@@ -1591,6 +1591,8 @@ export function SlideOver({
 export interface DialogModalProps {
   open: boolean;
   onClose: () => void;
+  /** When true, blocks Escape key and backdrop click dismissal (e.g. while probing/saving). */
+  preventClose?: boolean;
   title: React.ReactNode;
   subtitle?: React.ReactNode;
   /** Rendered inside an accent badge next to the title. */
@@ -1621,6 +1623,7 @@ const DIALOG_SIZE: Record<NonNullable<DialogModalProps['size']>, string> = {
 export function DialogModal({
   open,
   onClose,
+  preventClose = false,
   title,
   subtitle,
   icon,
@@ -1632,13 +1635,14 @@ export function DialogModal({
 }: DialogModalProps) {
   const panelRef = useRef<HTMLDivElement | null>(null);
   const titleId = useId();
-  useOverlay(open, onClose, panelRef);
+  const safeClose = preventClose ? () => {} : onClose;
+  useOverlay(open, safeClose, panelRef);
 
   if (!open || typeof document === 'undefined') return null;
 
   return createPortal(
     <div className="fixed inset-0 z-[70] flex items-center justify-center p-4 sm:p-6">
-      <div className="ui-scrim ui-anim-fade absolute inset-0" onClick={onClose} aria-hidden="true" />
+      <div className="ui-scrim ui-anim-fade absolute inset-0" onClick={safeClose} aria-hidden="true" />
       <div
         ref={panelRef}
         role="dialog"
@@ -1656,7 +1660,7 @@ export function DialogModal({
           subtitle={subtitle}
           icon={icon}
           headerActions={headerActions}
-          onClose={onClose}
+          onClose={safeClose}
         />
         <div className={cn('flex-1 min-h-0 overflow-y-auto px-5 py-5', className)}>{children}</div>
         {footer != null && (

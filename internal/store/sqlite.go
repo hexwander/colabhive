@@ -23,6 +23,10 @@ import (
 // It wraps sql.ErrNoRows for standard errors.Is compatibility.
 var ErrNotFound = sql.ErrNoRows
 
+// ErrSessionVersionConflict is returned by SaveSessionCAS when another process or goroutine
+// modified or terminated the session row after the caller's read snapshot.
+var ErrSessionVersionConflict = errors.New("store: session version conflict")
+
 const ewmaAlpha = 0.30
 
 var sqliteOpenMu sync.Mutex
@@ -111,6 +115,12 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 			return err
 		}
 		if err := s.ensureCaseUniqueExperimentsIndexLocked(ctx); err != nil {
+			return err
+		}
+		if err := s.ensureSSHGPUReservationsTableLocked(ctx); err != nil {
+			return err
+		}
+		if err := s.ensureSessionsStatusCreatedIndexLocked(ctx); err != nil {
 			return err
 		}
 		return nil
@@ -230,7 +240,122 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	return s.ensureAccountsProviderSecretColumnLocked(ctx)
+	if err := s.ensureAccountsProviderSecretColumnLocked(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureSSHGPUReservationsTableLocked(ctx); err != nil {
+		return err
+	}
+	return s.ensureSessionsStatusCreatedIndexLocked(ctx)
+}
+
+func (s *SQLiteStore) ensureSessionsStatusCreatedIndexLocked(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_sessions_status_created ON sessions(status, created_at DESC);`); err != nil {
+		return fmt.Errorf("store: ensure idx_sessions_status_created: %w", err)
+	}
+	return nil
+}
+
+func (s *SQLiteStore) ensureSSHGPUReservationsTableLocked(ctx context.Context) error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS ssh_gpu_reservations (
+			account_id TEXT NOT NULL,
+			gpu_index INTEGER NOT NULL,
+			session_id TEXT NOT NULL,
+			reserved_at TEXT NOT NULL,
+			PRIMARY KEY (account_id, gpu_index)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_ssh_gpu_res_session ON ssh_gpu_reservations(session_id);`,
+	}
+	for _, stmt := range stmts {
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("store: ensure ssh_gpu_reservations: %w", err)
+		}
+	}
+	return nil
+}
+
+// ReserveSSHGPUs atomically claims (account_id, gpu_index) rows in SQLite for sessionID.
+// If any requested GPU index is already reserved by a different active session, the entire
+// transaction rolls back cleanly with an error so two concurrent sessions never collide on GPU #0.
+func (s *SQLiteStore) ReserveSSHGPUs(ctx context.Context, accountID, sessionID string, gpuIndices []int) error {
+	if len(gpuIndices) == 0 {
+		return nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin gpu reservation tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := reserveSSHGPUs(ctx, tx, accountID, sessionID, gpuIndices); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func reserveSSHGPUs(ctx context.Context, tx *sql.Tx, accountID, sessionID string, gpuIndices []int) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, idx := range gpuIndices {
+		var holder string
+		scanErr := tx.QueryRowContext(ctx, `
+			SELECT session_id FROM ssh_gpu_reservations
+			WHERE account_id = ? AND gpu_index = ?
+		`, accountID, idx).Scan(&holder)
+		if scanErr == nil && holder != "" && holder != sessionID {
+			return fmt.Errorf("store: ssh gpu index %d on account %s already reserved by session %s", idx, accountID, holder)
+		}
+		if scanErr != nil && !errors.Is(scanErr, sql.ErrNoRows) {
+			return fmt.Errorf("store: check gpu reservation: %w", scanErr)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO ssh_gpu_reservations (account_id, gpu_index, session_id, reserved_at)
+			VALUES (?, ?, ?, ?)
+			ON CONFLICT(account_id, gpu_index) DO UPDATE SET
+				session_id = excluded.session_id,
+				reserved_at = excluded.reserved_at
+			WHERE ssh_gpu_reservations.session_id = excluded.session_id
+		`, accountID, idx, sessionID, now); err != nil {
+			return fmt.Errorf("store: insert gpu reservation (%s, gpu %d): %w", accountID, idx, err)
+		}
+	}
+	return nil
+}
+
+// ReleaseSSHGPUs removes all GPU slot reservations owned by sessionID.
+func (s *SQLiteStore) ReleaseSSHGPUs(ctx context.Context, sessionID string) error {
+	if strings.TrimSpace(sessionID) == "" {
+		return nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.db.ExecContext(ctx, `DELETE FROM ssh_gpu_reservations WHERE session_id = ?`, sessionID)
+	return err
+}
+
+// ListReservedSSHGPUs returns map[gpuIndex]sessionID, including slots awaiting verified teardown.
+func (s *SQLiteStore) ListReservedSSHGPUs(ctx context.Context, accountID string) (map[int]string, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT r.gpu_index, r.session_id
+		FROM ssh_gpu_reservations r
+		WHERE r.account_id = ?
+	`, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int]string)
+	for rows.Next() {
+		var idx int
+		var sid string
+		if err := rows.Scan(&idx, &sid); err != nil {
+			return nil, err
+		}
+		out[idx] = sid
+	}
+	return out, rows.Err()
 }
 
 func (s *SQLiteStore) ensureAccountsProviderSecretColumnLocked(ctx context.Context) error {
@@ -674,13 +799,102 @@ func (s *SQLiteStore) DeleteProxy(ctx context.Context, id string) error {
 // Runtime Sessions
 // ============================================================================
 
-func (s *SQLiteStore) SaveSession(ctx context.Context, sess *models.RuntimeSession) error {
-	if sess == nil {
-		return errors.New("store: nil session")
+// SaveSessionCAS performs an atomic optimistic Compare-And-Swap update on an existing session row
+// matching prevUpdatedAt (preventing lost updates and terminal-state resurrection across processes).
+func (s *SQLiteStore) SaveSessionCAS(ctx context.Context, sess *models.RuntimeSession, prevUpdatedAt time.Time, allowTerminalOverwrite bool) error {
+	if sess == nil || strings.TrimSpace(sess.ID) == "" {
+		return errors.New("store: nil or empty session")
 	}
 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+
+	now := time.Now().UTC()
+	if !prevUpdatedAt.IsZero() && !now.After(prevUpdatedAt) {
+		now = prevUpdatedAt.Add(time.Nanosecond)
+	}
+	if sess.Name == "" {
+		sess.Name = sess.ID
+	}
+	if sess.CreatedAt.IsZero() {
+		sess.CreatedAt = now
+	}
+	sess.UpdatedAt = now
+	if sess.Cells == nil {
+		sess.Cells = []models.NotebookCell{}
+	}
+	if sess.Timeline == nil {
+		sess.Timeline = []models.ExecutionStep{}
+	}
+
+	clean := *sess
+	payload, err := json.Marshal(clean)
+	if err != nil {
+		return fmt.Errorf("store: marshal session: %w", err)
+	}
+
+	prevStr := prevUpdatedAt.UTC().Format(time.RFC3339Nano)
+	newStr := clean.UpdatedAt.UTC().Format(time.RFC3339Nano)
+
+	var res sql.Result
+	if allowTerminalOverwrite {
+		res, err = s.db.ExecContext(ctx, `
+			UPDATE sessions SET
+				name = ?, account_id = ?, experiment_id = ?, status = ?,
+				proxy_token = ?, updated_at = ?, payload_json = ?
+			WHERE id = ? AND updated_at = ?
+		`, clean.Name, clean.AccountID, clean.ExperimentID, string(clean.Status), clean.ProxyToken, newStr, string(payload), clean.ID, prevStr)
+	} else {
+		res, err = s.db.ExecContext(ctx, `
+			UPDATE sessions SET
+				name = ?, account_id = ?, experiment_id = ?, status = ?,
+				proxy_token = ?, updated_at = ?, payload_json = ?
+			WHERE id = ? AND updated_at = ?
+			  AND (status NOT IN ('STOPPED', 'LOST') OR ? IN ('STOPPED', 'LOST'))
+		`, clean.Name, clean.AccountID, clean.ExperimentID, string(clean.Status), clean.ProxyToken, newStr, string(payload), clean.ID, prevStr, string(clean.Status))
+	}
+	if err != nil {
+		return fmt.Errorf("store: cas save session %q: %w", clean.ID, err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return fmt.Errorf("%w: session %s", ErrSessionVersionConflict, clean.ID)
+	}
+	return nil
+}
+
+func (s *SQLiteStore) SaveSession(ctx context.Context, sess *models.RuntimeSession) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return saveSession(ctx, s.db, sess)
+}
+
+func (s *SQLiteStore) SaveSSHSessionWithReservations(ctx context.Context, sess *models.RuntimeSession) error {
+	if sess == nil || sess.ID == "" || sess.AccountID == "" {
+		return errors.New("store: SSH session and account IDs are required")
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := reserveSSHGPUs(ctx, tx, sess.AccountID, sess.ID, sess.GPUIndices); err != nil {
+		return err
+	}
+	if err := saveSession(ctx, tx, sess); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func saveSession(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, sess *models.RuntimeSession) error {
+	if sess == nil {
+		return errors.New("store: nil session")
+	}
 
 	now := time.Now().UTC()
 	if sess.ID == "" {
@@ -706,7 +920,7 @@ func (s *SQLiteStore) SaveSession(ctx context.Context, sess *models.RuntimeSessi
 		return fmt.Errorf("store: marshal session: %w", err)
 	}
 
-	_, err = s.db.ExecContext(ctx, `
+	_, err = db.ExecContext(ctx, `
 		INSERT INTO sessions (id, name, account_id, experiment_id, status, proxy_token, created_at, updated_at, payload_json)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
@@ -788,6 +1002,90 @@ func (s *SQLiteStore) ListSessions(ctx context.Context) ([]*models.RuntimeSessio
 		out = append(out, sess)
 	}
 	return out, rows.Err()
+}
+
+// ListSessionsFiltered pushes active-only, experiment_id, and bounded historical-row limits
+// down to SQLite so listing sessions stays O(active + limit) instead of unmarshaling every
+// historical row ever stored.
+func (s *SQLiteStore) ListSessionsFiltered(ctx context.Context, filter models.SessionFilter) ([]*models.RuntimeSession, error) {
+	scanQuery := func(query string, args ...any) ([]*models.RuntimeSession, error) {
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, fmt.Errorf("store: list sessions filtered: %w", err)
+		}
+		defer rows.Close()
+
+		items := make([]*models.RuntimeSession, 0)
+		for rows.Next() {
+			sess, err := scanSessionRow(rows)
+			if err != nil {
+				return nil, err
+			}
+			items = append(items, sess)
+		}
+		return items, rows.Err()
+	}
+
+	expID := strings.TrimSpace(filter.ExperimentID)
+
+	if filter.ActiveOnly {
+		if expID != "" {
+			return scanQuery(
+				`SELECT proxy_token, payload_json FROM sessions WHERE experiment_id = ? AND status NOT IN ('STOPPED', 'LOST') ORDER BY created_at DESC`,
+				expID,
+			)
+		}
+		return scanQuery(
+			`SELECT proxy_token, payload_json FROM sessions WHERE status NOT IN ('STOPPED', 'LOST') ORDER BY created_at DESC`,
+		)
+	}
+
+	// Only push HistoryLimit down when AccountID is empty so account-filtered callers
+	// (which also match AccountEmail) never lose matching historical sessions.
+	if filter.HistoryLimit > 0 && strings.TrimSpace(filter.AccountID) == "" {
+		var activeRows, histRows []*models.RuntimeSession
+		var err error
+		if expID != "" {
+			activeRows, err = scanQuery(
+				`SELECT proxy_token, payload_json FROM sessions WHERE experiment_id = ? AND status NOT IN ('STOPPED', 'LOST') ORDER BY created_at DESC`,
+				expID,
+			)
+			if err != nil {
+				return nil, err
+			}
+			histRows, err = scanQuery(
+				`SELECT proxy_token, payload_json FROM sessions WHERE experiment_id = ? AND status IN ('STOPPED', 'LOST') ORDER BY created_at DESC LIMIT ?`,
+				expID,
+				filter.HistoryLimit,
+			)
+		} else {
+			activeRows, err = scanQuery(
+				`SELECT proxy_token, payload_json FROM sessions WHERE status NOT IN ('STOPPED', 'LOST') ORDER BY created_at DESC`,
+			)
+			if err != nil {
+				return nil, err
+			}
+			histRows, err = scanQuery(
+				`SELECT proxy_token, payload_json FROM sessions WHERE status IN ('STOPPED', 'LOST') ORDER BY created_at DESC LIMIT ?`,
+				filter.HistoryLimit,
+			)
+		}
+		if err != nil {
+			return nil, err
+		}
+		out := make([]*models.RuntimeSession, 0, len(activeRows)+len(histRows))
+		out = append(out, activeRows...)
+		out = append(out, histRows...)
+		return out, nil
+	}
+
+	if expID != "" {
+		return scanQuery(
+			`SELECT proxy_token, payload_json FROM sessions WHERE experiment_id = ? ORDER BY created_at DESC`,
+			expID,
+		)
+	}
+	return s.ListSessions(ctx)
 }
 
 func (s *SQLiteStore) DeleteSession(ctx context.Context, id string) error {
@@ -1057,7 +1355,7 @@ func (s *SQLiteStore) GetRouterPolicy(ctx context.Context) (*models.RouterPolicy
 		}
 		return nil, fmt.Errorf("store: get router policy: %w", err)
 	}
-	var pol models.RouterPolicy
+	pol := models.DefaultRouterPolicy()
 	if err := json.Unmarshal([]byte(payloadJSON), &pol); err != nil {
 		return nil, fmt.Errorf("store: unmarshal router policy: %w", err)
 	}
@@ -1279,6 +1577,12 @@ func boolToInt(v bool) int {
 }
 
 func (s *SQLiteStore) ensureCaseUniqueExperimentsIndexLocked(ctx context.Context) error {
+	// Fast path: once the case-insensitive unique index exists, skip scanning experiments & touching disk on every open!
+	var idxCount int
+	if qErr := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_experiments_id_lower'`).Scan(&idxCount); qErr == nil && idxCount > 0 {
+		return nil
+	}
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("store: begin legacy experiment migration tx: %w", err)
