@@ -2176,10 +2176,10 @@ export function TrayPopoverPage({
                     </div>
 
                     {(isWarmHeld || warmReused > 0 || lifetimeLabel || termLabel || (sess.lease_state === 'LOCKED' && sess.lease_holder)) && (
-                      <div className="flex flex-wrap items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                         {sess.lease_state === 'LOCKED' && sess.lease_holder && (
                           <span
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-semibold ch-num"
+                            className="inline-flex items-center gap-1 max-w-full min-w-0 px-2 py-0.5 rounded-full text-[10.5px] font-semibold ch-num"
                             style={{
                               backgroundColor: 'var(--sky-soft)',
                               color: 'var(--sky-text)',
@@ -2187,7 +2187,7 @@ export function TrayPopoverPage({
                             title={sess.lease_task || sess.lease_holder}
                           >
                             <Lock className="w-3 h-3 shrink-0" />
-                            <span>
+                            <span className="truncate min-w-0">
                               {zh ? `独占 ${sess.lease_holder}` : `Locked · ${sess.lease_holder}`}
                             </span>
                           </span>

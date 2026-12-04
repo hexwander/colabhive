@@ -604,7 +604,7 @@ export function StatusPill({
     >
       {(dot || pulse) && <span className={cn('ui-dot', pulse && 'ui-dot-pulse')} />}
       {icon != null && <span className="shrink-0 [&>svg]:w-3 [&>svg]:h-3">{icon}</span>}
-      {content}
+      <span className="truncate min-w-0">{content}</span>
     </span>
   );
 }

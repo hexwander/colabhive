@@ -260,18 +260,38 @@ const (
 	AppCategoryCustom    AppCategory = "custom"
 )
 
+// RecipeAsset describes a single versioned model weight file belonging to a verified Recipe.
+type RecipeAsset struct {
+	Filename   string  `json:"filename"`
+	Category   string  `json:"category"` // e.g. "diffusion_models" | "text_encoders" | "vae" | "loras" | "checkpoints"
+	URL        string  `json:"url"`
+	SizeGB     float64 `json:"size_gb,omitempty"`
+	SHA256     string  `json:"sha256,omitempty"`
+	Required   bool    `json:"required"`
+	RoleLabel  string  `json:"role_label,omitempty"`
+	RoleLabelZh string `json:"role_label_zh,omitempty"`
+}
+
 // AppModelOption declares an explicit selectable model/weight preset for an App Store template or plugin.
 type AppModelOption struct {
-	ID             string          `json:"id"`
-	Name           string          `json:"name"`
-	NameZh         string          `json:"name_zh"`
-	Summary        string          `json:"summary,omitempty"`
-	SummaryZh      string          `json:"summary_zh,omitempty"`
-	MinVRAMGB      int             `json:"min_vram_gb"`
-	RecommendedGPU AcceleratorType `json:"recommended_gpu"`
-	DownloadURL    string          `json:"download_url,omitempty"`
-	TargetSubdir   string          `json:"target_subdir,omitempty"`
-	Filename       string          `json:"filename,omitempty"`
+	ID                  string          `json:"id"`
+	Name                string          `json:"name"`
+	NameZh              string          `json:"name_zh"`
+	Summary             string          `json:"summary,omitempty"`
+	SummaryZh           string          `json:"summary_zh,omitempty"`
+	MinVRAMGB           int             `json:"min_vram_gb"`
+	RecommendedGPU      AcceleratorType `json:"recommended_gpu"`
+	DownloadURL         string          `json:"download_url,omitempty"`
+	TargetSubdir        string          `json:"target_subdir,omitempty"`
+	Filename            string          `json:"filename,omitempty"`
+	RecipeID            string          `json:"recipe_id,omitempty"`
+	RecipeRevision      string          `json:"recipe_revision,omitempty"`
+	WorkflowTitle       string          `json:"workflow_title,omitempty"`
+	WorkflowTitleZh     string          `json:"workflow_title_zh,omitempty"`
+	EstDownloadGB       float64         `json:"est_download_gb,omitempty"`
+	DiskRequiredGB      float64         `json:"disk_required_gb,omitempty"`
+	HasVerifiedWorkflow bool            `json:"has_verified_workflow,omitempty"`
+	Assets              []RecipeAsset   `json:"assets,omitempty"`
 }
 
 // PluginKind classifies orthogonal Plugin Platform v2 plugins:
@@ -343,75 +363,104 @@ const (
 	AppStateError    AppInstanceState = "error"
 )
 
+// AppSessionLostPolicy governs what happens when the underlying GPU session disconnects mid-run.
+type AppSessionLostPolicy string
+
+const (
+	OnSessionLostAsk        AppSessionLostPolicy = "ask"
+	OnSessionLostStop       AppSessionLostPolicy = "stop"
+	OnSessionLostAutoResume AppSessionLostPolicy = "auto_resume"
+)
+
+// AppReadinessLevel separates service port readiness from verified workflow readiness.
+type AppReadinessLevel string
+
+const (
+	AppReadinessNone         AppReadinessLevel = ""
+	AppReadinessServiceReady AppReadinessLevel = "service_ready"
+	AppReadinessRecipeReady  AppReadinessLevel = "recipe_ready"
+)
+
 // AppInstance represents a running or recently launched 1-Click AI App backed by a pooled GPU VM.
 type AppInstance struct {
-	ID                string           `json:"id"`
-	TemplateID        string           `json:"template_id"`
-	Name              string           `json:"name"`
-	NameZh            string           `json:"name_zh"`
-	Category          AppCategory      `json:"category"`
-	State             AppInstanceState `json:"state"`
-	StatusStep        string           `json:"status_step,omitempty"`
-	StatusStepZh      string           `json:"status_step_zh,omitempty"`
-	ProgressPct       int              `json:"progress_pct"`
-	SessionID         string           `json:"session_id,omitempty"`
-	LeaseID           string           `json:"lease_id,omitempty"`
-	ReusedSession     bool             `json:"reused_session,omitempty"`
-	LaunchOpID        string           `json:"launch_op_id,omitempty"`
-	AccountID         string           `json:"account_id,omitempty"`
-	AccountLabel      string           `json:"account_label,omitempty"`
-	Provider          ProviderType     `json:"provider,omitempty"`
-	AssignedGPU       AcceleratorType  `json:"assigned_gpu,omitempty"`
-	GPUIndices        []int            `json:"gpu_indices,omitempty"`
-	HourlyCostUSD     float64          `json:"hourly_cost_usd,omitempty"`
-	RemoteGPUName     string           `json:"remote_gpu_name,omitempty"`
-	FreeTierActive    bool             `json:"free_tier_active"`
-	RemotePort        int              `json:"remote_port"`
-	LocalPort         int              `json:"local_port,omitempty"`
-	LocalBridgeActive bool             `json:"local_bridge_active"`
-	LocalURL          string           `json:"local_url,omitempty"`
-	WebProxyURL       string           `json:"web_proxy_url"`
-	IdleAutoStopMin   int              `json:"idle_auto_stop_min"`
-	AutoResumeEnabled bool             `json:"auto_resume_enabled"`
-	FailoverCount     int              `json:"failover_count"`
-	LastFailoverNote  string           `json:"last_failover_note,omitempty"`
-	SelectedModelID   string           `json:"selected_model_id,omitempty"`
-	SelectedModelName string           `json:"selected_model_name,omitempty"`
-	ModelDownloadURL  string           `json:"model_download_url,omitempty"`
-	CheckpointDir     string           `json:"checkpoint_dir,omitempty"`
-	CustomRepoURL     string           `json:"custom_repo_url,omitempty"`
-	CustomCommand     string           `json:"custom_command,omitempty"`
-	Provides          []string         `json:"provides,omitempty"`
-	MediaAPIBase      string           `json:"media_api_base,omitempty"`
-	StudioRoute       string           `json:"studio_route,omitempty"`
-	LaunchMode        string           `json:"launch_mode,omitempty"`
-	ErrorMessage      string           `json:"error_message,omitempty"`
-	DeployLogs        []string         `json:"deploy_logs,omitempty"`
-	StartedAt         time.Time        `json:"started_at"`
-	LastActiveAt      time.Time        `json:"last_active_at"`
+	ID                 string               `json:"id"`
+	TemplateID         string               `json:"template_id"`
+	Name               string               `json:"name"`
+	NameZh             string               `json:"name_zh"`
+	Category           AppCategory          `json:"category"`
+	State              AppInstanceState     `json:"state"`
+	StatusStep         string               `json:"status_step,omitempty"`
+	StatusStepZh       string               `json:"status_step_zh,omitempty"`
+	ProgressPct        int                  `json:"progress_pct"`
+	Progress           *OperationProgress   `json:"progress,omitempty"`
+	SessionID          string               `json:"session_id,omitempty"`
+	LeaseID            string               `json:"lease_id,omitempty"`
+	ReusedSession      bool                 `json:"reused_session,omitempty"`
+	LaunchOpID         string               `json:"launch_op_id,omitempty"`
+	BindingGeneration  int64                `json:"binding_generation,omitempty"`
+	OnSessionLost      AppSessionLostPolicy `json:"on_session_lost,omitempty"`
+	CleanupStatus      string               `json:"cleanup_status,omitempty"` // "none" | "detached" | "released" | "cleanup_pending" | "cleanup_failed"
+	ReadinessLevel     AppReadinessLevel    `json:"readiness_level,omitempty"`
+	RecipeID           string               `json:"recipe_id,omitempty"`
+	RecipeRevision     string               `json:"recipe_revision,omitempty"`
+	RecipeTitle        string               `json:"recipe_title,omitempty"`
+	RecipeWorkflowFile string               `json:"recipe_workflow_file,omitempty"`
+	AccountID          string               `json:"account_id,omitempty"`
+	AccountLabel       string               `json:"account_label,omitempty"`
+	Provider           ProviderType         `json:"provider,omitempty"`
+	AssignedGPU        AcceleratorType      `json:"assigned_gpu,omitempty"`
+	GPUIndices         []int                `json:"gpu_indices,omitempty"`
+	HourlyCostUSD      float64              `json:"hourly_cost_usd,omitempty"`
+	RemoteGPUName      string               `json:"remote_gpu_name,omitempty"`
+	FreeTierActive     bool                 `json:"free_tier_active"`
+	RemotePort         int                  `json:"remote_port"`
+	LocalPort          int                  `json:"local_port,omitempty"`
+	LocalBridgeActive  bool                 `json:"local_bridge_active"`
+	LocalURL           string               `json:"local_url,omitempty"`
+	WebProxyURL        string               `json:"web_proxy_url"`
+	IdleAutoStopMin    int                  `json:"idle_auto_stop_min"`
+	AutoResumeEnabled  bool                 `json:"auto_resume_enabled"`
+	FailoverCount      int                  `json:"failover_count"`
+	LastFailoverNote   string               `json:"last_failover_note,omitempty"`
+	SelectedModelID    string               `json:"selected_model_id,omitempty"`
+	SelectedModelName  string               `json:"selected_model_name,omitempty"`
+	ModelDownloadURL   string               `json:"model_download_url,omitempty"`
+	CheckpointDir      string               `json:"checkpoint_dir,omitempty"`
+	CustomRepoURL      string               `json:"custom_repo_url,omitempty"`
+	CustomCommand      string               `json:"custom_command,omitempty"`
+	Provides           []string             `json:"provides,omitempty"`
+	MediaAPIBase       string               `json:"media_api_base,omitempty"`
+	StudioRoute        string               `json:"studio_route,omitempty"`
+	LaunchMode         string               `json:"launch_mode,omitempty"`
+	ErrorMessage       string               `json:"error_message,omitempty"`
+	DeployLogs         []string             `json:"deploy_logs,omitempty"`
+	StartedAt          time.Time            `json:"started_at"`
+	LastActiveAt       time.Time            `json:"last_active_at"`
 }
 
 // AppLaunchRequest launches a curated AI App template or community JSON plugin with explicit GPU & model config.
 type AppLaunchRequest struct {
-	TemplateID         string          `json:"template_id"`
-	Name               string          `json:"name,omitempty"`
-	SessionID          string          `json:"session_id,omitempty"`    // Optional: 0ms attach to an existing idle/workbench-grabbed GPU session
-	LaunchOpID         string          `json:"launch_op_id,omitempty"`  // Optional client-correlated launch operation ID for safe cancel fencing
-	PreferredGPU       AcceleratorType `json:"preferred_gpu,omitempty"`
-	AccountID          string          `json:"account_id,omitempty"`
-	Strategy           RoutingStrategy `json:"strategy,omitempty"`
-	SelectedModelID    string          `json:"selected_model_id,omitempty"`
-	ModelDownloadURL   string          `json:"model_download_url,omitempty"`
-	PreferredLocalPort int             `json:"preferred_local_port,omitempty"`
-	IdleAutoStopMin    int             `json:"idle_auto_stop_min,omitempty"`
-	AutoResumeEnabled  *bool           `json:"auto_resume_enabled,omitempty"`
-	CustomRepoURL      string          `json:"custom_repo_url,omitempty"`
-	CustomCommand      string          `json:"custom_command,omitempty"`
-	CustomRemotePort   int             `json:"custom_remote_port,omitempty"`
-	LaunchMode         string          `json:"launch_mode,omitempty"`        // "headless" (default for media.v1 engines) | "native_webui"
-	AutoFallback       *bool           `json:"auto_fallback,omitempty"`      // Allow falling back to another GPU tier if requested tier is out of stock
-	QueueRetryEnabled  bool            `json:"queue_retry_enabled,omitempty"` // Enable safe polite-backoff GPU waitlist when Colab returns 412/503 or pool is busy
-	QueueMaxWaitSec    int             `json:"queue_max_wait_sec,omitempty"` // Waitlist deadline in seconds (default 600, max 1800)
+	TemplateID         string               `json:"template_id"`
+	Name               string               `json:"name,omitempty"`
+	SessionID          string               `json:"session_id,omitempty"`    // Optional: 0ms attach to an existing idle/workbench-grabbed GPU session
+	LaunchOpID         string               `json:"launch_op_id,omitempty"`  // Optional client-correlated launch operation ID for safe cancel fencing
+	PreferredGPU       AcceleratorType      `json:"preferred_gpu,omitempty"`
+	AccountID          string               `json:"account_id,omitempty"`
+	Strategy           RoutingStrategy      `json:"strategy,omitempty"`
+	SelectedModelID    string               `json:"selected_model_id,omitempty"`
+	ModelDownloadURL   string               `json:"model_download_url,omitempty"`
+	PreferredLocalPort int                  `json:"preferred_local_port,omitempty"`
+	IdleAutoStopMin    int                  `json:"idle_auto_stop_min,omitempty"`
+	AutoResumeEnabled  *bool                `json:"auto_resume_enabled,omitempty"`
+	OnSessionLost      AppSessionLostPolicy `json:"on_session_lost,omitempty"`      // "ask" | "stop" | "auto_resume"
+	IgnoreVRAMWarning  bool                 `json:"ignore_vram_warning,omitempty"`  // Explicit user override when chosen GPU has less VRAM than model minimum
+	CustomRepoURL      string               `json:"custom_repo_url,omitempty"`
+	CustomCommand      string               `json:"custom_command,omitempty"`
+	CustomRemotePort   int                  `json:"custom_remote_port,omitempty"`
+	LaunchMode         string               `json:"launch_mode,omitempty"`        // "headless" (default for media.v1 engines) | "native_webui"
+	AutoFallback       *bool                `json:"auto_fallback,omitempty"`      // Allow falling back to another GPU tier if requested tier is out of stock
+	QueueRetryEnabled  bool                 `json:"queue_retry_enabled,omitempty"` // Enable safe polite-backoff GPU waitlist when Colab returns 412/503 or pool is busy
+	QueueMaxWaitSec    int                  `json:"queue_max_wait_sec,omitempty"` // Waitlist deadline in seconds (default 600, max 1800)
 
 	// v1.2 Multi-provider & multi-GPU allocation controls (backward-compatible omitempty)
 	Provider              ProviderType `json:"provider,omitempty"`
@@ -494,6 +543,160 @@ type CheckpointResumeRequest struct {
 	PreferredGPU  AcceleratorType `json:"preferred_gpu,omitempty"`
 	Strategy      RoutingStrategy `json:"strategy,omitempty"`
 	ResumeCommand string          `json:"resume_command,omitempty"`
+	AutoFallback  *bool           `json:"auto_fallback,omitempty"`
+}
+
+// ============================================================================
+// v1.2.1 Persistent Async Operations (`/api/v1/operations`) & Cloud Model Installer
+// ============================================================================
+
+type OperationKind string
+
+const (
+	OperationKindAppLaunch         OperationKind = "app_launch"
+	OperationKindComfyModelInstall OperationKind = "comfy_model_install"
+)
+
+type OperationPhase string
+
+const (
+	OpPhaseAccepted             OperationPhase = "accepted"
+	OpPhaseAttaching            OperationPhase = "attaching"
+	OpPhaseAllocating           OperationPhase = "allocating"
+	OpPhaseWaiting              OperationPhase = "waiting"
+	OpPhasePreparing            OperationPhase = "preparing"
+	OpPhaseAssets               OperationPhase = "assets"
+	OpPhaseVerifying            OperationPhase = "verifying"
+	OpPhaseAwaitingConfirmation OperationPhase = "awaiting_confirmation"
+	OpPhaseReady                OperationPhase = "ready"
+	OpPhaseCancelRequested      OperationPhase = "cancel_requested"
+	OpPhaseCleanup              OperationPhase = "cleanup"
+	OpPhaseCanceled             OperationPhase = "canceled"
+	OpPhaseCleanupFailed        OperationPhase = "cleanup_failed"
+	OpPhaseFailed               OperationPhase = "failed"
+)
+
+type OperationBinding struct {
+	OperationID       string `json:"operation_id"`
+	InstanceID        string `json:"instance_id,omitempty"`
+	SessionID         string `json:"session_id,omitempty"`
+	LeaseID           string `json:"lease_id,omitempty"`
+	BindingGeneration int64  `json:"binding_generation"`
+	ReusedSession     bool   `json:"reused_session,omitempty"`
+	TemplateID        string `json:"template_id,omitempty"`
+}
+
+type OperationProgress struct {
+	Stage           string  `json:"stage,omitempty"` // "acquire_gpu" | "setup_env" | "download_models" | "verify" | "ready"
+	StageIndex      int     `json:"stage_index,omitempty"`
+	StageTotal      int     `json:"stage_total,omitempty"`
+	AssetIndex      int     `json:"asset_index,omitempty"`
+	AssetTotal      int     `json:"asset_total,omitempty"`
+	AssetName       string  `json:"asset_name,omitempty"`
+	DownloadedBytes int64   `json:"downloaded_bytes,omitempty"`
+	TotalBytes      int64   `json:"total_bytes,omitempty"`
+	SpeedBps        float64 `json:"speed_bps,omitempty"`
+	ETASeconds      int     `json:"eta_seconds,omitempty"`
+	Percent         *int    `json:"percent,omitempty"` // nil when total length is unknown
+	Message         string  `json:"message,omitempty"`
+	MessageZh       string  `json:"message_zh,omitempty"`
+}
+
+type OperationCleanup struct {
+	Status      string `json:"status"` // "none" | "detached" | "released" | "cleanup_pending" | "cleanup_failed"
+	Message     string `json:"message,omitempty"`
+	MessageZh   string `json:"message_zh,omitempty"`
+	RetainedGPU bool   `json:"retained_gpu,omitempty"`
+	StillBilling bool  `json:"still_billing,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
+type ComfyModelInstallInputItem struct {
+	Filename string `json:"filename,omitempty"`
+	Category string `json:"category,omitempty"`
+	URL      string `json:"url,omitempty"`
+}
+
+type ComfyModelInstallRequest struct {
+	InstanceID   string                       `json:"instance_id"`
+	WorkflowName string                       `json:"workflow_name,omitempty"`
+	Items        []ComfyModelInstallInputItem `json:"items"`
+}
+
+type ComfyModelInstallItem struct {
+	Filename       string `json:"filename"`
+	Category       string `json:"category"`
+	URL            string `json:"url"`
+	SourceHost     string `json:"source_host"`
+	SizeBytes      int64  `json:"size_bytes,omitempty"`
+	SizeKnown      bool   `json:"size_known"`
+	AlreadyPresent bool   `json:"already_present,omitempty"`
+	Status         string `json:"status"` // "pending" | "present" | "downloading" | "installed" | "failed" | "skipped"
+	Error          string `json:"error,omitempty"`
+}
+
+type ComfyModelUnknownItem struct {
+	Name     string `json:"name"`
+	Category string `json:"category,omitempty"`
+	Reason   string `json:"reason"`
+	ReasonZh string `json:"reason_zh,omitempty"`
+}
+
+type ComfyModelInstallPlan struct {
+	PlanVersion        string                  `json:"plan_version"`
+	InstanceID         string                  `json:"instance_id"`
+	SessionID          string                  `json:"session_id"`
+	WorkflowName       string                  `json:"workflow_name,omitempty"`
+	TargetDir          string                  `json:"target_dir"`
+	Items              []ComfyModelInstallItem `json:"items"`
+	UnknownItems       []ComfyModelUnknownItem `json:"unknown_items,omitempty"`
+	TotalDownloadBytes int64                   `json:"total_download_bytes"`
+	UnknownSizeCount   int                     `json:"unknown_size_count,omitempty"`
+	DiskFreeBytes      int64                   `json:"disk_free_bytes,omitempty"`
+	DiskKnown          bool                    `json:"disk_known"`
+	DiskSufficient     bool                    `json:"disk_sufficient"`
+	RequiredVRAMGB     int                     `json:"required_vram_gb,omitempty"`
+	SessionVRAMGB      int                     `json:"session_vram_gb,omitempty"`
+	VRAMSufficient     bool                    `json:"vram_sufficient"`
+	CreatedAt          time.Time               `json:"created_at"`
+	ExpiresAt          time.Time               `json:"expires_at"`
+}
+
+type Operation struct {
+	ID                string                 `json:"id"`
+	Kind              OperationKind          `json:"kind"`
+	Phase             OperationPhase         `json:"phase"`
+	Revision          int64                  `json:"revision"`
+	ControlGeneration int64                  `json:"control_generation"`
+	IdempotencyKey    string                 `json:"idempotency_key,omitempty"`
+	InstanceID        string                 `json:"instance_id,omitempty"`
+	TemplateID        string                 `json:"template_id,omitempty"`
+	TargetLabel       string                 `json:"target_label,omitempty"`
+	Binding           *OperationBinding      `json:"binding,omitempty"`
+	Progress          *OperationProgress     `json:"progress,omitempty"`
+	Cleanup           *OperationCleanup      `json:"cleanup,omitempty"`
+	Plan              *ComfyModelInstallPlan `json:"plan,omitempty"`
+	Instance          *AppInstance           `json:"instance,omitempty"`
+	Error             string                 `json:"error,omitempty"`
+	ErrorCode         string                 `json:"error_code,omitempty"`
+	Logs              []string               `json:"logs,omitempty"`
+	LogTotal          int                    `json:"log_total,omitempty"`
+	CreatedAt         time.Time              `json:"created_at"`
+	UpdatedAt         time.Time              `json:"updated_at"`
+	CompletedAt       *time.Time             `json:"completed_at,omitempty"`
+}
+
+type CreateOperationRequest struct {
+	Kind       OperationKind             `json:"kind"`
+	Launch     *AppLaunchRequest         `json:"launch,omitempty"`
+	ComfyModel *ComfyModelInstallRequest `json:"comfy_model,omitempty"`
+}
+
+type PatchOperationRequest struct {
+	Action                    string `json:"action"` // "confirm" | "cancel"
+	PlanVersion               string `json:"plan_version,omitempty"`
+	ExpectedControlGeneration int64  `json:"expected_control_generation,omitempty"`
+	ReleaseGPU                bool   `json:"release_gpu,omitempty"`
 }
 
 // SavingsReceiptStats powers the 1-click Shareable Compute Savings Poster (100% PII-redacted).
@@ -525,4 +728,5 @@ const (
 	WSEventLLMGateway      WSEventType = "llm_gateway_updated"
 	WSEventAppInstance     WSEventType = "app_instance_updated"
 	WSEventCheckpointRelay WSEventType = "checkpoint_relay"
+	WSEventOperation       WSEventType = "operation_updated"
 )

@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  CloudDownload,
   Copy,
   Cpu,
   ExternalLink,
@@ -34,16 +35,18 @@ import type {
   AppCategory,
   AppInstance,
   AppLaunchRequest,
+  AppOperation,
   AppPluginManifest,
   AppTemplate,
   CheckpointPolicy,
   CheckpointRecord,
+  ComfyModelInstallInputItem,
   LLMGatewayStatus,
   QuotaSummary,
   RuntimeSession,
   WSEvent,
 } from '../types';
-import { api, formatBytes } from '../lib/api';
+import { api, APIError, formatBytes } from '../lib/api';
 import {
   classifySessionReusability,
   clearRequestedReuseSessionIdFromUrl,
@@ -69,6 +72,7 @@ import {
   IDLE_SHUTDOWN_PRESETS,
   getGpuOptionMeta,
 } from '../components/ui/AppLaunchDrawer';
+import { ComfyModelInstallerModal } from '../components/ui/ComfyModelInstallerModal';
 import {
   ActionButton,
   DialogModal,
@@ -656,6 +660,36 @@ export function AppStorePage({
   const [pinnedReuseLoading, setPinnedReuseLoading] = useState<boolean>(false);
   const [llmStatus, setLlmStatus] = useState<LLMGatewayStatus | null>(null);
   const [pluginModalOpen, setPluginModalOpen] = useState(false);
+  const [operations, setOperations] = useState<AppOperation[]>([]);
+  const [modelInstallerState, setModelInstallerState] = useState<{
+    instanceId: string;
+    workflowName: string;
+    items: ComfyModelInstallInputItem[];
+  } | null>(null);
+
+  const activeOperations = useMemo(
+    () =>
+      operations.filter(
+        (op) =>
+          op.phase !== 'ready' &&
+          op.phase !== 'canceled' &&
+          op.phase !== 'failed' &&
+          op.phase !== 'cleanup_failed',
+      ),
+    [operations],
+  );
+
+  // Track sessions currently being attached/booted by OUR OWN active launch operation
+  // so top pin banner & drawer never falsely self-warn "暂不可复用".
+  const ownActiveLaunchSessionIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const op of activeOperations) {
+      if (op.kind === 'app_launch' && op.binding?.session_id) {
+        ids.add(op.binding.session_id);
+      }
+    }
+    return ids;
+  }, [activeOperations]);
 
   const busyAppSessionIds = useMemo(() => {
     const ids = new Set<string>();
@@ -685,6 +719,35 @@ export function AppStorePage({
   }, [instances, llmStatus]);
 
   const busyAppSessionIdSet = useMemo(() => new Set(busyAppSessionIds), [busyAppSessionIds]);
+
+  // Parse `?install_models=<base64url>` deep-link from ComfyUI's non-intrusive floating helper
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const raw = params.get('install_models');
+    if (!raw) return;
+    try {
+      const b64 = raw.replace(/-/g, '+').replace(/_/g, '/');
+      const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+      const bin = atob(padded);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const decoded = JSON.parse(new TextDecoder().decode(bytes)) as {
+        instance_id?: string;
+        workflow_name?: string;
+        items?: ComfyModelInstallInputItem[];
+      };
+      const targetId = decoded.instance_id?.trim() || '';
+      const wfName = decoded.workflow_name?.trim() || 'ComfyUI';
+      const items = Array.isArray(decoded.items) ? decoded.items : [];
+      setModelInstallerState({ instanceId: targetId, workflowName: wfName, items });
+      params.delete('install_models');
+      const cleanQs = params.toString();
+      window.history.replaceState({}, '', `${window.location.pathname}${cleanQs ? `?${cleanQs}` : ''}`);
+    } catch {
+      // ignore malformed install_models payload
+    }
+  }, []);
 
   const clearPinnedReuseSession = useCallback(() => {
     clearRequestedReuseSessionIdFromUrl();
@@ -830,17 +893,19 @@ export function AppStorePage({
     const seq = ++requestSeqRef.current;
 
     try {
-      const [insts, pol, ckpts, llmSt] = await Promise.all([
+      const [insts, pol, ckpts, llmSt, ops] = await Promise.all([
         v11Api.getAppInstances(ctrl.signal),
         v11Api.getCheckpointPolicy(ctrl.signal),
         v11Api.listCheckpoints(ctrl.signal),
         v11Api.getLLMStatus(ctrl.signal).catch(() => null),
+        v11Api.listOperations(false, ctrl.signal).catch(() => null),
       ]);
       if (!mountedRef.current || ctrl.signal.aborted || seq !== requestSeqRef.current) return;
       setInstances(insts);
       setPolicy(pol);
       setCheckpoints(ckpts);
       if (llmSt) setLlmStatus(llmSt);
+      if (Array.isArray(ops)) setOperations(ops);
       setLoadError(null);
     } catch (err) {
       if (!mountedRef.current || ctrl.signal.aborted || isAbortError(err) || seq !== requestSeqRef.current) {
@@ -874,6 +939,23 @@ export function AppStorePage({
         setLlmStatus(evt.payload as LLMGatewayStatus);
         return;
       }
+      if (evt?.type === 'operation_updated' && evt.payload && typeof evt.payload === 'object') {
+        const nextOp = evt.payload as AppOperation;
+        setOperations((prev) => {
+          const idx = prev.findIndex((o) => o.id === nextOp.id);
+          if (idx >= 0) {
+            if (nextOp.revision < prev[idx].revision) return prev;
+            const copy = [...prev];
+            copy[idx] = nextOp;
+            return copy;
+          }
+          return [nextOp, ...prev];
+        });
+        if (nextOp.phase === 'ready' || nextOp.phase === 'failed' || nextOp.phase === 'canceled') {
+          scheduleDynamicRefresh();
+        }
+        return;
+      }
       if (evt?.type === 'app_instance_updated' || evt?.type === 'checkpoint_relay') {
         scheduleDynamicRefresh();
       }
@@ -898,20 +980,23 @@ export function AppStorePage({
   const hasStartingInstance = useMemo(
     () =>
       Boolean(launchingId) ||
+      activeOperations.length > 0 ||
       instances.some((i) => i.state === 'starting' || i.state === 'failover'),
-    [launchingId, instances],
+    [launchingId, activeOperations.length, instances],
   );
 
-  // Fast 1.5s poll while any app is allocating/installing so live progress % and deploy logs stream smoothly.
+  // Single unified 1.5s poll while any launch/download operation is active (survives page refresh!)
   useEffect(() => {
     if (!hasStartingInstance) return;
     const pollId = window.setInterval(() => {
-      void v11Api
-        .getAppInstances()
-        .then((next) => {
-          if (mountedRef.current) setInstances(next);
-        })
-        .catch(() => undefined);
+      void Promise.all([
+        v11Api.getAppInstances().catch(() => null),
+        v11Api.listOperations(false).catch(() => null),
+      ]).then(([nextInsts, nextOps]) => {
+        if (!mountedRef.current) return;
+        if (Array.isArray(nextInsts)) setInstances(nextInsts);
+        if (Array.isArray(nextOps)) setOperations(nextOps);
+      });
     }, 1500);
     return () => window.clearInterval(pollId);
   }, [hasStartingInstance]);
@@ -1064,34 +1149,75 @@ export function AppStorePage({
       setDrawerLaunchError(null);
       setActionBanner(null);
       try {
-        const launched = await v11Api.launchApp(reqWithOp);
-        if (!mountedRef.current) return;
-        setLastFailedLaunchReq(null);
-        setDrawerLaunchError(null);
-        setDrawerTemplate(null);
-        if (reqWithOp.session_id) {
-          setPinnedReuseSessionId((prev) => {
-            if (prev === reqWithOp.session_id) {
-              clearRequestedReuseSessionIdFromUrl();
-              setPendingReuseSessionId(null);
-              return null;
-            }
-            return prev;
-          });
+        // P0 Async Operation: prefer detached `POST /api/v1/operations` (202 + opId) so
+        // refreshing or closing the drawer NEVER aborts a long cloud deployment.
+        let asyncAccepted = false;
+        try {
+          const op = await v11Api.createOperation(
+            { kind: 'app_launch', launch: reqWithOp },
+            launchOpId,
+          );
+          if (!mountedRef.current) return;
+          asyncAccepted = true;
+          setOperations((prev) => [op, ...prev.filter((o) => o.id !== op.id)]);
+          setLastFailedLaunchReq(null);
+          setDrawerLaunchError(null);
+          // Safe to close drawer immediately once the server persisted `accepted` + opId!
+          setDrawerTemplate(null);
+          if (reqWithOp.session_id) {
+            setPinnedReuseSessionId((prev) => {
+              if (prev === reqWithOp.session_id) {
+                clearRequestedReuseSessionIdFromUrl();
+                setPendingReuseSessionId(null);
+                return null;
+              }
+              return prev;
+            });
+          }
+          void refreshDynamic();
+          showToast(
+            zh
+              ? `已提交后台部署（${op.id.slice(0, 11)}），可在页面顶部查看实时阶段进度，刷新页面不会中断`
+              : `Deployment queued in background (${op.id.slice(0, 11)}) — safe to refresh or browse away`,
+            'ok',
+          );
+        } catch (opErr) {
+          // Graceful backward compatibility when running against an older un-restarted desktop daemon (404).
+          if (!(opErr instanceof APIError && opErr.status === 404)) {
+            throw opErr;
+          }
         }
-        await refreshDynamic();
-        const verifiedAddr = extractVerifiedLocalHostPort(launched);
-        const gpuLabel = launched.assigned_gpu ?? reqWithOp.preferred_gpu ?? 'GPU';
-        showToast(
-          verifiedAddr
-            ? zh
-              ? `🎉 「${launched.name_zh}」已在 ${gpuLabel} 启动！本机直连 ${verifiedAddr}`
-              : `🎉 "${launched.name}" is live on ${gpuLabel} (${verifiedAddr})`
-            : zh
-              ? `🎉 「${launched.name_zh}」已在云端 ${gpuLabel} 启动`
-              : `🎉 "${launched.name}" launched on ${gpuLabel}`,
-          'ok',
-        );
+
+        if (!asyncAccepted) {
+          const launched = await v11Api.launchApp(reqWithOp);
+          if (!mountedRef.current) return;
+          setLastFailedLaunchReq(null);
+          setDrawerLaunchError(null);
+          setDrawerTemplate(null);
+          if (reqWithOp.session_id) {
+            setPinnedReuseSessionId((prev) => {
+              if (prev === reqWithOp.session_id) {
+                clearRequestedReuseSessionIdFromUrl();
+                setPendingReuseSessionId(null);
+                return null;
+              }
+              return prev;
+            });
+          }
+          await refreshDynamic();
+          const verifiedAddr = extractVerifiedLocalHostPort(launched);
+          const gpuLabel = launched.assigned_gpu ?? reqWithOp.preferred_gpu ?? 'GPU';
+          showToast(
+            verifiedAddr
+              ? zh
+                ? `「${launched.name_zh}」已在 ${gpuLabel} 启动（本机直连 ${verifiedAddr}）`
+                : `"${launched.name}" is live on ${gpuLabel} (${verifiedAddr})`
+              : zh
+                ? `「${launched.name_zh}」已在云端 ${gpuLabel} 启动`
+                : `"${launched.name}" launched on ${gpuLabel}`,
+            'ok',
+          );
+        }
       } catch (err) {
         const rawErr = err instanceof Error ? err.message : String(err);
         if (mountedRef.current) {
@@ -1182,19 +1308,21 @@ export function AppStorePage({
         return next;
       });
       try {
-        await v11Api.stopAppInstance(inst.id, opts);
+        const stopped = await v11Api.stopAppInstance(inst.id, opts);
         await refreshDynamic();
+        const receipt = stopped && typeof stopped === 'object' ? stopped.cleanup_status : undefined;
+        const isDetached = receipt === 'detached' || (!receipt && keepsBorrowedGpu);
         showToast(
-          keepsBorrowedGpu
+          isDetached
             ? zh
-              ? `已安全停止应用「${inst.name_zh}」（复用的云端显卡已保留，可继续在工作台使用）`
-              : `Stopped "${inst.name}" while keeping your reused GPU session alive`
+              ? `已关闭应用「${inst.name_zh}」· 原云端显卡仍在线（如在计费请按需在工作台释放）`
+              : `Stopped "${inst.name}" · Reused GPU session remains online (check Workbench if billing)`
             : force
               ? zh
-                ? `已强制停止「${inst.name_zh}」并立即释放云端显卡`
+                ? `已强制停止「${inst.name_zh}」并释放云端显卡`
                 : `Force-stopped "${inst.name}" and released cloud GPU`
               : zh
-                ? `已安全停止「${inst.name_zh}」并释放云端显卡`
+                ? `已关闭「${inst.name_zh}」并释放云端显卡`
                 : `Stopped "${inst.name}" and released cloud GPU`,
           'ok',
         );
@@ -1338,18 +1466,18 @@ export function AppStorePage({
         title={zh ? 'AI 应用商店' : 'AI App Store'}
         subtitle={
           zh
-            ? '把 Google AI Ultra 96GB G4 / H100 与免费 T4 榨干回本：一键部署无审查大模型 (/v1)、WanGP 视频生图全家桶、ComfyUI、Unsloth Studio 零代码微调与第三方插件，用完自动停表防烧 CU。'
-            : 'Turn pooled Colab 96GB G4, H100 & Free T4 GPUs into 1-click Uncensored LLM /v1 APIs, WanGP Video & Image Studio, ComfyUI, Unsloth Fine-Tuning, and custom colabhive-app.json plugins with idle auto-stop.'
+            ? '在云端显卡上一键运行 AI 应用，明确选卡、过程透明、用完按需保留或释放。'
+            : 'Launch AI apps on pooled cloud GPUs with explicit card selection, clear progress, and honest teardown.'
         }
         badge={
-          <StatusPill tone="emerald" dot pulse={activeInstances.length > 0}>
+          <StatusPill tone={activeInstances.length > 0 ? 'emerald' : 'neutral'} dot pulse={activeInstances.length > 0}>
             {activeInstances.length > 0
               ? zh
-                ? `${activeInstances.length} 个应用运行中`
-                : `${activeInstances.length} Running`
+                ? `${activeInstances.length} 个应用活动中`
+                : `${activeInstances.length} Active`
               : zh
-                ? '空闲 · 0 消耗'
-                : 'Idle · 0 Burn'}
+                ? '当前无运行应用'
+                : 'No Active Apps'}
           </StatusPill>
         }
         actions={
@@ -1394,10 +1522,11 @@ export function AppStorePage({
         </div>
       )}
 
-      {/* Honest Live Load Error Banner */}
+      {/* Pinned Reuse Session Banner (scoped by own active operation to prevent false self-occupancy) */}
       {pinnedReuseSessionId && (() => {
+        const isOwnActiveDeploy = ownActiveLaunchSessionIds.has(pinnedReuseSessionId);
         const isReadyPin = pinnedReuseKind === 'reusable' && Boolean(pinnedReuseSession);
-        const isBlockedPin = !pinnedReuseLoading && !isReadyPin;
+        const isBlockedPin = !pinnedReuseLoading && !isReadyPin && !isOwnActiveDeploy;
         return (
           <div
             role="status"
@@ -1423,15 +1552,20 @@ export function AppStorePage({
                   ? zh
                     ? `正在校验待复用 GPU 实例（${pinnedReuseSessionId}）状态…`
                     : `Verifying pinned GPU session (${pinnedReuseSessionId})...`
-                  : isReadyPin && pinnedReuseSession
+                  : isOwnActiveDeploy
                     ? zh
-                      ? `已锁定你刚抢到的 ${pinnedReuseSession.accelerator} 实例（${pinnedReuseSession.name}）— 点击下方任意应用卡片即可 0 秒直接复用部署！`
-                      : `Locked your ready ${pinnedReuseSession.accelerator} session (${pinnedReuseSession.name}) — pick any app below to deploy in 0s!`
-                    : zh
-                      ? `锁定的 GPU 实例（${pinnedReuseSessionId}）暂不可复用：${describeSessionReuseBlockReason(pinnedReuseSession, busyAppSessionIdSet, true)}（为防误开新卡，复用提交将保持锁定，可取消锁定改用新卡）`
-                      : `Pinned GPU session (${pinnedReuseSessionId}) is currently unavailable: ${describeSessionReuseBlockReason(pinnedReuseSession, busyAppSessionIdSet, false)} (Clear to switch to new GPU)`}
+                      ? `正在为当前部署使用此显卡（${pinnedReuseSession?.accelerator || ''} ${pinnedReuseSessionId}）`
+                      : `Using this GPU session (${pinnedReuseSessionId}) for your active deployment`
+                    : isReadyPin && pinnedReuseSession
+                      ? zh
+                        ? `已选定空闲显卡 ${pinnedReuseSession.accelerator}（${pinnedReuseSession.name}）— 点击下方任意应用即可直接复用启动`
+                        : `Selected ready ${pinnedReuseSession.accelerator} session (${pinnedReuseSession.name}) — pick any app below to deploy`
+                      : zh
+                        ? `锁定的 GPU 实例（${pinnedReuseSessionId}）暂不可复用：${describeSessionReuseBlockReason(pinnedReuseSession, busyAppSessionIdSet, true)}（为防误开新卡，复用提交将保持锁定，可取消锁定改用新卡）`
+                        : `Pinned GPU session (${pinnedReuseSessionId}) is currently unavailable: ${describeSessionReuseBlockReason(pinnedReuseSession, busyAppSessionIdSet, false)} (Clear to switch to new GPU)`}
               </span>
             </span>
+            {!isOwnActiveDeploy && (
             <ActionButton
               size="xs"
               variant="secondary"
@@ -1442,9 +1576,10 @@ export function AppStorePage({
                   ? '改用新卡重新分配'
                   : 'Switch to new GPU'
                 : zh
-                  ? '取消锁定'
+                  ? '取消选定'
                   : 'Clear'}
             </ActionButton>
+            )}
           </div>
         );
       })()}
@@ -1581,13 +1716,13 @@ export function AppStorePage({
           padding="md"
           title={
             zh
-              ? `🟢 正在运行的云端应用 (${activeInstances.length})`
-              : `🟢 Running Cloud Studios (${activeInstances.length})`
+              ? `运行与准备中的应用 (${activeInstances.length})`
+              : `Active Cloud Apps (${activeInstances.length})`
           }
           subtitle={
             zh
-              ? '实时展示所用显卡、执行账号、已加载模型与阶段进度，用完点击停止即可立即释放 GPU'
-              : 'Live GPU, account, loaded model, and stage progress — stop anytime to release cloud VRAM.'
+              ? '实时显示显卡、账号、已加载模型与阶段进度；用完可按需保留或释放显卡'
+              : 'Live GPU, account, loaded model, and structured stage progress.'
           }
         >
           <div className="space-y-3.5">
@@ -1642,19 +1777,27 @@ export function AppStorePage({
                         >
                           {inst.state === 'starting'
                             ? zh
-                              ? `启动中 ${pct}%`
-                              : `Starting ${pct}%`
+                              ? `准备中 ${pct}%`
+                              : `Preparing ${pct}%`
                             : inst.state === 'failover'
                               ? zh
-                                ? `换号续跑中 ${pct}%`
+                                ? `恢复中 ${pct}%`
                                 : `Relaying ${pct}%`
                               : inst.state === 'error'
                                 ? zh
-                                  ? '异常'
-                                  : 'Error'
-                                : zh
-                                  ? '运行就绪'
-                                  : 'Running'}
+                                  ? '需要你处理'
+                                  : 'Action Needed'
+                                : inst.readiness_level === 'recipe_ready'
+                                  ? zh
+                                    ? '可以出图了'
+                                    : 'Ready to Run'
+                                  : inst.template_id === 'comfyui'
+                                    ? zh
+                                      ? '编辑器已就绪'
+                                      : 'Editor Ready'
+                                    : zh
+                                      ? '运行中'
+                                      : 'Running'}
                         </StatusPill>
                       </div>
 
@@ -1665,10 +1808,10 @@ export function AppStorePage({
                           tone={inst.free_tier_active ? 'emerald' : 'amber'}
                           mono
                         >
-                          {`⚡ ${gpuMeta.label} (${gpuMeta.vramLabel}) · ${sanitizeAccountLabel(inst.account_label, zh)}`}
+                          {`${gpuMeta.label} (${gpuMeta.vramLabel}) · ${sanitizeAccountLabel(inst.account_label, zh)}`}
                         </StatusPill>
                         <StatusPill size="xs" tone="neutral" icon={<Package />}>
-                          {`📦 ${modelLabel}`}
+                          {modelLabel}
                         </StatusPill>
                       </div>
 
@@ -1678,10 +1821,13 @@ export function AppStorePage({
                           <span className="text-fg-secondary truncate">
                             {inst.error_message ||
                               (zh
-                                ? inst.status_step_zh || '应用已在云端显卡运行中'
-                                : inst.status_step || 'Running on cloud GPU')}
+                                ? inst.progress?.message_zh || inst.status_step_zh || '应用已在云端显卡运行中'
+                                : inst.progress?.message || inst.status_step || 'Running on cloud GPU')}
                           </span>
                           <span className="ch-num text-[11.5px] font-semibold text-fg-muted shrink-0">
+                            {inst.progress?.asset_total && inst.progress.asset_total > 0 && inst.state === 'starting'
+                              ? `${inst.progress.asset_index ?? 1}/${inst.progress.asset_total} · `
+                              : ''}
                             {pct}%
                           </span>
                         </div>
@@ -1699,7 +1845,7 @@ export function AppStorePage({
                       </div>
                     </div>
 
-                    {/* Open UI + Restart + Stop */}
+                    {/* Open UI + Cloud Model Installer + Restart + Stop */}
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
                       <ActionButton
                         size="md"
@@ -1715,8 +1861,30 @@ export function AppStorePage({
                         icon={<ExternalLink />}
                         onClick={() => handleOpenAppUI(inst)}
                       >
-                        {zh ? '打开界面' : 'Open Studio'}
+                        {inst.readiness_level === 'recipe_ready' && inst.recipe_title
+                          ? zh
+                            ? `打开 ${inst.recipe_title}`
+                            : `Open ${inst.recipe_title}`
+                          : zh
+                            ? '打开界面'
+                            : 'Open Studio'}
                       </ActionButton>
+                      {inst.template_id === 'comfyui' && inst.state === 'running' && (
+                        <ActionButton
+                          size="sm"
+                          variant="secondary"
+                          icon={<CloudDownload />}
+                          onClick={() =>
+                            setModelInstallerState({
+                              instanceId: inst.id,
+                              workflowName: inst.recipe_title || 'ComfyUI',
+                              items: [],
+                            })
+                          }
+                        >
+                          {zh ? '装模型到云端' : 'Install Cloud Models'}
+                        </ActionButton>
+                      )}
                       {inst.state === 'starting' ? (
                         <ActionButton
                           size="sm"
@@ -1793,9 +1961,8 @@ export function AppStorePage({
                   {/* Collapsible Live / Recent App Deployment Logs */}
                   {(inst.state === 'starting' || inst.state === 'failover' || (inst.deploy_logs?.length ?? 0) > 0) && (() => {
                     const instLogs = inst.deploy_logs ?? [];
-                    const logsOpen =
-                      logPanelPrefByInstId[inst.id] ??
-                      (inst.state === 'starting' || inst.state === 'failover' || inst.state === 'error');
+                    // Logs stay collapsed by default and only auto-expand on error so progress remains calm.
+                    const logsOpen = logPanelPrefByInstId[inst.id] ?? inst.state === 'error';
                     return (
                       <div
                         className="rounded-xl border overflow-hidden"
@@ -2142,7 +2309,11 @@ export function AppStorePage({
       {/* 5. Launchable Core Apps & Community Plugins Grid (Symmetrical 2-column layout, pinned footers) */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-stretch">
         {filteredTemplates.map((tpl, idx) => {
-          const runningInst = activeInstances.find((i) => i.template_id === tpl.id);
+          // Only treat actively running/starting/failover/stopping instances as occupying the launch CTA;
+          // an errored instance must NEVER block launching fresh!
+          const runningInst = activeInstances.find(
+            (i) => i.template_id === tpl.id && i.state !== 'error',
+          );
           const isLaunching = launchingId === tpl.id;
           const canOpenRunning = Boolean(
             runningInst &&
@@ -2246,9 +2417,13 @@ export function AppStorePage({
                       ? zh
                         ? '云端模式不可启动'
                         : 'Disabled in Cloud Mode'
-                      : zh
-                        ? '选择模型与显卡启动'
-                        : 'Configure & Launch'}
+                      : pinnedReuseKind === 'reusable' && pinnedReuseSession
+                        ? zh
+                          ? `用 ${pinnedReuseSession.accelerator} 启动`
+                          : `Launch on ${pinnedReuseSession.accelerator}`
+                        : zh
+                          ? '选择模型与显卡启动'
+                          : 'Configure & Launch'}
                   </ActionButton>
                   {tpl.is_plugin && (
                     <ActionButton
@@ -2626,6 +2801,32 @@ export function AppStorePage({
         instance={previewInstance}
         onClose={() => setPreviewInstance(null)}
         zh={zh}
+      />
+
+      <ComfyModelInstallerModal
+        open={Boolean(modelInstallerState)}
+        instance={
+          modelInstallerState
+            ? instances.find(
+                (i) =>
+                  (modelInstallerState.instanceId && i.id === modelInstallerState.instanceId) ||
+                  (!modelInstallerState.instanceId && i.template_id === 'comfyui' && i.state === 'running'),
+              ) ??
+              instances.find((i) => i.template_id === 'comfyui' && i.state === 'running') ??
+              null
+            : null
+        }
+        initialWorkflowName={modelInstallerState?.workflowName ?? ''}
+        initialItems={modelInstallerState?.items ?? []}
+        onClose={() => setModelInstallerState(null)}
+        onCompleted={() => {
+          showToast(
+            zh
+              ? '模型已直接装入云端 ComfyUI 目录（未重启显卡），回到 ComfyUI 点刷新/运行即可出图'
+              : 'Models installed directly to cloud ComfyUI (no VM restart); refresh ComfyUI and click Run.',
+            'ok',
+          );
+        }}
       />
     </div>
   );

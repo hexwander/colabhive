@@ -43,6 +43,7 @@ import {
   isAccountHealthCritical,
   isSSHAccount,
 } from '../lib/providers';
+import { isAccountScheduling } from '../lib/accountOrder';
 import { getSSHNodeDisplayState } from '../lib/sshNodeState';
 import {
   computeAccountCycleMax,
@@ -255,10 +256,24 @@ export function ObservatoryPage({
   const [simTotalGpuHours, setSimTotalGpuHours] = useState<number>(8);
   const [simShards, setSimShards] = useState<number>(4);
 
+  // Exclude archived legacy unsupported provider rows (P1-7) AND non-scheduling accounts
+  // (disabled/paused/expired/revoked in Account Pool) from Observatory totals, health warnings,
+  // Bento quota cards, and matrix pickers — keeping only accounts participating in scheduling
+  // (or still hosting a live running GPU).
+  const supportedAccounts = useMemo(
+    () => filterSupportedPoolAccounts(accounts),
+    [accounts],
+  );
+  const schedulingAccounts = useMemo(
+    () => supportedAccounts.filter((a) => isAccountScheduling(a) || a.active_assignments > 0),
+    [supportedAccounts],
+  );
+  const hiddenNonSchedulingCount = Math.max(0, supportedAccounts.length - schedulingAccounts.length);
+
   const effectiveSelectedAccount = useMemo(() => {
-    if (accounts.length === 0) return null;
-    return accounts.find((a) => a.id === selectedAccountId) ?? accounts[0];
-  }, [accounts, selectedAccountId]);
+    if (schedulingAccounts.length === 0) return null;
+    return schedulingAccounts.find((a) => a.id === selectedAccountId) ?? schedulingAccounts[0];
+  }, [schedulingAccounts, selectedAccountId]);
 
   const specByAcc = useMemo(() => {
     const m = new Map<AcceleratorType, HardwareSpec>();
@@ -269,30 +284,24 @@ export function ObservatoryPage({
     return m;
   }, [hardwareCatalog]);
 
-  // Exclude archived legacy unsupported provider rows from Observatory counts & banners (P1-7).
-  const supportedAccounts = useMemo(
-    () => filterSupportedPoolAccounts(accounts),
-    [accounts],
-  );
-
   // Tier & Provider counts for the Top Filter Strip
   const tierCounts = useMemo(() => {
-    const colabOnly = supportedAccounts.filter((a) => getAccountProvider(a) === 'colab');
+    const colabOnly = schedulingAccounts.filter((a) => getAccountProvider(a) === 'colab');
     return {
-      ALL: supportedAccounts.length,
+      ALL: schedulingAccounts.length,
       AI_ULTRA: colabOnly.filter((a) => a.subscription_tier === 'AI_ULTRA').length,
       PRO_PLUS: colabOnly.filter((a) => a.subscription_tier === 'PRO_PLUS').length,
       PRO: colabOnly.filter((a) => a.subscription_tier === 'PRO').length,
-      SSH: supportedAccounts.filter(isSSHAccount).length,
-      CONTRIBUTOR: supportedAccounts.filter((a) => a.is_contributor).length,
+      SSH: schedulingAccounts.filter(isSSHAccount).length,
+      CONTRIBUTOR: schedulingAccounts.filter((a) => a.is_contributor).length,
     };
-  }, [supportedAccounts]);
+  }, [schedulingAccounts]);
 
   // Aggregate schedulable external SSH GPU slots for the Global Health Eyebrow (P1-8)
   const externalStats = useMemo(() => {
     let sshTotal = 0;
     let sshFree = 0;
-    for (const a of supportedAccounts) {
+    for (const a of schedulingAccounts) {
       if (isSSHAccount(a)) {
         const st = getSSHNodeDisplayState(a, false);
         sshTotal += st.totalSlots;
@@ -302,18 +311,43 @@ export function ObservatoryPage({
       }
     }
     return { sshTotal, sshFree };
-  }, [supportedAccounts]);
+  }, [schedulingAccounts]);
 
   // Global health partition
   const { warningAccounts, abundantAccounts } = useMemo(() => {
     const warn: Account[] = [];
     const ok: Account[] = [];
-    for (const a of supportedAccounts) {
+    for (const a of schedulingAccounts) {
       if (isAccountWarning(a)) warn.push(a);
       else ok.push(a);
     }
     return { warningAccounts: warn, abundantAccounts: ok };
-  }, [supportedAccounts]);
+  }, [schedulingAccounts]);
+
+  // Scheduling-pool remaining & schedulable CU (never inflated by disabled/non-scheduling accounts)
+  const { totalAvailableCu, schedulableCu } = useMemo(() => {
+    if (supportedAccounts.length === 0) {
+      return {
+        totalAvailableCu: summary.total_available_cu,
+        schedulableCu: summary.schedulable_cu,
+      };
+    }
+    let avail = 0;
+    let sched = 0;
+    for (const a of schedulingAccounts) {
+      if (getAccountProvider(a) === 'colab') {
+        avail += Math.max(0, a.paid_cu_balance);
+        sched += Math.max(
+          0,
+          a.schedulable_cu ?? a.paid_cu_balance - (a.guardrails?.min_reserve_cu ?? 0),
+        );
+      }
+    }
+    return {
+      totalAvailableCu: Math.round(avail * 100) / 100,
+      schedulableCu: Math.round(sched * 100) / 100,
+    };
+  }, [schedulingAccounts, supportedAccounts.length, summary.schedulable_cu, summary.total_available_cu]);
 
   // Total G4 equivalent hours & Total Cycle Quota CU for the Global Quota Health Banner eyebrow
   const g4TotalHours = useMemo(() => {
@@ -321,22 +355,22 @@ export function ObservatoryPage({
     if (poolG4 && poolG4.available_hours > 0) return poolG4.available_hours;
     const g4Spec = specByAcc.get('G4');
     const rate = g4Spec?.default_burn_rate_cu_hr || 9.66;
-    return summary.total_available_cu / rate;
-  }, [specByAcc, summary]);
+    return totalAvailableCu / rate;
+  }, [specByAcc, summary, totalAvailableCu]);
 
   const totalCycleQuotaCu = useMemo(() => {
-    const colabAccounts = accounts.filter(
-      (a) => !a.provider || a.provider.toLowerCase() === 'colab',
+    const colabAccounts = schedulingAccounts.filter(
+      (a) => getAccountProvider(a) === 'colab',
     );
-    if (colabAccounts.length === 0) return summary.total_available_cu;
+    if (colabAccounts.length === 0) return totalAvailableCu;
     const sum = colabAccounts.reduce((acc, a) => acc + computeAccountCycleTotal(a), 0);
-    return Math.max(sum, summary.total_available_cu);
-  }, [accounts, summary.total_available_cu]);
+    return Math.max(sum, totalAvailableCu);
+  }, [schedulingAccounts, totalAvailableCu]);
 
   // Filtered & smart-ordered accounts for the Stardust 2×2 Bento Grid:
   // Warning / Expiring first (Card 1) -> Contributor / Working (Card 2) -> Flagship Ultra / Abundant (Card 3)
   const filteredAccounts = useMemo(() => {
-    const matching = accounts.filter((a) => {
+    const matching = schedulingAccounts.filter((a) => {
       if (tierFilter === 'ALL') return true;
       if (tierFilter === 'SSH') return isSSHAccount(a);
       if (tierFilter === 'CONTRIBUTOR') return a.is_contributor;
@@ -356,7 +390,7 @@ export function ObservatoryPage({
       if (diff !== 0) return diff;
       return b.paid_cu_balance - a.paid_cu_balance;
     });
-  }, [accounts, tierFilter]);
+  }, [schedulingAccounts, tierFilter]);
 
   // In default unfiltered mode with >3 accounts, show top 3 + Orbital Compass in the iconic 2×2 grid,
   // with a 1-click toggle bar underneath for any standby accounts.
@@ -370,7 +404,7 @@ export function ObservatoryPage({
 
   // Compute 8-tier equivalence rows for either Pool-Total or Single-Account
   const matrixRows = useMemo(() => {
-    const activeColabAccounts = accounts.filter(
+    const activeColabAccounts = schedulingAccounts.filter(
       (a) =>
         getAccountProvider(a) === 'colab' &&
         a.enabled &&
@@ -469,7 +503,7 @@ export function ObservatoryPage({
       } else if (poolEq) {
         hours = deductReserves ? poolEq.schedulable_hours : poolEq.available_hours;
       } else {
-        const baseCu = deductReserves ? summary.schedulable_cu : summary.total_available_cu;
+        const baseCu = deductReserves ? schedulableCu : totalAvailableCu;
         hours = rate > 0 ? baseCu / rate : 0;
       }
 
@@ -502,7 +536,7 @@ export function ObservatoryPage({
             : undefined,
       };
     });
-  }, [accounts, deductReserves, effectiveSelectedAccount, matrixScope, specByAcc, summary]);
+  }, [deductReserves, effectiveSelectedAccount, matrixScope, schedulableCu, schedulingAccounts, specByAcc, summary, totalAvailableCu]);
 
   // Calculator maths (`1 GPU x 8h == 4 GPUs x 2h`)
   const simMetrics = useMemo(() => {
@@ -514,7 +548,7 @@ export function ObservatoryPage({
     const parallelHourlyBurn = rate * simShards;
     const canFitSlots = row.maxParallelSlots >= simShards;
     const canAffordCu =
-      (deductReserves ? summary.schedulable_cu : summary.total_available_cu) >= totalCuCost;
+      (deductReserves ? schedulableCu : totalAvailableCu) >= totalCuCost;
 
     return {
       row,
@@ -526,7 +560,7 @@ export function ObservatoryPage({
       canFitSlots,
       canAffordCu,
     };
-  }, [deductReserves, matrixRows, simGpu, simShards, simTotalGpuHours, summary]);
+  }, [deductReserves, matrixRows, schedulableCu, simGpu, simShards, simTotalGpuHours, totalAvailableCu]);
 
   const simReady = simMetrics.canFitSlots && simMetrics.canAffordCu;
 
@@ -562,7 +596,7 @@ export function ObservatoryPage({
 
   // Ordered banner summary pills: expiring/warning (Coral) -> SSH -> contributor (Sky) -> healthy (Emerald)
   const bannerPills = useMemo(() => {
-    const ordered = [...accounts].sort((a, b) => {
+    const ordered = [...schedulingAccounts].sort((a, b) => {
       const score = (x: Account) => (isAccountWarning(x) ? 0 : x.is_contributor ? 1 : 2);
       return score(a) - score(b);
     });
@@ -659,7 +693,7 @@ export function ObservatoryPage({
             : `${name} · ${fmtSmartCU(acct.paid_cu_balance)} / ${fmtSmartCU(computeAccountCycleTotal(acct))} CU · ${stateWord}`,
       };
     });
-  }, [accounts, zh]);
+  }, [schedulingAccounts, zh]);
 
   return (
     <div className="space-y-5">
@@ -742,15 +776,15 @@ export function ObservatoryPage({
             <span>
               {zh ? (
                 <>
-                  全局算力健康度 · {accounts.length} 个已接入账号 · 总剩余{' '}
-                  <AnimatedNumber value={summary.total_available_cu} format={fmtSmartCU} /> / 总额{' '}
+                  全局算力健康度 · {schedulingAccounts.length} 个调度中账号 · 总剩余{' '}
+                  <AnimatedNumber value={totalAvailableCu} format={fmtSmartCU} /> / 总额{' '}
                   <AnimatedNumber value={totalCycleQuotaCu} format={fmtSmartCU} /> CU（约可跑{' '}
                   <AnimatedNumber value={g4TotalHours} format={fmtHours} /> G4）
                 </>
               ) : (
                 <>
-                  Global Compute Health · {accounts.length} pooled accounts ·{' '}
-                  <AnimatedNumber value={summary.total_available_cu} format={fmtSmartCU} /> /{' '}
+                  Global Compute Health · {schedulingAccounts.length} scheduling accounts ·{' '}
+                  <AnimatedNumber value={totalAvailableCu} format={fmtSmartCU} /> /{' '}
                   <AnimatedNumber value={totalCycleQuotaCu} format={fmtSmartCU} /> CU remaining (~
                   <AnimatedNumber value={g4TotalHours} format={fmtHours} /> G4)
                 </>
@@ -760,14 +794,14 @@ export function ObservatoryPage({
             <span className="text-[11.5px] text-fg-muted">
               {zh ? (
                 <>
-                  可自由调度 <AnimatedNumber value={summary.schedulable_cu} format={fmtCU0} /> CU
+                  可自由调度 <AnimatedNumber value={schedulableCu} format={fmtCU0} /> CU
                   {externalStats.sshTotal > 0 && (
                     <> · SSH {externalStats.sshFree}/{externalStats.sshTotal} 卡空闲</>
                   )}
                 </>
               ) : (
                 <>
-                  Schedulable <AnimatedNumber value={summary.schedulable_cu} format={fmtCU0} /> CU
+                  Schedulable <AnimatedNumber value={schedulableCu} format={fmtCU0} /> CU
                   {externalStats.sshTotal > 0 && (
                     <> · SSH {externalStats.sshFree}/{externalStats.sshTotal} GPUs free</>
                   )}
@@ -777,11 +811,17 @@ export function ObservatoryPage({
           </div>
 
           <h1 className="ui-title text-[20px] sm:text-[22px] font-bold tracking-tight text-fg">
-            {accounts.length === 0 ? (
+            {supportedAccounts.length === 0 ? (
               zh ? (
                 '尚未接入算力账号，添加首个账号即可汇总全局算力'
               ) : (
                 'No accounts pooled yet — add your first account to unify compute'
+              )
+            ) : schedulingAccounts.length === 0 ? (
+              zh ? (
+                `暂无参与调度的账号（已隐藏 ${hiddenNonSchedulingCount} 个非调度账号）`
+              ) : (
+                `No accounts currently scheduling (${hiddenNonSchedulingCount} non-scheduling hidden)`
               )
             ) : warningAccounts.length > 0 ? (
               <>
@@ -801,9 +841,9 @@ export function ObservatoryPage({
                 `All accounts abundant · ${summary.active_vms} GPUs actively running`
               )
             ) : zh ? (
-              `全部 ${accounts.length} 个账号算力充裕，随时可启动多卡实验`
+              `全部 ${schedulingAccounts.length} 个账号算力充裕，随时可启动多卡实验`
             ) : (
-              `All ${accounts.length} accounts abundant and ready`
+              `All ${schedulingAccounts.length} accounts abundant and ready`
             )}
           </h1>
 
@@ -831,20 +871,36 @@ export function ObservatoryPage({
        * 3. Signature 2×2 Stardust Account & Orbital Compass Bento Grid
        * ================================================================= */}
       <section className="space-y-3" aria-label={zh ? '全局算力罗盘与账号配额' : 'Compute Compass & Account Quotas'}>
-        {accounts.length === 0 ? (
+        {schedulingAccounts.length === 0 ? (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             <LayeredCard className="rounded-[20px]">
               <EmptyState
                 icon={<Gauge />}
-                title={zh ? '还没有添加任何 Colab 账号' : 'No Colab accounts added yet'}
+                title={
+                  supportedAccounts.length === 0
+                    ? zh
+                      ? '还没有添加任何 Colab 账号'
+                      : 'No Colab accounts added yet'
+                    : zh
+                      ? '当前没有参与调度的账号'
+                      : 'No accounts actively scheduling'
+                }
                 description={
-                  zh
-                    ? '用 Google 登录添加自己的账号（无需填密码），或一键扫描导入本机已登录的 CLI 凭证。'
-                    : 'Sign in with Google (no password) or auto-scan local CLI credentials.'
+                  supportedAccounts.length === 0
+                    ? zh
+                      ? '用 Google 登录添加自己的账号（无需填密码），或一键扫描导入本机已登录的 CLI 凭证。'
+                      : 'Sign in with Google (no password) or auto-scan local CLI credentials.'
+                    : zh
+                      ? `已隐藏 ${hiddenNonSchedulingCount} 个非调度中 / 已取消调度的账号；前往「账号与算力池」开启调度即可纳入算力总览。`
+                      : `${hiddenNonSchedulingCount} paused or non-scheduling account(s) are hidden. Enable them in Account Pool to include them here.`
                 }
                 action={
                   <ActionButton variant="primary" icon={<Plus />} onClick={() => go('/pool')}>
-                    {t('pool.add_account')}
+                    {supportedAccounts.length === 0
+                      ? t('pool.add_account')
+                      : zh
+                        ? '前往账号与算力池'
+                        : 'Open Account Pool'}
                   </ActionButton>
                 }
               />
@@ -881,7 +937,7 @@ export function ObservatoryPage({
 
             <GlobalComputeCompassCard
               summary={summary}
-              totalAccounts={accounts.length}
+              totalAccounts={schedulingAccounts.length}
               healthyCount={abundantAccounts.length}
               warningCount={warningAccounts.length}
               zh={zh}
@@ -906,7 +962,7 @@ export function ObservatoryPage({
 
               <GlobalComputeCompassCard
                 summary={summary}
-                totalAccounts={accounts.length}
+                totalAccounts={schedulingAccounts.length}
                 healthyCount={abundantAccounts.length}
                 warningCount={warningAccounts.length}
                 zh={zh}
@@ -1016,14 +1072,14 @@ export function ObservatoryPage({
               ]}
             />
 
-            {matrixScope === 'account' && accounts.length > 0 && (
+            {matrixScope === 'account' && schedulingAccounts.length > 0 && (
               <select
                 value={effectiveSelectedAccount?.id ?? ''}
                 onChange={(e) => setSelectedAccountId(e.target.value)}
                 aria-label={t('matrix.scope_account')}
                 className="ui-input ch-num w-auto max-w-[240px]"
               >
-                {accounts.map((acc) => {
+                {schedulingAccounts.map((acc) => {
                   const p = getAccountProvider(acc);
                   if (p === 'ssh') {
                     const slots = getSSHSlotCounts(acc);

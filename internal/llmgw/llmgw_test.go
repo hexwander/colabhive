@@ -169,8 +169,8 @@ func TestCatalogListingAndSpecMetadata(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&specs); err != nil {
 		t.Fatalf("decode catalog: %v", err)
 	}
-	if len(specs) != 8 {
-		t.Fatalf("expected 8 curated LLM specs, got %d", len(specs))
+	if len(specs) != 9 {
+		t.Fatalf("expected 9 curated LLM specs, got %d", len(specs))
 	}
 
 	wantOrder := []struct {
@@ -189,6 +189,7 @@ func TestCatalogListingAndSpecMetadata(t *testing.T) {
 		{"glm5.3-flash-uncensored", false, 96, models.AcceleratorG4, "hf.co/GCSA-AiLab/GLM-5.3-Flash-Uncensored-RCO-GSQ-GGUF:latest", "智谱最新单文件 Q4 无审查旗舰"},
 		{"qwen3.8-flash-next-abliterated", false, 56, models.AcceleratorG4, "hf.co/agentionai/Qwen3.8-Flash-Next-Gyro-abliterated-Huihui-GGUF:latest", "175万下载单卡旗舰"},
 		{"deepseek-v4.1-flash-uncensored", false, 84, models.AcceleratorG4, "hf.co/huihui-ai/Huihui-DeepSeek-V4-Flash-abliterated-ds4-GGUF:latest", "284B MoE 单卡旗舰"},
+		{"minimax-m2.7-heretic", false, 96, models.AcceleratorG4, "hf.co/Youssofal/MiniMax-M2.7-Abliterated-Heretic-GGUF:IQ4_XS", "MiniMax-M2.7 Heretic 无审查旗舰"},
 	}
 
 	for i, want := range wantOrder {
@@ -364,7 +365,7 @@ func TestOpenAIGatewayStreamingAndNonStreaming(t *testing.T) {
 	}
 	_ = json.NewDecoder(catRes.Body).Decode(&catList)
 	_ = catRes.Body.Close()
-	if catList.Object != "list" || len(catList.Data) != 8 {
+	if catList.Object != "list" || len(catList.Data) != 9 {
 		t.Fatalf("unexpected /v1/models?catalog=1 response: %+v", catList)
 	}
 
@@ -606,7 +607,7 @@ func TestOllamaNativeTagsChatAndGenerate(t *testing.T) {
 	}
 	_ = json.NewDecoder(tagsCatRes.Body).Decode(&tagsCatPayload)
 	_ = tagsCatRes.Body.Close()
-	if len(tagsCatPayload.Models) != 8 || tagsCatPayload.Models[0].Name != "hf.co/mradermacher/Huihui-Qwen3.5-9B-abliterated-GGUF:Q4_K_M" {
+	if len(tagsCatPayload.Models) != 9 || tagsCatPayload.Models[0].Name != "hf.co/mradermacher/Huihui-Qwen3.5-9B-abliterated-GGUF:Q4_K_M" {
 		t.Fatalf("unexpected /api/tags?catalog=1 payload: %+v", tagsCatPayload)
 	}
 
@@ -2334,12 +2335,12 @@ func TestCatalogHotReloadFromJSONFile(t *testing.T) {
 		t.Fatalf("expected ResolveModel to find hot-reloaded entry, got %+v err=%v", resolved, err)
 	}
 
-	// Corrupt JSON must safely fall back to built-in 8-model curated catalog!
+	// Corrupt JSON must safely fall back to built-in 9-model curated catalog!
 	if err := os.WriteFile(catPath, []byte("{not-json"), 0o600); err != nil {
 		t.Fatalf("corrupt llm_catalog.json: %v", err)
 	}
 	fallback := svc.Catalog()
-	if len(fallback) != 8 || fallback[0].ID != llmgw.DefaultModelID {
+	if len(fallback) != 9 || fallback[0].ID != llmgw.DefaultModelID {
 		t.Fatalf("expected safe fallback to built-in catalog on invalid JSON, got %+v", fallback)
 	}
 }

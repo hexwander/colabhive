@@ -44,6 +44,19 @@ export function humanizeGrabTicket(tk: GPUGrabTicket, isZh: boolean): HumanizedG
 
   if (tk.status === 'READY') {
     const isWarmHandoff = combined.includes('warm handoff') || combined.includes('0ms');
+    if (tk.shared_pool) {
+      return {
+        phase: 'ready',
+        reasonTag: isZh ? '共享池就绪' : 'Shared Ready',
+        tone: 'emerald',
+        headline: isZh
+          ? `抢卡成功！${gpu} 已放入共享热池，任意 Agent 可 0ms 直接领用`
+          : `Acquired ${gpu} into shared warm pool — any Agent can claim in 0ms`,
+        advice: isZh
+          ? `该 ${gpu} 实例未上独占锁${tk.hold_warm_min ? `（热池保活 ${tk.hold_warm_min} 分钟）` : ''}，所有 Agent（Antigravity / Claude Code / Codex / Orca）、工作台与应用商店均可直接领用。`
+          : `This ${gpu} runtime is unlocked in the shared pool${tk.hold_warm_min ? ` (warm-held ${tk.hold_warm_min}m)` : ''} — any Agent, Workbench, or App Store can claim it immediately.`,
+      };
+    }
     return {
       phase: 'ready',
       reasonTag: isWarmHandoff
@@ -206,8 +219,8 @@ export function humanizeGrabTicket(tk: GPUGrabTicket, isZh: boolean): HumanizedG
         ? `Google 机房暂时无 ${gpu} 库存，防风控退避等待中`
         : `${gpu} temporarily out of stock — polite backoff active`,
       advice: isZh
-        ? `Google 机房当前 ${gpu} 放卡紧张。ColabHive 已启用 15s→45s 指数退避 + 随机抖动礼貌探测（全程 0 CU 消耗）；若池内有同型号显卡放回热池，将 0ms 优先接力。`
-        : `Upstream ${gpu} capacity is currently scarce. Polite jittered backoff (15s–45s) keeps accounts safe at 0 CU burn, and warm-pool handoffs bypass the wait in 0ms.`,
+        ? `Google 机房当前 ${gpu} 放卡紧张。ColabHive 已启用多账号滑动窗口并发扫池（按代理分区轮询、12s 快速判定缺货、0 CU 消耗，仅遇真实 429 时自适应降速）；若池内有同型号显卡放回热池，将 0ms 优先接力。`
+        : `Upstream ${gpu} capacity is scarce. Sliding-window multi-account probing (proxy-interleaved, 12s fast stockout detection, 0 CU burn, adaptive backoff only on real 429s) is active, with 0ms warm-pool handoffs.`,
     };
   }
 

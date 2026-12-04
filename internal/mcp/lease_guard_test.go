@@ -342,3 +342,38 @@ func TestMCPLeaseGuardStatelessOwningPrincipalBoundaries(t *testing.T) {
 		t.Fatalf("blocked callers mutated the session: %v", got)
 	}
 }
+
+func TestMCPSelfLockoutPreventedWhenGrabSetsBareLeaseHolderAndExecOmitsIt(t *testing.T) {
+	ctx := context.Background()
+	srv, rt := newLockedSessionTestServer(t)
+	base := rt.leaseAwareMockRuntime.grabberAndQueueMockRuntime.grabberMockRuntime
+	base.mu.Lock()
+	base.sessions["sess_locked_a100"].LeaseHolder = "explorer-w40-reason"
+	base.mu.Unlock()
+
+	// Same logical agent calling colab_exec / colab_file_upload without repeating lease_holder
+	// derives "explorer-w40-reason:d1aef649" -> MUST NOT self-lock!
+	sameAgentCtx := callContext{stickyKey: "mcp-http-48c082d1aef649", clientName: "explorer-w40-reason"}
+	for _, tool := range []string{"colab_exec", "colab_file_upload"} {
+		rt.reset()
+		fn := srv.toolMap[tool]
+		res, _, err := fn(ctx, sameAgentCtx, mutatingToolArgs(tool, "sess_locked_a100"))
+		if err != nil {
+			t.Fatalf("%s returned error: %v", tool, err)
+		}
+		if res != nil && res.IsError && len(res.Content) > 0 && strings.Contains(res.Content[0].Text, "GPU_LOCKED_BY_OTHER_AGENT") {
+			t.Fatalf("%s wrongly self-locked bare lease holder: %s", tool, res.Content[0].Text)
+		}
+	}
+
+	// Foreign worker MUST still be rejected with GPU_LOCKED_BY_OTHER_AGENT.
+	foreignCtx := callContext{stickyKey: "mcp-http-48c082d1aef649", clientName: "explorer-w40-gen"}
+	rt.reset()
+	res, _, err := srv.toolMap["colab_exec"](ctx, foreignCtx, mutatingToolArgs("colab_exec", "sess_locked_a100"))
+	if err != nil || res == nil || !res.IsError || !strings.Contains(res.Content[0].Text, "GPU_LOCKED_BY_OTHER_AGENT") {
+		t.Fatalf("expected foreign worker to remain blocked, got res=%+v err=%v", res, err)
+	}
+	if got := rt.recorded(); len(got) != 0 {
+		t.Fatalf("blocked foreign worker mutated session: %v", got)
+	}
+}

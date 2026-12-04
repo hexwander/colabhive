@@ -187,6 +187,94 @@ func RegisterV11AppsAndCheckpointRoutes(
 		writeJSON(w, http.StatusOK, inst)
 	})
 
+	// -------------------------------------------------------------------------
+	// v1.2.1 Minimal Unified Operations API (3 routes: POST/GET/PATCH /api/v1/operations)
+	// -------------------------------------------------------------------------
+
+	mux.HandleFunc("POST /api/v1/operations", func(w http.ResponseWriter, r *http.Request) {
+		if apps == nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "app store manager is not initialized")
+			return
+		}
+		var req models.CreateOperationRequest
+		if err := decodeJSONBodyLimit(r, &req, 256<<10); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid operation JSON: "+err.Error())
+			return
+		}
+		if cloudMode && req.Launch != nil {
+			req.Launch.PreferredLocalPort = 0
+		}
+		if r.Host != "" && !cloudMode {
+			scheme := "http"
+			if r.TLS != nil {
+				scheme = "https"
+			}
+			apps.SetControlPlaneOrigin(scheme + "://" + r.Host)
+		}
+		idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+		op, deduplicated, err := apps.CreateOperation(r.Context(), req, idemKey)
+		if err != nil {
+			writeJSONError(w, mapV11AppsErrorStatus(err), err.Error())
+			return
+		}
+		statusCode := http.StatusAccepted
+		if deduplicated {
+			statusCode = http.StatusOK
+		} else if req.Kind == models.OperationKindComfyModelInstall {
+			statusCode = http.StatusCreated
+		}
+		writeJSON(w, statusCode, op)
+	})
+
+	mux.HandleFunc("GET /api/v1/operations", func(w http.ResponseWriter, r *http.Request) {
+		if apps == nil {
+			writeJSON(w, http.StatusOK, []*models.Operation{})
+			return
+		}
+		q := r.URL.Query()
+		if id := strings.TrimSpace(q.Get("id")); id != "" {
+			cursor := 0
+			if rawCur := strings.TrimSpace(q.Get("log_cursor")); rawCur != "" {
+				for _, ch := range rawCur {
+					if ch >= '0' && ch <= '9' {
+						cursor = cursor*10 + int(ch-'0')
+					} else {
+						cursor = 0
+						break
+					}
+				}
+			}
+			op, err := apps.GetOperation(id, cursor)
+			if err != nil {
+				writeJSONError(w, mapV11AppsErrorStatus(err), err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, op)
+			return
+		}
+		activeOnly := isTruthyQueryFlag(q.Get("active_only"))
+		writeJSON(w, http.StatusOK, apps.ListOperations(activeOnly))
+	})
+
+	mux.HandleFunc("PATCH /api/v1/operations/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if apps == nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "app store manager is not initialized")
+			return
+		}
+		id := strings.TrimSpace(r.PathValue("id"))
+		var req models.PatchOperationRequest
+		if err := decodeJSONBodyLimit(r, &req, 64<<10); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid patch JSON: "+err.Error())
+			return
+		}
+		op, err := apps.PatchOperation(r.Context(), id, req)
+		if err != nil {
+			writeJSONError(w, mapV11AppsErrorStatus(err), err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, op)
+	})
+
 	// Web Proxy endpoints (`/apps/proxy/{id}/` & `/apps/proxy/{id}/{rest...}`).
 	// P0 Same-Origin XSS isolation: in cloud mode (or any non-demo protected deployment),
 	// interactive Studio HTML MUST NOT be served on the control-plane origin -> return HTTP 422 JSON.
@@ -413,8 +501,12 @@ func mapV11AppsErrorStatus(err error) int {
 	}
 	if errors.Is(err, appstore.ErrAppInstanceNotFound) ||
 		errors.Is(err, appstore.ErrAppPluginNotFound) ||
+		errors.Is(err, appstore.ErrOperationNotFound) ||
 		errors.Is(err, checkpoint.ErrCheckpointNotFound) {
 		return http.StatusNotFound
+	}
+	if errors.Is(err, appstore.ErrOperationInvalid) {
+		return http.StatusBadRequest
 	}
 	if errors.Is(err, appstore.ErrIsolatedOriginRequired) {
 		return http.StatusUnprocessableEntity
@@ -423,7 +515,8 @@ func mapV11AppsErrorStatus(err error) int {
 		return http.StatusRequestEntityTooLarge
 	}
 	if errors.Is(err, appstore.ErrPreStopCheckpointSyncFailed) ||
-		errors.Is(err, appstore.ErrSessionAlreadyInUse) {
+		errors.Is(err, appstore.ErrSessionAlreadyInUse) ||
+		errors.Is(err, appstore.ErrOperationConflict) {
 		return http.StatusConflict
 	}
 	lowerMsg := strings.ToLower(strings.TrimSpace(err.Error()))

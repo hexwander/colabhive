@@ -155,6 +155,9 @@ type Service struct {
 	discovered        map[string]discoveredRecord
 	scanIdentityCache map[string]cachedScanIdentity
 
+	proxyFailMu sync.Mutex
+	proxyFails  map[string]proxyFailRecord
+
 	cloudMode atomic.Bool
 }
 
@@ -189,6 +192,7 @@ func NewConcreteService(st models.Store, hub models.EventHub, cfg Config) *Servi
 		acctLocks:         make(map[string]*sync.Mutex),
 		discovered:        make(map[string]discoveredRecord),
 		scanIdentityCache: make(map[string]cachedScanIdentity),
+		proxyFails:        make(map[string]proxyFailRecord),
 	}
 	svc.cloudMode.Store(norm.CloudMode)
 	return svc

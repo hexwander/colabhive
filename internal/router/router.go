@@ -710,8 +710,10 @@ func (s *Service) canScheduleAccountForTierLocked(
 	}
 
 	if !acc.Health.IsSchedulable() {
-		// Allow expired transient cooldowns to be re-evaluated if pool hasn't refreshed yet.
-		if !((acc.Health == models.HealthCooldownRateLimit || acc.Health == models.HealthMaxConcurrency) &&
+		// Allow expired transient cooldowns (429 / 412 / transient proxy blip) to be re-evaluated if pool hasn't refreshed yet.
+		if !((acc.Health == models.HealthCooldownRateLimit ||
+			acc.Health == models.HealthMaxConcurrency ||
+			acc.Health == models.HealthProxyError) &&
 			acc.CooldownUntil != nil && !now.Before(*acc.CooldownUntil)) {
 			return false, fmt.Sprintf("health=%s", acc.Health)
 		}

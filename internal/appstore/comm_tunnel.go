@@ -134,6 +134,11 @@ func (m *Manager) getOrCreateCommTunnel(sessionID string, remotePort int) *commt
 		},
 		RefreshSession: refreshSession,
 		GetEgressProxy: func(ctx context.Context, sess *models.RuntimeSession) string {
+			if m.rt != nil {
+				if grabOnly, ok := m.rt.(interface{ IsProxyGrabOnly(context.Context) bool }); ok && grabOnly.IsProxyGrabOnly(ctx) {
+					return ""
+				}
+			}
 			if m.pool == nil || sess == nil || strings.TrimSpace(sess.AccountID) == "" {
 				return ""
 			}

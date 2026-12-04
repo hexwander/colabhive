@@ -183,7 +183,12 @@ func (e *Engine) prepareSessionProxyClient(
 	if cErr != nil {
 		return "", nil, nil, cErr
 	}
-	httpClient, wsDialer, err = e.buildClientAndDialer(proxyURL)
+	controlHTTPClient, _, err := e.buildClientAndDialer(proxyURL)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	dataProxyURL := e.resolveDataPlaneProxyURL(ctx, proxyURL)
+	httpClient, wsDialer, err = e.buildClientAndDialer(dataProxyURL)
 	if err != nil {
 		return "", nil, nil, err
 	}
@@ -194,7 +199,7 @@ func (e *Engine) prepareSessionProxyClient(
 
 	needsRefresh := tok == "" || (sess.ProxyTokenExpiresAt != nil && time.Until(*sess.ProxyTokenExpiresAt) <= 5*time.Minute)
 	if needsRefresh && sess.Endpoint != "" {
-		refreshedTok, refreshedURL, expAt, rErr := e.refreshEndpointToken(ctx, httpClient, accessTok, sess.Endpoint)
+		refreshedTok, refreshedURL, expAt, rErr := e.refreshEndpointToken(ctx, controlHTTPClient, accessTok, sess.Endpoint)
 		if rErr == nil && refreshedTok != "" {
 			tok = refreshedTok
 			mem.mu.Lock()
@@ -232,11 +237,15 @@ func (e *Engine) forceRefreshSessionProxyToken(
 	if cErr != nil {
 		return "", nil, cErr
 	}
-	httpClient, wsDialer, dErr := e.buildClientAndDialer(proxyURL)
+	controlHTTPClient, _, dErr := e.buildClientAndDialer(proxyURL)
 	if dErr != nil {
 		return "", nil, dErr
 	}
-	refreshedTok, refreshedURL, expAt, rErr := e.refreshEndpointToken(ctx, httpClient, accessTok, sess.Endpoint)
+	_, wsDialer, dErr = e.buildClientAndDialer(e.resolveDataPlaneProxyURL(ctx, proxyURL))
+	if dErr != nil {
+		return "", nil, dErr
+	}
+	refreshedTok, refreshedURL, expAt, rErr := e.refreshEndpointToken(ctx, controlHTTPClient, accessTok, sess.Endpoint)
 	if rErr != nil {
 		return "", nil, rErr
 	}
@@ -611,7 +620,8 @@ func (e *Engine) executeOnSessionInternal(
 	if opts.serviceCleanup {
 		expectedLeaseID = opts.expectedLeaseID
 	}
-	caller := DeriveLeaseHolder("", req.CallerName, req.StickyKey)
+	explicitHolder := firstNonEmpty(req.LeaseHolder, LeaseHolderFromContext(ctx))
+	caller := DeriveLeaseHolder(explicitHolder, req.CallerName, req.StickyKey)
 	_, mErr := e.mutateSessionState(ctx, sess, true, func(cur *models.RuntimeSession) bool {
 		busyRejectErr = nil
 		if (cur.Status == models.SessionDraining && !opts.allowDraining) || cur.Status == models.SessionStopped || cur.Status == models.SessionLost {
@@ -627,9 +637,8 @@ func (e *Engine) executeOnSessionInternal(
 			return false
 		}
 		if cur.WarmPoolHeld {
-			if holder := strings.TrimSpace(cur.LeaseHolder); holder != "" && !strings.EqualFold(holder, caller) &&
-				(cur.LeaseExpiresAt == nil || now.Before(*cur.LeaseExpiresAt)) {
-				busyRejectErr = &SessionLockedError{SessionID: cur.ID, Holder: holder, Task: cur.LeaseTask, ExpiresAt: cur.LeaseExpiresAt}
+			if lErr := e.CheckSessionLeaseAccess(cur, caller, false); lErr != nil {
+				busyRejectErr = lErr
 				return false
 			}
 			cur.WarmPoolHeld, cur.WarmPoolUntil = false, nil
@@ -642,7 +651,7 @@ func (e *Engine) executeOnSessionInternal(
 			mem.mu.Unlock()
 			admitted = true
 		}
-		if !opts.serviceCleanup && !opts.allowDraining && !cur.AdoptedExternal && caller != "" && e.CheckSessionLeaseAccess(cur, caller, false) == nil && (cur.LeaseHolder != "" || strings.TrimSpace(req.StickyKey) != "") {
+		if !opts.serviceCleanup && !opts.allowDraining && !cur.AdoptedExternal && caller != "" && e.CheckSessionLeaseAccess(cur, caller, false) == nil && (cur.LeaseHolder != "" || strings.TrimSpace(req.StickyKey) != "" || strings.TrimSpace(explicitHolder) != "") {
 			holder := firstNonEmpty(cur.LeaseHolder, caller)
 			ttl := serviceAwareLeaseTTL(holder, 0)
 			if cur.LeaseID == "" {
@@ -678,6 +687,18 @@ func (e *Engine) executeOnSessionInternal(
 		res, err = e.executeExternalCode(ctx, acc, sess, mem, req, code)
 	} else {
 		proxyTok, httpClient, wsDialer, pErr := e.prepareSessionProxyClient(ctx, acc, sess, mem)
+		if pErr != nil && ctx.Err() == nil && isProxyOrNetworkFailure(pErr) {
+			// Single short retry on transient proxy/TLS EOF (e.g. oauth2.googleapis.com/token: EOF)
+			// before surfacing the error — and NEVER mark a live GPU SessionLost on proxy blips.
+			retryTimer := time.NewTimer(500 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				retryTimer.Stop()
+				pErr = ctx.Err()
+			case <-retryTimer.C:
+				proxyTok, httpClient, wsDialer, pErr = e.prepareSessionProxyClient(ctx, acc, sess, mem)
+			}
+		}
 		if pErr != nil {
 			err = pErr
 		} else {
@@ -760,8 +781,8 @@ func (e *Engine) executeOnSessionInternal(
 	}
 
 	doneAt := time.Now().UTC()
-	if err != nil && ctx.Err() == nil && !isExternal && (isPostWriteExecError(err) || isPreAcceptWSDropError(err)) {
-		// Transient WS drop: only mark LOST if the VM actually disappeared upstream!
+	if err != nil && ctx.Err() == nil && !isExternal && (isPostWriteExecError(err) || isPreAcceptWSDropError(err) || isTransientHTTP5xxExecError(err)) {
+		// Transient WS drop or upstream 502/503/504: only mark LOST if the VM actually disappeared upstream!
 		if !e.confirmEndpointGoneBestEffort(ctx, acc, sess) {
 			_, _ = e.mutateSessionState(ctx, sess, false, func(cur *models.RuntimeSession) bool {
 				cur.ZMQReconnectCount++
@@ -867,6 +888,20 @@ func (e *Engine) finishSessionExecution(ctx context.Context, sess *models.Runtim
 	}
 }
 
+func isTransientHTTP5xxExecError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var stErr *httpStatusError
+	if errors.As(err, &stErr) {
+		switch stErr.StatusCode {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		}
+	}
+	return false
+}
+
 func isDeadVMOrAuthExecError(err error) bool {
 	if err == nil {
 		return false
@@ -899,7 +934,9 @@ func isDeadVMOrAuthExecError(err error) bool {
 			return true
 		}
 	}
-	return isProxyOrNetworkFailure(err)
+	// Never treat transient proxy/network/TLS blips (e.g. oauth2.googleapis.com/token: EOF)
+	// as proof that a live Colab GPU VM died upstream.
+	return false
 }
 
 func (e *Engine) resolveOrProvisionExecSession(ctx context.Context, req models.KernelExecRequest) (*models.RuntimeSession, error) {
@@ -1144,6 +1181,7 @@ func (e *Engine) dialJupyterChannelsWS(
 		wrapped := fmt.Errorf("failed to connect Jupyter WebSocket %s: %w", sess.Endpoint, err)
 		var netErr net.Error
 		if isTransientWSCloseError(err) ||
+			isProxyOrNetworkFailure(err) ||
 			errors.Is(err, websocket.ErrBadHandshake) ||
 			(errors.As(err, &netErr) && netErr.Timeout()) ||
 			strings.Contains(strings.ToLower(err.Error()), "i/o timeout") {
@@ -1186,20 +1224,29 @@ func (e *Engine) executeOverJupyterWS(
 	// Pre-flight 100%-idempotent `kernel_info_request` liveness probe BEFORE sending user code!
 	// If the server ignores `kernel_info_request` (read timeout), close the timed-out Gorilla WS
 	// and open a fresh connection straight to `execute_request` (never reuse a timed-out Gorilla WS).
+	// Capture each socket by value so a late context.AfterFunc callback can NEVER dereference a nil
+	// reassigned `conn` after redial or close the replacement socket!
+	probeConn := conn
 	stopProbeCancel := context.AfterFunc(ctx, func() {
-		if nc := conn.UnderlyingConn(); nc != nil {
+		if probeConn == nil {
+			return
+		}
+		if nc := probeConn.UnderlyingConn(); nc != nil {
 			_ = nc.SetDeadline(time.Now())
 		}
-		_ = conn.Close()
+		_ = probeConn.Close()
 	})
-	probeTimedOut, probeErr := e.probeJupyterWSKernelInfo(ctx, conn, clientSession)
+	probeTimedOut, probeErr := e.probeJupyterWSKernelInfo(ctx, probeConn, clientSession)
 	stopProbeCancel()
 	if probeErr != nil {
-		_ = conn.Close()
+		_ = probeConn.Close()
 		return nil, probeErr
 	}
 	if probeTimedOut {
-		_ = conn.Close()
+		_ = probeConn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		freshURL, uErr := buildJupyterChannelsWSURL(sess.ProxyURL, sess.KernelID, proxyToken, clientSession)
 		if uErr != nil {
 			return nil, uErr
@@ -1211,12 +1258,16 @@ func (e *Engine) executeOverJupyterWS(
 	}
 
 	// _own_kernel = false: closing WebSocket leaves Python kernel & VRAM weights alive!
-	defer conn.Close()
+	execConn := conn
+	defer execConn.Close()
 	stopCancelWatch := context.AfterFunc(ctx, func() {
-		if nc := conn.UnderlyingConn(); nc != nil {
+		if execConn == nil {
+			return
+		}
+		if nc := execConn.UnderlyingConn(); nc != nil {
 			_ = nc.SetDeadline(time.Now())
 		}
-		_ = conn.Close()
+		_ = execConn.Close()
 	})
 	defer stopCancelWatch()
 
@@ -1746,6 +1797,37 @@ func (e *Engine) UploadFile(ctx context.Context, sessionID string, remotePath st
 	if err != nil {
 		return err
 	}
+	if sess.Status == models.SessionStopped || sess.Status == models.SessionLost || sess.Status == models.SessionDraining {
+		return fmt.Errorf("runtime: session %s is %s and cannot accept file upload", sess.ID, sess.Status)
+	}
+	uploadHolder := LeaseHolderFromContext(ctx)
+	touchNow := warmPoolNow()
+	_, _ = e.mutateSessionState(ctx, sess, false, func(cur *models.RuntimeSession) bool {
+		if cur.Status == models.SessionStopped || cur.Status == models.SessionLost || cur.Status == models.SessionDraining {
+			return false
+		}
+		changed := false
+		if cur.WarmPoolHeld {
+			ownerOK := strings.TrimSpace(cur.LeaseHolder) == "" ||
+				(uploadHolder != "" && (LeaseHolderMatches(cur.LeaseHolder, uploadHolder) || stickyHolderMatchesKey(uploadHolder, cur.StickyKey)))
+			if ownerOK {
+				cur.WarmPoolHeld, cur.WarmPoolUntil = false, nil
+				cur.WarmPoolReusedCount++
+				cur.StatusMessage = "Claimed from warm pool for file upload"
+				PopulateSessionLeaseState(cur, touchNow)
+				changed = true
+			}
+		}
+		if cur.LastExecutionAt == nil || touchNow.After(*cur.LastExecutionAt) {
+			t := touchNow
+			cur.LastExecutionAt = &t
+			changed = true
+		}
+		if changed {
+			cur.UpdatedAt = touchNow
+		}
+		return changed
+	})
 	acc := e.lookupAccountBestEffort(ctx, sess.AccountID)
 	mem := e.getOrCreateMemState(sess.ID, sess.ProxyToken)
 
@@ -2017,6 +2099,7 @@ func (e *Engine) InstallPackages(
 		Code:           snippet,
 		IdleTimeoutSec: 300,
 		StoreHistory:   true,
+		LeaseHolder:    LeaseHolderFromContext(ctx),
 	})
 }
 

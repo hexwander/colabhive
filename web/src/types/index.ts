@@ -250,13 +250,42 @@ export interface ProxyConfig {
 }
 
 export interface ProxyProbeResult {
+  proxy_id?: string;
   healthy: boolean;
+  colab_ok?: boolean;
   exit_ip?: string;
   region?: string;
   latency_ms: number;
   status_code?: number;
   error?: string;
   checked_at: string;
+}
+
+export interface ProxyImportResponse {
+  imported_count: number;
+  duplicate_count: number;
+  invalid_count: number;
+  invalid_lines?: string[];
+  healthy_count: number;
+  unreachable_count: number;
+  proxies: ProxyConfig[];
+}
+
+export interface ProxyTestAllResponse {
+  total: number;
+  healthy_count: number;
+  unreachable_count: number;
+  results: ProxyProbeResult[];
+  proxies: ProxyConfig[];
+}
+
+export interface ProxyAutoAssignResponse {
+  assigned_count: number;
+  skipped_count: number;
+  cleared_count: number;
+  healthy_proxies: number;
+  regions?: string[];
+  proxies: ProxyConfig[];
 }
 
 export interface ScheduleWindow {
@@ -698,6 +727,8 @@ export interface GPUGrabTicket {
   provider?: import('./v12').ProviderType;
   strategy?: RoutingStrategy;
   account_selector?: string;
+  preferred_account?: string;
+  strict_account?: boolean;
   allow_external_fallback?: boolean;
   max_price_usd_hr?: number;
   strict_gpu?: boolean;
@@ -706,6 +737,7 @@ export interface GPUGrabTicket {
   caller_group?: string;
   lease_holder?: string;
   lease_task?: string;
+  shared_pool?: boolean;
   status: GrabTicketStatus;
   status_message?: string;
   last_error?: string;
@@ -742,10 +774,13 @@ export interface GPUGrabRequest {
   max_price_usd_hr?: number;
   strategy?: RoutingStrategy;
   account_selector?: string;
+  preferred_account?: string;
+  strict_account?: boolean;
   priority?: 'high' | 'normal' | 'low';
   caller_group?: string;
   lease_holder?: string;
   lease_task?: string;
+  shared_pool?: boolean;
   caller_name?: string;
   sticky_key?: string;
   idempotency_key?: string;
@@ -908,6 +943,7 @@ export interface RouterPolicy {
   resource_poll_interval_sec: number;
   warm_pool_scarce_gpus?: boolean;
   warm_pool_ttl_min?: number;
+  proxy_grab_only?: boolean;
   updated_at: string;
 }
 
@@ -1043,9 +1079,11 @@ export type WSEventType =
   | 'experiment_updated'
   | 'trace_event'
   | 'guardrail_preempt'
+  | 'proxy_failover'
   | 'zombie_alert'
   | 'llm_gateway_updated'
   | 'app_instance_updated'
+  | 'operation_updated'
   | 'checkpoint_relay'
   | 'provider_updated'
   | 'heartbeat';
@@ -1057,6 +1095,22 @@ export interface SessionStreamChunk {
   stream: 'stdout' | 'stderr' | 'colab';
   text: string;
   rich_output?: KernelRichOutput;
+  timestamp: string;
+}
+
+export interface ProxyFailoverEvent {
+  account_id: string;
+  account_email: string;
+  failed_proxy_id: string;
+  failed_proxy_name: string;
+  failed_proxy_masked?: string;
+  new_proxy_id?: string;
+  new_proxy_name?: string;
+  new_proxy_region?: string;
+  new_proxy_masked?: string;
+  switched: boolean;
+  consecutive_fails: number;
+  reason?: string;
   timestamp: string;
 }
 

@@ -182,7 +182,10 @@ func (e *Engine) releaseToWarmPoolWithOptions(ctx context.Context, idOrName stri
 	} else {
 		effectiveTTL = clampWarmPoolTTL(ttl, policyTTLMin)
 	}
-	if opID == "" {
+	ownDrain := opID == ""
+	prevWarmHeld := sess.WarmPoolHeld
+	prevWarmUntil := sess.WarmPoolUntil
+	if ownDrain {
 		opID, err = e.beginSessionDrain(ctx, sess, "", false, "", nil)
 		if err != nil {
 			return nil, err
@@ -195,6 +198,24 @@ func (e *Engine) releaseToWarmPoolWithOptions(ctx context.Context, idOrName stri
 
 	// Flush GPU VRAM & Python RAM while keeping /content and Hugging Face caches hot on disk.
 	if err := e.cleanWarmPoolGPU(ctx, acc, sess); err != nil {
+		if ownDrain {
+			// Roll back our DRAINING transition back to IDLE so a transient kernel-restart error during
+			// explicit ReleaseToWarmPool does NOT leave the scarce GPU stuck in DRAINING for the watchdog
+			// to silently destroy via ForceDestroyIfDraining!
+			rbCtx, rbCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_, _ = e.mutateSessionState(rbCtx, sess, false, func(cur *models.RuntimeSession) bool {
+				if cur.Status != models.SessionDraining || !e.ownsSessionDrain(cur.ID, opID) {
+					return false
+				}
+				cur.Status = models.SessionIdle
+				cur.WarmPoolHeld = prevWarmHeld
+				cur.WarmPoolUntil = prevWarmUntil
+				cur.UpdatedAt = warmPoolNow()
+				PopulateSessionLeaseState(cur, cur.UpdatedAt)
+				return true
+			})
+			rbCancel()
+		}
 		return nil, fmt.Errorf("runtime: clean GPU before warm pool release for %s: %w", sess.ID, err)
 	}
 
@@ -203,7 +224,6 @@ func (e *Engine) releaseToWarmPoolWithOptions(ctx context.Context, idOrName stri
 	}
 
 	e.warmPoolMu.Lock()
-	defer e.warmPoolMu.Unlock()
 
 	now := warmPoolNow()
 	until := now.Add(effectiveTTL)
@@ -244,6 +264,7 @@ func (e *Engine) releaseToWarmPoolWithOptions(ctx context.Context, idOrName stri
 		PopulateSessionLeaseState(cur, now)
 		return true
 	})
+	e.warmPoolMu.Unlock()
 	if saveErr != nil {
 		return nil, saveErr
 	}
@@ -278,7 +299,8 @@ func (e *Engine) reapExpiredWarmPoolSession(ctx context.Context, sessID string, 
 		return false
 	}
 	shouldReap := false
-	_, _ = e.mutateSessionState(ctx, sess, false, func(cur *models.RuntimeSession) bool {
+	updated, mutErr := e.mutateSessionState(ctx, sess, false, func(cur *models.RuntimeSession) bool {
+		shouldReap = false
 		if !cur.WarmPoolHeld || cur.Status == models.SessionStopped || cur.Status == models.SessionLost {
 			return false
 		}
@@ -296,10 +318,10 @@ func (e *Engine) reapExpiredWarmPoolSession(ctx context.Context, sessID string, 
 	})
 	e.warmPoolMu.Unlock()
 
-	if !shouldReap {
+	if mutErr != nil || updated == nil || !shouldReap || updated.Status != models.SessionDraining {
 		return false
 	}
-	_ = e.ForceDestroySessionWithReason(ctx, sessID, models.TerminationWarmPoolTTL, "Warm pool TTL expired — releasing GPU")
+	_ = e.ForceDestroyIfDraining(ctx, sessID)
 	return true
 }
 
@@ -835,6 +857,11 @@ func (e *Engine) tryClaimWarmPoolSessionInternal(
 	if e.st == nil || (!isScarceWarmPoolGPU(requestedAcc) && !req.FromGrabQueue && targetSessionID == "") {
 		return nil, false, nil
 	}
+	// Shared-pool producer grabs intentionally acquire a brand-new GPU for the public warm pool
+	// and must never re-claim an existing warm-pool card (unless claiming a specific bonus VM).
+	if req.SkipWarmPool && targetSessionID == "" {
+		return nil, false, nil
+	}
 	// If caller explicitly targeted a non-Colab provider or multi-GPU slice, skip Colab warm pool.
 	if rawProv := strings.TrimSpace(string(req.Provider)); rawProv != "" && models.NormalizeProviderType(rawProv) != models.ProviderColab {
 		return nil, false, nil
@@ -842,10 +869,13 @@ func (e *Engine) tryClaimWarmPoolSessionInternal(
 	if req.GPUCount > 1 || len(req.GPUIndices) > 0 {
 		return nil, false, nil
 	}
-	// Fair queue protection (No Line-Jumping): when agents are already waiting in colab_grab_gpu
-	// for this GPU tier, synchronous create_runtime must not steal warm-pool GPUs ahead of the queue.
-	if !req.FromGrabQueue && e.hasWaitingGrabTicketForGPU(requestedAcc, strings.TrimSpace(req.APIKeyID)) {
-		return nil, false, nil
+	// Fair queue protection (No Line-Jumping): snapshot active consumer grab-queue selectors
+	// BEFORE acquiring warmPoolMu so synchronous create_runtime yields any open warm-pool card
+	// that a queued ticket can actually claim, without deadlocking when all queued tickets are
+	// hard-pinned to other accounts!
+	var waitingGrabSelectors []string
+	if !req.FromGrabQueue {
+		waitingGrabSelectors = e.activeConsumerGrabSelectors(requestedAcc, strings.TrimSpace(req.APIKeyID))
 	}
 
 	e.warmPoolMu.Lock()
@@ -961,11 +991,24 @@ func (e *Engine) tryClaimWarmPoolSessionInternal(
 		if strings.TrimSpace(sess.APIKeyID) != wantKeyID {
 			continue
 		}
-		// Exclusive reservation check: if a warm-held VM is already reserved for a specific
-		// grab-queue LeaseHolder, do not let a different agent steal it!
-		if holder := strings.TrimSpace(sess.LeaseHolder); holder != "" && (sess.LeaseExpiresAt == nil || now.Before(*sess.LeaseExpiresAt)) {
+		// Exclusive reservation check:
+		//   1. A background grab-queue ticket (`FromGrabQueue == true`) is asking for a DISTINCT
+		//      new GPU — it may ONLY claim an UNRESERVED warm-pool VM (or one whose reservation
+		//      lease has already expired). It MUST NEVER re-claim an actively reserved warm VM,
+		//      even when `LeaseHolder` matches (e.g. multiple `workbench-ui` or same-agent tickets),
+		//      otherwise subsequent tickets cannibalize the same single GPU and falsely report
+		//      "grab succeeded" with zero new GPU instances!
+		//   2. A normal non-grab caller (`FromGrabQueue == false`, e.g. `create_runtime`) claiming
+		//      its own grab-reserved VM may still match by `LeaseHolder`.
+		hasActiveReservation := (strings.TrimSpace(sess.LeaseHolder) != "" || strings.TrimSpace(sess.LeaseID) != "") &&
+			(sess.LeaseExpiresAt == nil || now.Before(*sess.LeaseExpiresAt))
+		if hasActiveReservation {
+			if req.FromGrabQueue {
+				continue
+			}
+			holder := strings.TrimSpace(sess.LeaseHolder)
 			callerHolder := DeriveLeaseHolder(req.LeaseHolder, req.CallerName, req.StickyKey)
-			if !strings.EqualFold(callerHolder, holder) {
+			if holder == "" || (!LeaseHolderMatches(holder, callerHolder) && !stickyHolderMatchesKey(callerHolder, sess.StickyKey)) {
 				continue
 			}
 		}
@@ -973,6 +1016,18 @@ func (e *Engine) tryClaimWarmPoolSessionInternal(
 			continue
 		}
 		acc := e.lookupAccountBestEffort(ctx, sess.AccountID)
+		if !hasActiveReservation && len(waitingGrabSelectors) > 0 {
+			compatibleTicketWaiting := false
+			for _, sel := range waitingGrabSelectors {
+				if accountMatchesGrabSelector(acc, sel) {
+					compatibleTicketWaiting = true
+					break
+				}
+			}
+			if compatibleTicketWaiting {
+				continue
+			}
+		}
 		if effectiveSessionProvider(sess, acc) != models.ProviderColab {
 			continue
 		}
@@ -1024,9 +1079,18 @@ func (e *Engine) tryClaimWarmPoolSessionInternal(
 		expectedLeaseID, expectedHolder := cand.sess.LeaseID, cand.sess.LeaseHolder
 		callerHolder := DeriveLeaseHolder(req.LeaseHolder, req.CallerName, req.StickyKey)
 		stillClaimable := func(cur *models.RuntimeSession) bool {
-			return cur.WarmPoolHeld && cur.Status == models.SessionIdle && cur.LeaseID == expectedLeaseID &&
-				cur.LeaseHolder == expectedHolder && (cur.LeaseHolder == "" || strings.EqualFold(cur.LeaseHolder, callerHolder) ||
-				(cur.LeaseExpiresAt != nil && !warmPoolNow().Before(*cur.LeaseExpiresAt)))
+			if !cur.WarmPoolHeld || cur.Status != models.SessionIdle || cur.LeaseID != expectedLeaseID || cur.LeaseHolder != expectedHolder {
+				return false
+			}
+			activeRes := (strings.TrimSpace(cur.LeaseHolder) != "" || strings.TrimSpace(cur.LeaseID) != "") &&
+				(cur.LeaseExpiresAt == nil || warmPoolNow().Before(*cur.LeaseExpiresAt))
+			if !activeRes {
+				return true
+			}
+			if req.FromGrabQueue {
+				return false
+			}
+			return strings.TrimSpace(cur.LeaseHolder) != "" && (LeaseHolderMatches(cur.LeaseHolder, callerHolder) || stickyHolderMatchesKey(callerHolder, cur.StickyKey))
 		}
 		probeStatus := e.probeWarmPoolSessionStatus(ctx, cand.acc, cand.sess)
 		probeNow := warmPoolNow()

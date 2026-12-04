@@ -1,11 +1,12 @@
-import React, { useId, useMemo, useState } from 'react';
-import { AlertTriangle, Cpu, Plus, Zap } from 'lucide-react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, Cpu, Loader2, Plus, Radar, Zap } from 'lucide-react';
 import {
   ALL_ROUTING_STRATEGIES,
   DEFAULT_HARDWARE_CATALOG,
   type AcceleratorType,
   type Account,
   type Experiment,
+  type GPUGrabTicket,
   type HardwareSpec,
   type RoutingStrategy,
   type RuntimeSession,
@@ -99,6 +100,7 @@ export interface ProvisionSessionModalProps {
   isOfflineDemo?: boolean;
   onClose: () => void;
   onCreated: (session: RuntimeSession) => void;
+  onQueued?: (ticket: GPUGrabTicket, deduplicated: boolean) => void;
 }
 
 export function ProvisionSessionModal({
@@ -108,20 +110,63 @@ export function ProvisionSessionModal({
   isOfflineDemo = false,
   onClose,
   onCreated,
+  onQueued,
 }: ProvisionSessionModalProps) {
   const { locale, displayEmail } = useI18n();
   const isZh = locale === 'zh-CN';
   const formId = useId();
 
-  const [name, setName] = useState('interactive-g4-dev');
-  const [accelerator, setAccelerator] = useState<AcceleratorType>('G4');
+  const [name, setName] = useState('interactive-a100-dev');
+  const [accelerator, setAccelerator] = useState<AcceleratorType>('A100');
   const [highMem, setHighMem] = useState(true);
   const [strategy, setStrategy] = useState<RoutingStrategy>('waste-zero');
   const [accountSelector, setAccountSelector] = useState('');
   const [autoFallback, setAutoFallback] = useState(true);
   const [stickyKey, setStickyKey] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [queueing, setQueueing] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (!submitting) {
+      setElapsedSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [submitting]);
+
+  useEffect(() => {
+    if (!open && abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+      setSubmitting(false);
+    }
+  }, [open]);
+
+  useEffect(() => {
+    return () => {
+      if (abortRef.current) {
+        abortRef.current.abort();
+        abortRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleClose = () => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    setSubmitting(false);
+    setErrorMsg(null);
+    onClose();
+  };
 
   const selectedSpec = useMemo(
     () =>
@@ -132,14 +177,59 @@ export function ProvisionSessionModal({
 
   const effectiveHighMem = selectedSpec.always_high_mem ? true : highMem;
 
+  const handleSwitchToGrabQueue = async () => {
+    if (queueing) return;
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    setSubmitting(false);
+    setQueueing(true);
+    setErrorMsg(null);
+    try {
+      if (isOfflineDemo) {
+        onClose();
+        return;
+      }
+      const res = await api.submitGrabTicket({
+        name: name.trim() || `${accelerator.toLowerCase()}-grab`,
+        accelerator,
+        high_mem: effectiveHighMem,
+        strategy,
+        account_selector: accountSelector || undefined,
+        auto_fallback: autoFallback,
+        strict_gpu: !autoFallback,
+        sticky_key: stickyKey.trim() || undefined,
+        max_wait_min: 60,
+        hold_warm_min: 20,
+        shared_pool: !stickyKey.trim(),
+        caller_name: 'workbench-ui',
+      });
+      onQueued?.(res.ticket, res.deduplicated);
+      onClose();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setQueueing(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting || queueing) return;
+    if (abortRef.current) {
+      abortRef.current.abort();
+    }
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
     setSubmitting(true);
+    setElapsedSec(0);
     setErrorMsg(null);
 
     try {
       if (isOfflineDemo) {
         await new Promise((r) => window.setTimeout(r, 420));
+        if (ctrl.signal.aborted) return;
         const chosenAcc =
           accounts.find((a) => a.id === accountSelector) || accounts[0];
         const sim: RuntimeSession = {
@@ -206,21 +296,31 @@ export function ProvisionSessionModal({
         return;
       }
 
-      const created = await api.createSession({
-        name: name.trim() || undefined,
-        accelerator,
-        high_mem: effectiveHighMem,
-        strategy,
-        account_selector: accountSelector || undefined,
-        auto_fallback: autoFallback,
-        sticky_key: stickyKey.trim() || undefined,
-        caller_name: 'workbench-ui',
-      });
+      const created = await api.createSession(
+        {
+          name: name.trim() || undefined,
+          accelerator,
+          high_mem: effectiveHighMem,
+          strategy,
+          account_selector: accountSelector || undefined,
+          auto_fallback: autoFallback,
+          sticky_key: stickyKey.trim() || undefined,
+          caller_name: 'workbench-ui',
+        },
+        { signal: ctrl.signal },
+      );
+      if (ctrl.signal.aborted) return;
       onCreated(created);
       onClose();
     } catch (err) {
+      if (ctrl.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        return;
+      }
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
+      if (abortRef.current === ctrl) {
+        abortRef.current = null;
+      }
       setSubmitting(false);
     }
   };
@@ -228,7 +328,7 @@ export function ProvisionSessionModal({
   return (
     <DialogModal
       open={open}
-      onClose={onClose}
+      onClose={handleClose}
       size="2xl"
       icon={<Cpu />}
       title={isZh ? '启动新 GPU 实例' : 'New GPU Session'}
@@ -238,20 +338,48 @@ export function ProvisionSessionModal({
           : 'Automatically picks the best account in your pool and allocates a cloud GPU, with keep-alive and hung-process detection always on.'
       }
       footer={
-        <div className="flex items-center justify-end gap-2">
-          <ActionButton variant="ghost" size="md" onClick={onClose}>
-            {isZh ? '取消' : 'Cancel'}
-          </ActionButton>
-          <ActionButton
-            type="submit"
-            form={formId}
-            variant="primary"
-            size="md"
-            icon={<Plus />}
-            loading={submitting}
-          >
-            {isZh ? `启动 ${accelerator} 实例` : `Start ${accelerator} Session`}
-          </ActionButton>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {onQueued && accelerator !== 'CPU' ? (
+            <ActionButton
+              type="button"
+              variant="secondary"
+              size="md"
+              icon={<Radar />}
+              loading={queueing}
+              onClick={() => void handleSwitchToGrabQueue()}
+              title={
+                isZh
+                  ? '缺卡时直接丢进后台抢卡队列，3 账号并发探测，排队 0 消耗'
+                  : 'Queue in background with multi-account parallel probing (0 CU while waiting)'
+              }
+            >
+              {isZh ? '转后台抢卡排队 (0 CU)' : 'Queue in Background (0 CU)'}
+            </ActionButton>
+          ) : (
+            <span />
+          )}
+          <div className="flex items-center justify-end gap-2">
+            <ActionButton variant="ghost" size="md" onClick={handleClose}>
+              {submitting ? (isZh ? '中止并取消' : 'Abort') : isZh ? '取消' : 'Cancel'}
+            </ActionButton>
+            <ActionButton
+              type="submit"
+              form={formId}
+              variant="primary"
+              size="md"
+              icon={<Plus />}
+              loading={submitting}
+              disabled={queueing}
+            >
+              {submitting
+                ? isZh
+                  ? `探测中 (${elapsedSec}s)…`
+                  : `Probing (${elapsedSec}s)…`
+                : isZh
+                  ? `启动 ${accelerator} 实例`
+                  : `Start ${accelerator} Session`}
+            </ActionButton>
+          </div>
         </div>
       }
     >
@@ -426,14 +554,42 @@ export function ProvisionSessionModal({
             title={isZh ? '缺卡时自动换卡防报错' : 'Auto-switch GPU when out of stock'}
             note={
               <>
-                {isZh ? '目标显卡缺货时按顺序换用下一档：' : 'Falls back in order: '}
-                <span className="ch-num">H100 → G4 → A100 → L4 → T4</span>
+                {isZh ? '目标显卡缺货时按路由策略顺延换用下一档（默认 ' : 'Falls back along your router policy (default '}
+                <span className="ch-num">A100 → G4 → H100 → L4 → T4</span>
+                {isZh ? '）' : ')'}
               </>
             }
             checked={autoFallback}
             onChange={setAutoFallback}
           />
         </InsetWell>
+
+        {submitting && (
+          <div
+            data-tone="sky"
+            role="status"
+            className="flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-[12px]"
+            style={{
+              backgroundColor: 'var(--sky-soft)',
+              borderColor: 'var(--sky-border)',
+              color: 'var(--sky-text)',
+            }}
+          >
+            <Loader2 className="w-4 h-4 shrink-0 mt-0.5 animate-spin" />
+            <div className="min-w-0 leading-relaxed">
+              <div className="font-medium">
+                {isZh
+                  ? `正在向 Google Colab 探测 ${accelerator} 库存（已等待 ${elapsedSec}s）…`
+                  : `Probing Google Colab for ${accelerator} capacity (${elapsedSec}s elapsed)…`}
+              </div>
+              <div className="mt-0.5 opacity-85">
+                {isZh
+                  ? '高峰期旗舰卡缺货时会等待上游响应；可点左下角「转后台抢卡排队 (0 CU)」立刻改为多账号并发探测，不卡界面。'
+                  : 'Scarce GPUs can stall during peak demand; click "Queue in Background (0 CU)" to probe multiple accounts concurrently without blocking.'}
+              </div>
+            </div>
+          </div>
+        )}
 
         {errorMsg && <FormError message={errorMsg} />}
       </form>

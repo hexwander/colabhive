@@ -19,6 +19,7 @@ import {
   ShieldCheck,
   Square,
   Terminal as TerminalIcon,
+  Unlock,
   X,
 } from 'lucide-react';
 import {
@@ -166,6 +167,8 @@ export function WorkbenchPage({
     () => initialCache?.grabTickets ?? [],
   );
   const [cancellingGrabId, setCancellingGrabId] = useState<string | null>(null);
+  const [unpinningGrabId, setUnpinningGrabId] = useState<string | null>(null);
+  const [unpinningAllGrabs, setUnpinningAllGrabs] = useState<boolean>(false);
   const [requeueingGrabId, setRequeueingGrabId] = useState<string | null>(null);
   const [selectedGrabTicketId, setSelectedGrabTicketId] = useState<string | null>(null);
   const [showGrabModal, setShowGrabModal] = useState(false);
@@ -478,9 +481,13 @@ export function WorkbenchPage({
       const first = freshReady[0];
       setToastBanner({
         tone: 'emerald',
-        text: isZh
-          ? `后台抢卡成功：${first.name || first.id} 已获取 ${first.assigned_gpu || first.accelerator} 实例`
-          : `Background grab ready: ${first.name || first.id} acquired ${first.assigned_gpu || first.accelerator}`,
+        text: first.shared_pool
+          ? isZh
+            ? `后台抢卡成功：${first.name || first.id} 已获取 ${first.assigned_gpu || first.accelerator} 并放入共享热池（任意 Agent 可 0ms 领用）`
+            : `Background grab ready: ${first.name || first.id} added ${first.assigned_gpu || first.accelerator} to the shared warm pool for all Agents`
+          : isZh
+            ? `后台抢卡成功：${first.name || first.id} 已获取 ${first.assigned_gpu || first.accelerator} 实例`
+            : `Background grab ready: ${first.name || first.id} acquired ${first.assigned_gpu || first.accelerator}`,
       });
       const readySeq = ++sessionsSeqRef.current;
       void api
@@ -786,6 +793,16 @@ export function WorkbenchPage({
     () => displayedKernelSessions.filter((s) => !isLLMGatewaySession(s)),
     [displayedKernelSessions],
   );
+  const workbenchLockedSessions = useMemo(
+    () =>
+      displayedRegularSessions.filter(
+        (s) =>
+          s.lease_state === 'LOCKED' &&
+          s.lease_holder?.trim().toLowerCase() === 'workbench-ui',
+      ),
+    [displayedRegularSessions],
+  );
+  const [unlockingAllWorkbench, setUnlockingAllWorkbench] = useState(false);
 
   const activeSession = useMemo<RuntimeSession | null>(() => {
     if (activeExperiment) {
@@ -1158,6 +1175,95 @@ export function WorkbenchPage({
     }
   };
 
+  const handleUnlockAllWorkbenchSessions = async () => {
+    const targets = workbenchLockedSessions;
+    if (targets.length === 0 || unlockingAllWorkbench) return;
+    setUnlockingAllWorkbench(true);
+    try {
+      if (isOfflineDemo) {
+        const ids = new Set(targets.map((s) => s.id));
+        setSessions((prev) =>
+          prev.map((s) =>
+            ids.has(s.id)
+              ? {
+                  ...s,
+                  lease_id: undefined,
+                  lease_holder: undefined,
+                  lease_task: undefined,
+                  lease_state: s.warm_pool_held ? 'WARM_AVAILABLE' : 'FREE',
+                }
+              : s,
+          ),
+        );
+        setToastBanner({
+          tone: 'emerald',
+          text: isZh
+            ? `已将 ${targets.length} 张工作台锁定卡释放给所有 Agent 共享使用`
+            : `Opened ${targets.length} workbench-locked GPU(s) to all Agents`,
+        });
+        return;
+      }
+
+      const settled = await Promise.allSettled(
+        targets.map((s) => api.unlockSessionLease(s.id)),
+      );
+      const updatedById = new Map<string, RuntimeSession>();
+      let handedCount = 0;
+      let sharedCount = 0;
+      let failedCount = 0;
+      for (const res of settled) {
+        if (res.status === 'fulfilled' && res.value) {
+          const u = res.value;
+          updatedById.set(u.id, u);
+          if (u.lease_holder && u.lease_holder.toLowerCase() !== 'workbench-ui') {
+            handedCount += 1;
+          } else {
+            sharedCount += 1;
+          }
+        } else {
+          failedCount += 1;
+        }
+      }
+      if (updatedById.size > 0) {
+        setSessions((prev) =>
+          prev.map((s) => (updatedById.has(s.id) ? { ...s, ...updatedById.get(s.id)! } : s)),
+        );
+      }
+      void fetchGrabTicketsFast();
+      onSessionsSynced?.();
+
+      if (failedCount > 0 && updatedById.size === 0) {
+        setToastBanner({
+          tone: 'danger',
+          text: isZh ? '批量释放失败，请稍后重试' : 'Failed to unlock workbench GPUs',
+        });
+      } else if (handedCount > 0 && sharedCount > 0) {
+        setToastBanner({
+          tone: 'emerald',
+          text: isZh
+            ? `已释放 ${updatedById.size} 张卡：${handedCount} 张已 0ms 移交给排队中的 Agent，${sharedCount} 张留在公共热池供所有 Agent 领用`
+            : `Released ${updatedById.size} GPUs: ${handedCount} handed off to queued Agents, ${sharedCount} open in shared warm pool`,
+        });
+      } else if (handedCount > 0) {
+        setToastBanner({
+          tone: 'emerald',
+          text: isZh
+            ? `已解锁并 0ms 移交 ${handedCount} 张卡给排队中的 Agent`
+            : `Unlocked and handed off ${handedCount} GPU(s) in 0ms to queued Agents`,
+        });
+      } else {
+        setToastBanner({
+          tone: 'emerald',
+          text: isZh
+            ? `已将 ${sharedCount} 张工作台锁定卡释放给所有 Agent（保留热池保活，任意 Agent 可 0ms 直接领用）`
+            : `Opened ${sharedCount} GPU(s) to all Agents (warm-held for 0ms claim)`,
+        });
+      }
+    } finally {
+      setUnlockingAllWorkbench(false);
+    }
+  };
+
   // Telemetry metrics from `/api/colab/resources` — aggregates ALL assigned GPUs for multi-GPU SSH sessions (P2-9)
   const sessionGpus = activeSession?.resources?.gpus ?? [];
   const primaryGpu = sessionGpus[0];
@@ -1302,6 +1408,88 @@ export function WorkbenchPage({
     [isOfflineDemo, isZh],
   );
 
+  const handleUnpinGrabTicket = useCallback(
+    async (ticketId: string) => {
+      setUnpinningGrabId(ticketId);
+      try {
+        if (isOfflineDemo) {
+          setGrabTickets((prev) =>
+            prev.map((item) =>
+              item.id === ticketId
+                ? { ...item, preferred_account: item.preferred_account || item.account_selector, account_selector: undefined, strict_account: false }
+                : item,
+            ),
+          );
+        } else {
+          const res = await api.unpinGrabTicket(ticketId);
+          grabSeqRef.current += 1;
+          setGrabTickets((prev) =>
+            prev.map((item) => (item.id === ticketId && res?.ticket ? res.ticket : item)),
+          );
+        }
+        setToastBanner({
+          tone: 'emerald',
+          text: isZh
+            ? '已解除单号锁定，现已切为全池扫卡（保留原排队单号）'
+            : 'Unpinned ticket — now sweeping all eligible accounts in-place',
+        });
+      } catch (err) {
+        setToastBanner({
+          tone: 'danger',
+          text:
+            err instanceof Error && err.message
+              ? err.message
+              : isZh
+                ? '解除锁号失败，请稍后重试'
+                : 'Failed to unpin grab ticket',
+        });
+      } finally {
+        setUnpinningGrabId(null);
+      }
+    },
+    [isOfflineDemo, isZh],
+  );
+
+  const handleUnpinAllGrabTickets = useCallback(async () => {
+    setUnpinningAllGrabs(true);
+    try {
+      if (isOfflineDemo) {
+        setGrabTickets((prev) =>
+          prev.map((item) =>
+            item.provider !== 'ssh' && item.account_selector
+              ? { ...item, preferred_account: item.preferred_account || item.account_selector, account_selector: undefined, strict_account: false }
+              : item,
+          ),
+        );
+      } else {
+        const res = await api.unpinAllGrabTickets();
+        grabSeqRef.current += 1;
+        const byId = new Map((res?.tickets || []).map((t) => [t.id, t]));
+        if (byId.size > 0) {
+          setGrabTickets((prev) => prev.map((item) => byId.get(item.id) ?? item));
+        }
+        setToastBanner({
+          tone: 'emerald',
+          text: isZh
+            ? `已将 ${res?.unpinned_count ?? byId.size} 张锁死单号的排队单切为全池扫卡（保留所有 ticket_id）`
+            : `Unpinned ${res?.unpinned_count ?? byId.size} ticket(s) to full-pool sweep`,
+        });
+      }
+    } catch (err) {
+      setToastBanner({
+        tone: 'danger',
+        text:
+          err instanceof Error && err.message
+            ? err.message
+            : isZh
+              ? '批量解除锁号失败，请稍后重试'
+              : 'Failed to unpin grab tickets',
+      });
+    } finally {
+      setUnpinningAllGrabs(false);
+    }
+  }, [isOfflineDemo, isZh]);
+
   const handleRequeueGrabTicket = useCallback(
     async (tk: GPUGrabTicket) => {
       setRequeueingGrabId(tk.id);
@@ -1343,8 +1531,9 @@ export function WorkbenchPage({
           account_selector: tk.account_selector,
           priority: tk.priority,
           caller_group: tk.caller_group || 'workbench-ui',
-          lease_holder: tk.lease_holder,
+          lease_holder: tk.shared_pool ? undefined : tk.lease_holder,
           lease_task: tk.lease_task,
+          shared_pool: tk.shared_pool,
           caller_name: 'workbench-ui',
         });
         if (res?.ticket) {
@@ -2026,9 +2215,13 @@ export function WorkbenchPage({
                   tickets={grabTickets}
                   selectedTicketId={selectedGrabTicket?.id ?? null}
                   cancellingId={cancellingGrabId}
+                  unpinningId={unpinningGrabId}
+                  unpinningAll={unpinningAllGrabs}
                   isZh={isZh}
                   onSelectTicket={(tid) => setSelectedGrabTicketId(tid)}
                   onCancelTicket={(tid) => void handleCancelGrabTicket(tid)}
+                  onUnpinTicket={(tid) => void handleUnpinGrabTicket(tid)}
+                  onUnpinAllTickets={() => void handleUnpinAllGrabTickets()}
                   onJumpToSession={handleJumpToSessionFromGrab}
                   onOpenSubmitModal={() => setShowGrabModal(true)}
                 />
@@ -2127,10 +2320,45 @@ export function WorkbenchPage({
 
                 {/* Group 3 — Standalone GPU sessions */}
                 <section>
-                  <RailHeading
-                    label={isZh ? '独立 GPU 实例' : 'GPU Sessions'}
-                    count={displayedRegularSessions.length}
-                  />
+                  <div className="flex items-center justify-between gap-2 px-1.5 pb-2">
+                    <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-fg-muted min-w-0">
+                      <span className="truncate">{isZh ? '独立 GPU 实例' : 'GPU Sessions'}</span>
+                      <span className="ch-num">{displayedRegularSessions.length}</span>
+                    </div>
+                    {workbenchLockedSessions.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={unlockingAllWorkbench}
+                        onClick={() => void handleUnlockAllWorkbenchSessions()}
+                        className="inline-flex items-center gap-1 h-[22px] px-2 rounded-full text-[10.5px] font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors border disabled:opacity-60"
+                        style={{
+                          backgroundColor: 'var(--emerald-soft)',
+                          borderColor: 'var(--emerald-border)',
+                          color: 'var(--emerald-text)',
+                        }}
+                        title={
+                          isZh
+                            ? `一键解除全部 ${workbenchLockedSessions.length} 张 workbench-ui 锁定卡，保留热池并开放给所有 Agent 0ms 领用`
+                            : `Unlock all ${workbenchLockedSessions.length} workbench-ui GPU(s) so any Agent can claim them in 0ms`
+                        }
+                      >
+                        <Unlock className="w-3 h-3 shrink-0" />
+                        <span>
+                          {unlockingAllWorkbench
+                            ? isZh
+                              ? '释放中…'
+                              : 'Sharing…'
+                            : workbenchLockedSessions.length > 1
+                              ? isZh
+                                ? `全部放给 Agent (${workbenchLockedSessions.length})`
+                                : `Share All (${workbenchLockedSessions.length})`
+                              : isZh
+                                ? '放给 Agent 用'
+                                : 'Share to Agents'}
+                        </span>
+                      </button>
+                    )}
+                  </div>
 
                   {displayedRegularSessions.length === 0 ? (
                     <RailNote>
@@ -2159,7 +2387,7 @@ export function WorkbenchPage({
                               setSelectedSessionId(sess.id);
                             }}
                             className={cn(
-                              'block w-full text-left rounded-2xl p-3 transition-all cursor-pointer',
+                              'block w-full text-left rounded-2xl p-3 transition-all cursor-pointer overflow-hidden',
                               isFocused
                                 ? isZombie
                                   ? 'bg-[var(--coral-soft)] border-[1.5px] border-[var(--coral)] shadow-[var(--shadow-card)]'
@@ -2196,13 +2424,14 @@ export function WorkbenchPage({
                               (sess.warm_pool_reused_count ?? 0) > 0 ||
                               Boolean(formatSessionLifetimeLabel(sess, isZh)) ||
                               Boolean(formatTerminationReasonLabel(sess.termination_reason, isZh))) && (
-                              <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                              <div className="mt-1.5 flex flex-wrap items-center gap-1.5 min-w-0 w-full">
                                 {sess.lease_state === 'LOCKED' && sess.lease_holder && (
                                   <StatusPill
                                     tone="sky"
                                     size="xs"
                                     icon={<Lock />}
                                     mono
+                                    className="max-w-full"
                                     title={
                                       sess.lease_task
                                         ? `${sess.lease_holder} · ${sess.lease_task}`
@@ -2210,6 +2439,20 @@ export function WorkbenchPage({
                                     }
                                   >
                                     {isZh ? `占用 ${sess.lease_holder}` : `Lock ${sess.lease_holder}`}
+                                  </StatusPill>
+                                )}
+                                {sess.warm_pool_held && !sess.lease_holder && (
+                                  <StatusPill
+                                    tone="emerald"
+                                    size="xs"
+                                    icon={<Unlock />}
+                                    title={
+                                      isZh
+                                        ? '未上独占锁：任意 Agent（Antigravity / Claude / Codex / Orca）、终端与应用商店均可 0ms 领用'
+                                        : 'Unlocked public warm pool — any Agent can claim in 0ms'
+                                    }
+                                  >
+                                    {isZh ? '共享 · Agent 可领用' : 'Shared · Open'}
                                   </StatusPill>
                                 )}
                                 {sess.warm_pool_held && (
@@ -2554,12 +2797,29 @@ export function WorkbenchPage({
                     )}
 
                     {!viewingAllShards &&
+                      activeSession?.warm_pool_held &&
+                      !activeSession.lease_holder && (
+                        <StatusPill
+                          tone="emerald"
+                          icon={<Unlock />}
+                          title={
+                            isZh
+                              ? '当前处于公共共享热池，未上独占锁：任意 Agent、终端或应用商店均可 0ms 领用'
+                              : 'Unlocked in shared warm pool — any Agent, Workbench, or App Store can claim in 0ms'
+                          }
+                        >
+                          {isZh ? '共享热池 · 所有 Agent 可领用' : 'Shared Warm Pool · Open to Agents'}
+                        </StatusPill>
+                      )}
+
+                    {!viewingAllShards &&
                       activeSession?.lease_state === 'LOCKED' &&
                       activeSession.lease_holder && (
                         <StatusPill
                           tone="sky"
                           icon={<Lock />}
                           mono
+                          className="max-w-[260px] sm:max-w-[340px]"
                           title={
                             isZh
                               ? `当前由 ${activeSession.lease_holder} 独占锁定（防止其他 Agent 冲突）${activeSession.lease_task ? ` · 任务：${activeSession.lease_task}` : ''}`
@@ -2841,60 +3101,74 @@ export function WorkbenchPage({
                   </ActionButton>
                   {!viewingAllShards &&
                     activeSession?.lease_state === 'LOCKED' &&
-                    activeSession.lease_holder && (
-                      <ActionButton
-                        variant="secondary"
-                        size="sm"
-                        icon={<Lock />}
-                        loading={actionBusy === 'unlock'}
-                        disabled={actionBusy !== null}
-                        onClick={async () => {
-                          setActionBusy('unlock');
-                          try {
-                            const prevHolder = activeSession.lease_holder;
-                            const updated = await api.unlockSessionLease(activeSession.id);
-                            setSessions((prev) =>
-                              prev.map((s) => (s.id === activeSession.id ? { ...s, ...updated } : s)),
-                            );
-                            void fetchGrabTicketsFast();
-                            if (
-                              updated.lease_holder &&
-                              updated.lease_holder !== prevHolder
-                            ) {
-                              setToastBanner({
-                                tone: 'emerald',
-                                text: isZh
-                                  ? `已强制解锁并清理显存，直接 0ms 移交给排队任务（新持有者：${updated.lease_holder}）`
-                                  : `Force-unlocked & cleaned VRAM — handed off in 0ms to queued holder ${updated.lease_holder}`,
-                              });
-                            } else if (updated.warm_pool_held) {
-                              setToastBanner({
-                                tone: 'emerald',
-                                text: isZh
-                                  ? '已强制解锁并清理显存放入热池，等待排队任务自动接管'
-                                  : 'Force-unlocked & cleaned VRAM into Warm Pool for queued claim',
-                              });
-                            } else {
-                              setToastBanner({
-                                tone: 'emerald',
-                                text: isZh
-                                  ? `已解除 ${prevHolder} 的独占锁，当前实例已开放接管`
-                                  : `Force-unlocked ${prevHolder}'s lease; session is now free`,
-                              });
+                    activeSession.lease_holder && (() => {
+                      const isWorkbenchSelfLock =
+                        activeSession.lease_holder.trim().toLowerCase() === 'workbench-ui';
+                      return (
+                        <ActionButton
+                          variant="secondary"
+                          size="sm"
+                          icon={isWorkbenchSelfLock ? <Unlock /> : <Lock />}
+                          loading={actionBusy === 'unlock'}
+                          disabled={actionBusy !== null}
+                          onClick={async () => {
+                            setActionBusy('unlock');
+                            try {
+                              const prevHolder = activeSession.lease_holder;
+                              const updated = await api.unlockSessionLease(activeSession.id);
+                              setSessions((prev) =>
+                                prev.map((s) => (s.id === activeSession.id ? { ...s, ...updated } : s)),
+                              );
+                              void fetchGrabTicketsFast();
+                              if (
+                                updated.lease_holder &&
+                                updated.lease_holder !== prevHolder
+                              ) {
+                                setToastBanner({
+                                  tone: 'emerald',
+                                  text: isZh
+                                    ? `已解除锁定并清理显存，直接 0ms 移交给排队任务（新持有者：${updated.lease_holder}）`
+                                    : `Unlocked & cleaned VRAM — handed off in 0ms to queued holder ${updated.lease_holder}`,
+                                });
+                              } else if (updated.warm_pool_held) {
+                                setToastBanner({
+                                  tone: 'emerald',
+                                  text: isZh
+                                    ? '已解除工作台锁定并保留热池，任意 Agent 现在均可 0ms 直接领用'
+                                    : 'Unlocked into shared Warm Pool — any Agent can now claim in 0ms',
+                                });
+                              } else {
+                                setToastBanner({
+                                  tone: 'emerald',
+                                  text: isZh
+                                    ? `已解除 ${prevHolder} 的独占锁，当前实例已开放给所有 Agent 使用`
+                                    : `Unlocked ${prevHolder}'s lease; session is now open to all Agents`,
+                                });
+                              }
+                            } finally {
+                              setActionBusy(null);
                             }
-                          } finally {
-                            setActionBusy(null);
+                          }}
+                          title={
+                            isWorkbenchSelfLock
+                              ? isZh
+                                ? '解除 workbench-ui 锁定并保留热池，让所有 Agent 可 0ms 直接领用（若有 Agent 正在排队将立即移交）'
+                                : 'Release workbench-ui lock into shared Warm Pool so any Agent can claim in 0ms'
+                              : isZh
+                                ? `强制解除 ${activeSession.lease_holder} 的独占锁（若有同型号排队卡片，将自动清显存 0ms 移交）`
+                                : `Force unlock ${activeSession.lease_holder}'s exclusive lease (auto-hands off to waiting grab queue if matched)`
                           }
-                        }}
-                        title={
-                          isZh
-                            ? `强制解除 ${activeSession.lease_holder} 的独占锁（若有同型号排队卡片，将自动清显存 0ms 移交）`
-                            : `Force unlock ${activeSession.lease_holder}'s exclusive lease (auto-hands off to waiting grab queue if matched)`
-                        }
-                      >
-                        {isZh ? '强制解锁' : 'Force Unlock'}
-                      </ActionButton>
-                    )}
+                        >
+                          {isWorkbenchSelfLock
+                            ? isZh
+                              ? '放给 Agent 用'
+                              : 'Share with Agents'
+                            : isZh
+                              ? '强制解锁'
+                              : 'Force Unlock'}
+                        </ActionButton>
+                      );
+                    })()}
                   {!viewingAllShards &&
                     activeSession &&
                     !activeSession.warm_pool_held &&
@@ -3294,6 +3568,28 @@ export function WorkbenchPage({
             'colab',
             `\x1b[32m[provisioned]\x1b[0m Session ${created.name} (${created.accelerator}) attached on ${created.account_email}`,
           );
+        }}
+        onQueued={(ticket, deduplicated) => {
+          grabSeqRef.current += 1;
+          if (isGrabTicketActive(ticket)) {
+            prevActiveGrabIdsRef.current.add(ticket.id);
+          }
+          setGrabTickets((prev) => [ticket, ...prev.filter((item) => item.id !== ticket.id)]);
+          setSelectedGrabTicketId(ticket.id);
+          if (ticket.status === 'READY') {
+            handleReadyGrabTickets([ticket]);
+          } else {
+            setToastBanner({
+              tone: 'emerald',
+              text: deduplicated
+                ? isZh
+                  ? `已复用进行中的 ${ticket.accelerator} 后台抢卡任务`
+                  : `Reused active matching ${ticket.accelerator} grab ticket`
+                : isZh
+                  ? `已转入 ${ticket.accelerator} 后台多账号并发抢卡队列（排队 0 CU）`
+                  : `Switched to ${ticket.accelerator} background parallel grab queue (0 CU)`,
+            });
+          }
         }}
       />
 

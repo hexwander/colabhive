@@ -2,6 +2,7 @@ package appstore
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/colabhive/colabhive/internal/checkpoint"
@@ -100,6 +102,8 @@ type managedInstance struct {
 	launchCancel          context.CancelFunc
 	requestedSessionID    string
 	reusedSession         bool
+	onSessionLost         models.AppSessionLostPolicy
+	activeDownloads       int
 	attachment            runtime.AttachSessionResult
 	bootID                string
 	lastLeaseRenew        time.Time
@@ -109,25 +113,31 @@ type managedInstance struct {
 // private localhost port bridges, idle auto-shutdown timers, periodic checkpointing,
 // and cross-account checkpoint failover.
 type Manager struct {
-	mu              sync.RWMutex
-	closed          bool
-	cfg             Config
-	stateDataDir    string
-	pluginsDir      string
-	extraPluginDirs []string
-	pluginWriteMu   sync.Mutex
-	plugins         map[string]*loadedPluginEntry
-	pool            models.AccountPoolService
-	rt              models.RuntimeEngine
-	ckpt            *checkpoint.Manager
-	hub             models.EventHub
-	instances       map[string]*managedInstance
-	tunnelsMu       sync.Mutex
-	tunnels         map[string]*commtunnel.Tunnel
-	sshTunnels      map[string]*sshPortTransport
-	stopCtx         context.Context
-	stopCancel      context.CancelFunc
-	wg              sync.WaitGroup
+	mu                  sync.RWMutex
+	closed              bool
+	cfg                 Config
+	stateDataDir        string
+	pluginsDir          string
+	extraPluginDirs     []string
+	pluginWriteMu       sync.Mutex
+	plugins             map[string]*loadedPluginEntry
+	pool                models.AccountPoolService
+	rt                  models.RuntimeEngine
+	ckpt                *checkpoint.Manager
+	hub                 models.EventHub
+	instances           map[string]*managedInstance
+	opsMu               sync.RWMutex
+	ops                 map[string]*managedOperation
+	opIdem              map[string]string
+	bindingSeq          atomic.Int64
+	preflightHTTPClient *http.Client
+	controlPlaneOrigin  string
+	tunnelsMu           sync.Mutex
+	tunnels             map[string]*commtunnel.Tunnel
+	sshTunnels          map[string]*sshPortTransport
+	stopCtx             context.Context
+	stopCancel          context.CancelFunc
+	wg                  sync.WaitGroup
 }
 
 // NewManager creates and starts a new App Store Manager.
@@ -152,20 +162,23 @@ func NewManager(
 
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{
-		cfg:             cfg,
-		stateDataDir:    dataDir,
-		pluginsDir:      primaryPluginsDir,
-		extraPluginDirs: extraPluginsDirs,
-		plugins:         make(map[string]*loadedPluginEntry),
-		pool:            pool,
-		rt:              rt,
-		ckpt:            ckpt,
-		hub:             hub,
-		instances:       make(map[string]*managedInstance),
-		tunnels:         make(map[string]*commtunnel.Tunnel),
-		sshTunnels:      make(map[string]*sshPortTransport),
-		stopCtx:         ctx,
-		stopCancel:      cancel,
+		cfg:                cfg,
+		stateDataDir:       dataDir,
+		pluginsDir:         primaryPluginsDir,
+		extraPluginDirs:    extraPluginsDirs,
+		plugins:            make(map[string]*loadedPluginEntry),
+		pool:               pool,
+		rt:                 rt,
+		ckpt:               ckpt,
+		hub:                hub,
+		instances:          make(map[string]*managedInstance),
+		ops:                make(map[string]*managedOperation),
+		opIdem:             make(map[string]string),
+		controlPlaneOrigin: "http://127.0.0.1:7860",
+		tunnels:            make(map[string]*commtunnel.Tunnel),
+		sshTunnels:         make(map[string]*sshPortTransport),
+		stopCtx:            ctx,
+		stopCancel:         cancel,
 	}
 	m.ReloadPlugins()
 	m.rehydrateActiveInstances()
@@ -719,15 +732,44 @@ func (m *Manager) Launch(ctx context.Context, req models.AppLaunchRequest) (*mod
 	}
 
 	now := time.Now().UTC()
+	isFlagshipGPU := gpu == models.AcceleratorH100 || gpu == models.AcceleratorG4 || gpu == models.AcceleratorA100
+	onSessionLost := req.OnSessionLost
+	if onSessionLost == "" {
+		// P0 Billing Safety: reused GPUs and flagship GPUs default to "ask" on disconnect
+		// unless the caller explicitly authorized auto_resume.
+		if requestedSessionID != "" || (isFlagshipGPU && req.AutoResumeEnabled == nil) {
+			onSessionLost = models.OnSessionLostAsk
+		} else if autoResume {
+			onSessionLost = models.OnSessionLostAutoResume
+		} else {
+			onSessionLost = models.OnSessionLostStop
+		}
+	}
+	// If user explicitly chose ask/stop on disconnect, never run silent failover.
+	if onSessionLost == models.OnSessionLostAsk || onSessionLost == models.OnSessionLostStop {
+		autoResume = false
+	}
+
+	var matchedRecipe *ComfyRecipe
+	if tpl.ID == "comfyui" {
+		if rec, ok := FindComfyRecipe(modelCfg.id); ok {
+			matchedRecipe = &rec
+		}
+	}
+
+	bindingGen := m.bindingSeq.Add(1)
 	allocStepEn := fmt.Sprintf("Allocating %s GPU from pool...", gpu)
 	allocStepZh := fmt.Sprintf("正在从算力池申请 %s 显卡...", gpu)
 	if requestedSessionID != "" {
-		allocStepEn = fmt.Sprintf("Attaching existing GPU session %s (0s reuse)...", requestedSessionID)
-		allocStepZh = fmt.Sprintf("正在 0 秒直连复用已有 GPU 实例 %s...", requestedSessionID)
+		allocStepEn = fmt.Sprintf("Attaching existing GPU session %s...", requestedSessionID)
+		allocStepZh = fmt.Sprintf("正在直连复用已有 GPU 实例 %s...", requestedSessionID)
 	}
+	initPct := 10
 	inst := &models.AppInstance{
 		ID:                instanceID,
 		LaunchOpID:        req.LaunchOpID,
+		BindingGeneration: bindingGen,
+		OnSessionLost:     onSessionLost,
 		TemplateID:        tpl.ID,
 		Name:              appName,
 		NameZh:            appNameZh,
@@ -735,7 +777,15 @@ func (m *Manager) Launch(ctx context.Context, req models.AppLaunchRequest) (*mod
 		State:             models.AppStateStarting,
 		StatusStep:        allocStepEn,
 		StatusStepZh:      allocStepZh,
-		ProgressPct:       10,
+		ProgressPct:       initPct,
+		Progress: &models.OperationProgress{
+			Stage:      "acquire_gpu",
+			StageIndex: 1,
+			StageTotal: 4,
+			Percent:    &initPct,
+			Message:    allocStepEn,
+			MessageZh:  allocStepZh,
+		},
 		AssignedGPU:       gpu,
 		RemotePort:        remotePort,
 		LocalBridgeActive: false,
@@ -754,6 +804,12 @@ func (m *Manager) Launch(ctx context.Context, req models.AppLaunchRequest) (*mod
 		LaunchMode:        launchMode,
 		StartedAt:         now,
 		LastActiveAt:      now,
+	}
+	if matchedRecipe != nil {
+		inst.RecipeID = matchedRecipe.RecipeID
+		inst.RecipeRevision = matchedRecipe.Revision
+		inst.RecipeTitle = matchedRecipe.WorkflowTitleZh
+		inst.RecipeWorkflowFile = matchedRecipe.WorkflowFile
 	}
 	if requestedSessionID != "" {
 		appendInstanceDeployLogLocked(inst, fmt.Sprintf("开始启动「%s」（复用已有实例：%s，方案：%s）", appNameZh, requestedSessionID, firstStr(modelCfg.name, "默认环境")))
@@ -787,6 +843,7 @@ func (m *Manager) Launch(ctx context.Context, req models.AppLaunchRequest) (*mod
 		lastCheckpointSync:    now,
 		launchCancel:          opCancel,
 		requestedSessionID:    requestedSessionID,
+		onSessionLost:         onSessionLost,
 		attachment:            runtime.AttachSessionResult{LeaseHolder: attachHolder},
 	}
 
@@ -909,9 +966,10 @@ func (m *Manager) Launch(ctx context.Context, req models.AppLaunchRequest) (*mod
 			if errors.Is(err, context.Canceled) {
 				inst.State = models.AppStateStopped
 				inst.SessionID = ""
-				inst.StatusStep = "Launch canceled · zero GPU quota burning"
-				inst.StatusStepZh = "已取消启动 · 当前 0 消耗"
-				appendInstanceDeployLogLocked(inst, "已取消启动（未占用显卡，当前 0 消耗）")
+				inst.CleanupStatus = "none"
+				inst.StatusStep = "Launch canceled before GPU allocation"
+				inst.StatusStepZh = "已取消启动（尚未分配云端显卡）"
+				appendInstanceDeployLogLocked(inst, "已取消启动（尚未分配云端显卡）")
 				snap := cloneAppInstance(inst)
 				m.mu.Unlock()
 				m.publishInstanceEvent(snap)
@@ -995,19 +1053,22 @@ func (m *Manager) Launch(ctx context.Context, req models.AppLaunchRequest) (*mod
 			if stopErr == nil {
 				m.clearAppBindingLocked(mi)
 				if isReused {
-					inst.StatusStep = "Launch canceled · reused GPU session preserved"
-					inst.StatusStepZh = "已取消部署 · 已保留你复用的云端显卡（未销毁）"
-					appendInstanceDeployLogLocked(inst, "已取消部署并安全保留原 GPU 实例，可随时再次复用")
+					inst.CleanupStatus = "detached"
+					inst.StatusStep = "Launch canceled · reused GPU session remains online"
+					inst.StatusStepZh = "已取消部署 · 复用的云端显卡仍在线（如在计费请按需释放）"
+					appendInstanceDeployLogLocked(inst, "已取消部署并保留原 GPU 实例（仍在运行，如需停计费请到工作台释放）")
 				} else {
-					inst.StatusStep = "Launch canceled · cloud GPU released (0 burn)"
-					inst.StatusStepZh = "已取消部署 · 已自动释放云端显卡（当前 0 消耗）"
-					appendInstanceDeployLogLocked(inst, "已取消部署并释放云端显卡，当前 0 消耗")
+					inst.CleanupStatus = "released"
+					inst.StatusStep = "Launch canceled · cloud GPU released"
+					inst.StatusStepZh = "已取消部署 · 已释放云端显卡"
+					appendInstanceDeployLogLocked(inst, "已取消部署并释放云端显卡")
 				}
 			} else {
 				inst.State = models.AppStateError
+				inst.CleanupStatus = "cleanup_failed"
 				inst.ErrorMessage = "cancel teardown failed: " + sanitizeAppStoreError(stopErr)
 				inst.StatusStep = "Cancel teardown failed — retry Stop"
-				inst.StatusStepZh = "取消部署时释放显卡失败，请点击停止释放重试"
+				inst.StatusStepZh = "取消部署时清理显卡失败，请重试停止释放（不会因此新开显卡）"
 			}
 			cCopy := cloneAppInstance(inst)
 			m.persistInstancesLocked()
@@ -1019,17 +1080,20 @@ func (m *Manager) Launch(ctx context.Context, req models.AppLaunchRequest) (*mod
 		if stopErr == nil {
 			m.clearAppBindingLocked(mi)
 			if isReused {
-				inst.StatusStep = "Bootstrap failed · reused GPU session preserved for retry"
-				inst.StatusStepZh = "启动失败 · 已安全保留你复用的云端显卡（未销毁，可直接重试）"
-				appendInstanceDeployLogLocked(inst, "已解除应用绑定并保留原云端显卡实例")
+				inst.CleanupStatus = "detached"
+				inst.StatusStep = "Bootstrap failed · reused GPU session remains online"
+				inst.StatusStepZh = "启动失败 · 复用的云端显卡仍在线（可直接重试或到工作台释放）"
+				appendInstanceDeployLogLocked(inst, "已解除应用绑定，原云端显卡仍在线")
 			} else {
-				inst.StatusStep = "Bootstrap failed · cloud GPU automatically released (0 burn)"
-				inst.StatusStepZh = "启动失败 · 已自动释放云端显卡（当前 0 消耗）"
-				appendInstanceDeployLogLocked(inst, "已自动释放云端显卡会话，当前 0 额度消耗")
+				inst.CleanupStatus = "released"
+				inst.StatusStep = "Bootstrap failed · cloud GPU released"
+				inst.StatusStepZh = "启动失败 · 已释放云端显卡"
+				appendInstanceDeployLogLocked(inst, "已自动释放云端显卡会话")
 			}
 		} else {
+			inst.CleanupStatus = "cleanup_failed"
 			inst.StatusStep = "Bootstrap failed & GPU teardown failed — retry Stop"
-			inst.StatusStepZh = "启动失败且显卡释放失败 — 请点击停止释放重试"
+			inst.StatusStepZh = "启动失败且清理显卡失败 — 请重试停止释放（不会因此新开显卡）"
 			appendInstanceDeployLogLocked(inst, "自动释放显卡失败："+sanitizeAppStoreError(stopErr))
 		}
 		inst.ErrorMessage = cleanMsg
@@ -1107,6 +1171,26 @@ func (m *Manager) Launch(ctx context.Context, req models.AppLaunchRequest) (*mod
 	}
 	inst.State = models.AppStateRunning
 	inst.ProgressPct = 100
+	fullPct := 100
+	if inst.ReadinessLevel == "" {
+		if matchedRecipe != nil {
+			inst.ReadinessLevel = models.AppReadinessRecipeReady
+		} else {
+			inst.ReadinessLevel = models.AppReadinessServiceReady
+		}
+	}
+	if inst.ReadinessLevel == models.AppReadinessRecipeReady && matchedRecipe != nil {
+		inst.StatusStep = fmt.Sprintf("Ready to generate · %s workflow loaded", matchedRecipe.WorkflowTitle)
+		inst.StatusStepZh = fmt.Sprintf("可以出图了 · 已预载「%s」配套工作流", matchedRecipe.WorkflowTitleZh)
+	}
+	inst.Progress = &models.OperationProgress{
+		Stage:      "ready",
+		StageIndex: 4,
+		StageTotal: 4,
+		Percent:    &fullPct,
+		Message:    inst.StatusStep,
+		MessageZh:  inst.StatusStepZh,
+	}
 	inst.LastActiveAt = readyAt
 	appendInstanceDeployLogLocked(inst, "部署完成 · "+inst.StatusStepZh)
 	m.persistInstancesLocked()
@@ -1259,9 +1343,10 @@ func (m *Manager) stopInstance(ctx context.Context, id string, opts models.AppSt
 			// Preserve SessionID intact so retry Stop() targets the still-billing GPU VM!
 			mi.inst.SessionID = sessID
 			mi.inst.State = models.AppStateError
+			mi.inst.CleanupStatus = "cleanup_failed"
 			mi.inst.ErrorMessage = checkpoint.RedactEmailStrings(fmt.Sprintf("stop GPU session %s failed: %v", sessID, stopErr))
 			mi.inst.StatusStep = "Stop failed — GPU session may still be active; retry Stop"
-			mi.inst.StatusStepZh = "停止云端显卡会话失败，请重试停止以防继续计费"
+			mi.inst.StatusStepZh = "清理显卡失败，请重试停止以防继续计费（不会因此新开显卡）"
 			mi.inst.LastActiveAt = now
 			errCopy := cloneAppInstance(mi.inst)
 			m.persistInstancesLocked()
@@ -1281,11 +1366,15 @@ func (m *Manager) stopInstance(ctx context.Context, id string, opts models.AppSt
 	mi.inst.LocalBridgeActive = false
 	mi.inst.LocalPort = 0
 	mi.inst.LocalURL = ""
-	mi.inst.StatusStep = "Stopped"
-	mi.inst.StatusStepZh = "已关机 · 算力额度已停止计费"
+	mi.inst.CleanupStatus = "released"
+	mi.inst.StatusStep = "Stopped · Cloud GPU released"
+	mi.inst.StatusStepZh = "已释放显卡 · 不再计费"
 	if preserved {
-		mi.inst.StatusStep = "Stopped · Borrowed GPU session preserved"
-		mi.inst.StatusStepZh = "应用已停止 · 原云端显卡会话已保留"
+		mi.inst.CleanupStatus = "detached"
+		mi.inst.StatusStep = "Stopped · Reused GPU session remains online (may still be billing)"
+		mi.inst.StatusStepZh = "已关闭应用 · 原云端显卡仍在线（如在计费请按需释放）"
+	} else if sessID == "" {
+		mi.inst.CleanupStatus = "none"
 	}
 	mi.inst.LastActiveAt = now
 	m.persistInstancesLocked()
@@ -1696,69 +1785,56 @@ func (m *Manager) TriggerFailover(ctx context.Context, id string) (*models.AppIn
 	restoredFromSnapshot := false
 	var restoreFailureReason string
 
-	if m.ckpt != nil {
-		verifiedByPath := m.collectLatestCheckpointsByPath(targetID, oldSessID)
-		if len(verifiedByPath) > 0 {
-			primary := verifiedByPath[0]
-			resumedRec, rErr := m.ckpt.ResumeFromCheckpoint(ctx, primary.ID, models.CheckpointResumeRequest{
-				PreferredGPU: gpu,
-				Strategy:     models.StrategyFreeFirst,
-			})
-			if rErr == nil && resumedRec != nil && resumedRec.ResumedSessionID != "" {
-				if fetchedSess, gErr := m.rt.GetSession(ctx, resumedRec.ResumedSessionID); gErr == nil && fetchedSess != nil {
-					newSess = fetchedSess
-					allRestored := true
-					for _, extra := range verifiedByPath[1:] {
-						// Secondary paths share the SAME failover event (primary ResumeFromCheckpoint already counted 1 relay).
-						if _, exErr := m.ckpt.RestoreSnapshotIntoSession(ctx, extra.ID, newSess.ID, false); exErr != nil {
-							allRestored = false
-							restoreFailureReason = checkpoint.RedactEmailStrings(fmt.Sprintf("%s: %v", extra.RemotePath, exErr))
-							break
-						}
-					}
-					if allRestored && checkpointPathsCoverDir(verifiedByPath, ckptDir) {
-						restoredFromSnapshot = true
-					} else if allRestored {
-						restoreFailureReason = fmt.Sprintf("仅恢复了部分监听目录，未找到应用主目录 %s 快照", ckptDir)
-					}
-				} else {
-					restoreFailureReason = "resumed session lookup failed"
-				}
-			} else if rErr != nil {
-				restoreFailureReason = checkpoint.RedactEmailStrings(rErr.Error())
-			}
+	// Allocate the replacement session FIRST through the App Store allocator so original
+	// provider, GPU tier, account pin, SSH slot indices, and max price cap are NEVER bypassed
+	// by checkpoint.ResumeFromCheckpoint's legacy AutoFallback=true behavior.
+	allocReq := models.SessionAllocRequest{
+		Name:                  fmt.Sprintf("app-%s-failover", tpl.ID),
+		Accelerator:           gpu,
+		Strategy:              models.StrategyFreeFirst,
+		AccountSelector:       mi.accountSelector,
+		AutoFallback:          !explicitGPU,
+		CallerName:            "appstore:" + tpl.ID + ":" + targetID,
+		Provider:              savedProvider,
+		GPUCount:              savedGPUCount,
+		GPUIndices:            savedGPUIndices,
+		MaxPriceUSDHr:         savedMaxPrice,
+		AllowExternalFallback: savedAllowExtFB,
+	}
+	if oldAccID != "" && mi.accountSelector == "" {
+		withExcl := allocReq
+		withExcl.ExcludedAccountIDs = []string{oldAccID}
+		newSess, _ = m.createSessionWithExternalFallback(ctx, mi.inst, withExcl)
+	}
+	if newSess == nil {
+		var cErr error
+		newSess, cErr = m.createSessionWithExternalFallback(ctx, mi.inst, allocReq)
+		if cErr != nil {
+			m.mu.Lock()
+			mi.inst.State = models.AppStateError
+			mi.inst.ErrorMessage = checkpoint.RedactEmailStrings(cErr.Error())
+			errCopy := cloneAppInstance(mi.inst)
+			m.mu.Unlock()
+			m.publishInstanceEvent(errCopy)
+			return nil, cErr
 		}
 	}
 
-	if newSess == nil {
-		allocReq := models.SessionAllocRequest{
-			Name:                  fmt.Sprintf("app-%s-failover", tpl.ID),
-			Accelerator:           gpu,
-			Strategy:              models.StrategyFreeFirst,
-			AutoFallback:          !explicitGPU,
-			CallerName:            "appstore:" + tpl.ID + ":" + targetID,
-			Provider:              savedProvider,
-			GPUCount:              savedGPUCount,
-			GPUIndices:            savedGPUIndices,
-			MaxPriceUSDHr:         savedMaxPrice,
-			AllowExternalFallback: savedAllowExtFB,
-		}
-		if oldAccID != "" {
-			withExcl := allocReq
-			withExcl.ExcludedAccountIDs = []string{oldAccID}
-			newSess, _ = m.createSessionWithExternalFallback(ctx, mi.inst, withExcl)
-		}
-		if newSess == nil {
-			var cErr error
-			newSess, cErr = m.createSessionWithExternalFallback(ctx, mi.inst, allocReq)
-			if cErr != nil {
-				m.mu.Lock()
-				mi.inst.State = models.AppStateError
-				mi.inst.ErrorMessage = checkpoint.RedactEmailStrings(cErr.Error())
-				errCopy := cloneAppInstance(mi.inst)
-				m.mu.Unlock()
-				m.publishInstanceEvent(errCopy)
-				return nil, cErr
+	if m.ckpt != nil && newSess != nil {
+		verifiedByPath := m.collectLatestCheckpointsByPath(targetID, oldSessID)
+		if len(verifiedByPath) > 0 {
+			allRestored := true
+			for idx, rec := range verifiedByPath {
+				if _, exErr := m.ckpt.RestoreSnapshotIntoSession(ctx, rec.ID, newSess.ID, idx == 0); exErr != nil {
+					allRestored = false
+					restoreFailureReason = checkpoint.RedactEmailStrings(fmt.Sprintf("%s: %v", rec.RemotePath, exErr))
+					break
+				}
+			}
+			if allRestored && checkpointPathsCoverDir(verifiedByPath, ckptDir) {
+				restoredFromSnapshot = true
+			} else if allRestored {
+				restoreFailureReason = fmt.Sprintf("仅恢复了部分监听目录，未找到应用主目录 %s 快照", ckptDir)
 			}
 		}
 	}
@@ -1892,6 +1968,10 @@ func (m *Manager) newBridgeHTTPHandler(instanceID string) http.Handler {
 			if ep := r.URL.EscapedPath(); ep != "" {
 				escapedPath = ep
 			}
+		}
+		if strings.HasPrefix(escapedPath, "/_colabhive/cloud-download") {
+			m.serveBridgeCloudDownload(w, r, mi, escapedPath)
+			return
 		}
 		m.serveInstanceRequest(w, r, mi, escapedPath, true)
 	})
@@ -2234,6 +2314,12 @@ func (m *Manager) watchdogTick() {
 		sessID := mi.inst.SessionID
 		leaseID := mi.inst.LeaseID
 		autoResume := mi.inst.AutoResumeEnabled
+		onSessionLost := mi.onSessionLost
+		if onSessionLost == "" {
+			onSessionLost = mi.inst.OnSessionLost
+		}
+		reusedSess := mi.reusedSession
+		activeDL := mi.activeDownloads
 		lastCkptSync := mi.lastCheckpointSync
 		lastCkptAttempt := mi.lastCheckpointAttempt
 		failCount := mi.checkpointFailCount
@@ -2250,7 +2336,8 @@ func (m *Manager) watchdogTick() {
 		} else if idleMin > 0 {
 			idleLimit = time.Duration(idleMin) * time.Minute
 		}
-		if idleLimit > 0 && now.Sub(lastActive) >= idleLimit {
+		// Never idle-stop while an active cloud model download operation is running on this instance.
+		if activeDL == 0 && idleLimit > 0 && now.Sub(lastActive) >= idleLimit {
 			stopped, stopErr := m.stopInstance(m.stopCtx, id, models.AppStopOptions{}, sessID, lastActive)
 			// Only force-stop an abandoned idle VM if there are literally zero files to back up;
 			// NEVER silently swallow real sync errors (I/O, network, depth limit).
@@ -2260,8 +2347,13 @@ func (m *Manager) watchdogTick() {
 			if stopErr == nil && stopped != nil && stopped.State == models.AppStateStopped {
 				m.mu.Lock()
 				if cur, exists := m.instances[id]; exists && cur != nil && cur.inst != nil && cur.inst.State == models.AppStateStopped {
-					cur.inst.StatusStep = "Auto-stopped after idle timeout to save quota"
-					cur.inst.StatusStepZh = "空闲超时已自动关机省额度"
+					if cur.inst.CleanupStatus == "detached" {
+						cur.inst.StatusStep = "App idle-stopped · Reused GPU session remains online (may still be billing)"
+						cur.inst.StatusStepZh = "空闲超时已停止应用 · 原云端显卡仍在线（如在计费请按需释放）"
+					} else {
+						cur.inst.StatusStep = "Idle-stopped · Cloud GPU released"
+						cur.inst.StatusStepZh = "空闲超时已停止并释放显卡"
+					}
 					snap := cloneAppInstance(cur.inst)
 					m.mu.Unlock()
 					m.publishInstanceEvent(snap)
@@ -2272,11 +2364,37 @@ func (m *Manager) watchdogTick() {
 			continue
 		}
 
-		if autoResume && sessID != "" && m.rt != nil {
+		if sessID != "" && m.rt != nil {
 			sess, err := m.rt.GetSession(m.stopCtx, sessID)
-			if errors.Is(err, models.ErrSessionNotFound) || (err == nil && (sess == nil || !isSessionHealthyActive(sess.Status) || (leaseID != "" && leaseID != sess.LeaseID))) {
-				_, _ = m.TriggerFailover(m.stopCtx, id)
-				continue
+			sessLost := errors.Is(err, models.ErrSessionNotFound) || (err == nil && (sess == nil || !isSessionHealthyActive(sess.Status) || (leaseID != "" && leaseID != sess.LeaseID)))
+			if sessLost {
+				// P0 Billing Safety: NEVER silently allocate a new GPU when policy is ask/stop
+				// or when the user reused an existing session without explicitly authorizing auto_resume.
+				allowSilentFailover := autoResume && onSessionLost != models.OnSessionLostAsk && onSessionLost != models.OnSessionLostStop && (!reusedSess || onSessionLost == models.OnSessionLostAutoResume)
+				if allowSilentFailover {
+					_, _ = m.TriggerFailover(m.stopCtx, id)
+					continue
+				}
+				if onSessionLost == models.OnSessionLostStop {
+					_, _ = m.stopInstance(m.stopCtx, id, models.AppStopOptions{Force: true}, "", time.Time{})
+					continue
+				}
+				if onSessionLost == models.OnSessionLostAsk || reusedSess {
+					m.mu.Lock()
+					if cur, exists := m.instances[id]; exists && cur != nil && cur.inst != nil && cur.inst.State == models.AppStateRunning {
+						cur.inst.State = models.AppStateError
+						cur.inst.ErrorMessage = "session_lost_awaiting_decision: 原显卡会话已断开，未自动新开显卡"
+						cur.inst.StatusStep = "GPU session disconnected — awaiting your decision (no new GPU allocated)"
+						cur.inst.StatusStepZh = "显卡已断开，等待你处理（已保留快照，未自动开新卡）"
+						m.persistInstancesLocked()
+						snap := cloneAppInstance(cur.inst)
+						m.mu.Unlock()
+						m.publishInstanceEvent(snap)
+					} else {
+						m.mu.Unlock()
+					}
+					continue
+				}
 			}
 		}
 
@@ -2434,6 +2552,26 @@ func (m *Manager) runBootstrapOnSessionForInstance(
 		env["COLABHIVE_MODEL_DOWNLOAD_URL"] = modelCfg.downloadURL
 		env["COLABHIVE_MODEL_SUBDIR"] = firstStr(modelCfg.targetSubdir, "models/checkpoints")
 		env["COLABHIVE_MODEL_FILENAME"] = modelCfg.filename
+	}
+	if instanceID != "" {
+		env["COLABHIVE_INSTANCE_ID"] = instanceID
+	}
+	m.mu.RLock()
+	cpOrigin := m.controlPlaneOrigin
+	m.mu.RUnlock()
+	if cpOrigin == "" {
+		cpOrigin = "http://127.0.0.1:7860"
+	}
+	env["COLABHIVE_CONTROL_PLANE_ORIGIN"] = ParseSafeControlOrigin(cpOrigin)
+	if tpl.ID == "comfyui" {
+		env["COLABHIVE_BRIDGE_JS_B64"] = base64.StdEncoding.EncodeToString([]byte(comfyColabHiveBridgeJS))
+		if rec, ok := FindComfyRecipe(modelCfg.id); ok && rec.Verified {
+			env["COLABHIVE_RECIPE_ID"] = rec.RecipeID
+			env["COLABHIVE_RECIPE_REVISION"] = rec.Revision
+			env["COLABHIVE_RECIPE_WORKFLOW_FILE"] = rec.WorkflowFile
+			env["COLABHIVE_RECIPE_TITLE_ZH"] = rec.WorkflowTitleZh
+			env["COLABHIVE_RECIPE_WORKFLOW_B64"] = base64.StdEncoding.EncodeToString([]byte(rec.WorkflowJSON))
+		}
 	}
 
 	idleSec := 600.0
@@ -2875,10 +3013,12 @@ sys.stdout.write("COLABHIVE_APP_POLL:" + json.dumps(data, ensure_ascii=False) + 
 			return
 		}
 		var (
-			latestStep   string
-			latestStepZh string
-			latestPct    int
-			freshLines   []string
+			latestStep      string
+			latestStepZh    string
+			latestPct       int
+			latestProgress  *models.OperationProgress
+			latestReadiness models.AppReadinessLevel
+			freshLines      []string
 		)
 		for _, ln := range bootTail {
 			trimmed := strings.TrimSpace(ln)
@@ -2888,9 +3028,20 @@ sys.stdout.write("COLABHIVE_APP_POLL:" + json.dumps(data, ensure_ascii=False) + 
 			if strings.HasPrefix(trimmed, "[CH_STEP]") {
 				rawJSON := strings.TrimSpace(strings.TrimPrefix(trimmed, "[CH_STEP]"))
 				var stepObj struct {
-					Pct    int    `json:"pct"`
-					Step   string `json:"step"`
-					StepZh string `json:"step_zh"`
+					Pct             int     `json:"pct"`
+					Step            string  `json:"step"`
+					StepZh          string  `json:"step_zh"`
+					Stage           string  `json:"stage"`
+					StageIndex      int     `json:"stage_index"`
+					StageTotal      int     `json:"stage_total"`
+					AssetIndex      int     `json:"asset_index"`
+					AssetTotal      int     `json:"asset_total"`
+					AssetName       string  `json:"asset_name"`
+					DownloadedBytes int64   `json:"downloaded_bytes"`
+					TotalBytes      int64   `json:"total_bytes"`
+					SpeedBps        float64 `json:"speed_bps"`
+					ETASeconds      int     `json:"eta_seconds"`
+					ReadinessLevel  string  `json:"readiness_level"`
 				}
 				if json.Unmarshal([]byte(rawJSON), &stepObj) == nil {
 					if stepObj.Pct > latestPct {
@@ -2901,6 +3052,29 @@ sys.stdout.write("COLABHIVE_APP_POLL:" + json.dumps(data, ensure_ascii=False) + 
 					}
 					if stepObj.StepZh != "" {
 						latestStepZh = stepObj.StepZh
+					}
+					if stepObj.ReadinessLevel == string(models.AppReadinessRecipeReady) {
+						latestReadiness = models.AppReadinessRecipeReady
+					} else if stepObj.ReadinessLevel == string(models.AppReadinessServiceReady) && latestReadiness == "" {
+						latestReadiness = models.AppReadinessServiceReady
+					}
+					if stepObj.Stage != "" || stepObj.AssetTotal > 0 {
+						pVal := latestPct
+						latestProgress = &models.OperationProgress{
+							Stage:           stepObj.Stage,
+							StageIndex:      stepObj.StageIndex,
+							StageTotal:      stepObj.StageTotal,
+							AssetIndex:      stepObj.AssetIndex,
+							AssetTotal:      stepObj.AssetTotal,
+							AssetName:       stepObj.AssetName,
+							DownloadedBytes: stepObj.DownloadedBytes,
+							TotalBytes:      stepObj.TotalBytes,
+							SpeedBps:        stepObj.SpeedBps,
+							ETASeconds:      stepObj.ETASeconds,
+							Percent:         &pVal,
+							Message:         checkpoint.RedactEmailStrings(stepObj.Step),
+							MessageZh:       checkpoint.RedactEmailStrings(stepObj.StepZh),
+						}
 					}
 					msg := firstStr(stepObj.StepZh, stepObj.Step)
 					if msg != "" {
@@ -2946,6 +3120,19 @@ sys.stdout.write("COLABHIVE_APP_POLL:" + json.dumps(data, ensure_ascii=False) + 
 		changed := false
 		if latestPct > mi.inst.ProgressPct && latestPct < 100 {
 			mi.inst.ProgressPct = latestPct
+			changed = true
+		}
+		if latestProgress != nil {
+			// Enforce strict overall percent monotonicity while updating per-asset byte progress cleanly.
+			curPct := mi.inst.ProgressPct
+			if latestProgress.Percent == nil || *latestProgress.Percent < curPct {
+				latestProgress.Percent = &curPct
+			}
+			mi.inst.Progress = latestProgress
+			changed = true
+		}
+		if latestReadiness != "" && mi.inst.ReadinessLevel != models.AppReadinessRecipeReady {
+			mi.inst.ReadinessLevel = latestReadiness
 			changed = true
 		}
 		if latestStep != "" && latestStep != mi.inst.StatusStep {
@@ -3063,7 +3250,11 @@ func (m *Manager) resolveSessionAccountMeta(
 }
 
 func (m *Manager) publishInstanceEvent(inst *models.AppInstance) {
-	if m.hub == nil || inst == nil {
+	if inst == nil {
+		return
+	}
+	m.syncLaunchOperationProgress(inst)
+	if m.hub == nil {
 		return
 	}
 	m.hub.Publish(models.WSEvent{
@@ -3175,6 +3366,14 @@ func cloneAppInstance(in *models.AppInstance) *models.AppInstance {
 	}
 	if len(in.DeployLogs) > 0 {
 		cp.DeployLogs = append([]string(nil), in.DeployLogs...)
+	}
+	if in.Progress != nil {
+		p := *in.Progress
+		if in.Progress.Percent != nil {
+			v := *in.Progress.Percent
+			p.Percent = &v
+		}
+		cp.Progress = &p
 	}
 	return &cp
 }

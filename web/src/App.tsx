@@ -1,10 +1,12 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, RefreshCw, X } from 'lucide-react';
 import {
   DEFAULT_HARDWARE_CATALOG,
   type Account,
   type DaemonHealthStatus,
   type Experiment,
   type HardwareSpec,
+  type ProxyFailoverEvent,
   type QuotaSummary,
   type RuntimeSession,
   type WSEvent,
@@ -124,6 +126,9 @@ export default function App() {
   // Global 1-Click Agent Connect Drawer
   const [connectDrawerOpen, setConnectDrawerOpen] = useState<boolean>(false);
   const [connectInitialKey, setConnectInitialKey] = useState<string | undefined>(undefined);
+  const [proxyAlerts, setProxyAlerts] = useState<Array<{ id: string; event: ProxyFailoverEvent }>>([]);
+  const { locale } = useI18n();
+  const isZh = locale === 'zh-CN';
 
   const openConnectDrawer = useCallback((keyPrefixOrRaw?: string) => {
     setConnectInitialKey(keyPrefixOrRaw);
@@ -317,9 +322,23 @@ export default function App() {
         }
       }
       scheduleSummaryRefresh();
+    } else if (evt.type === 'proxy_failover' && evt.payload && typeof evt.payload === 'object') {
+      const pf = evt.payload as ProxyFailoverEvent;
+      if (pf.failed_proxy_id) {
+        const alertId = `${pf.account_id}-${pf.failed_proxy_id}-${Date.now()}`;
+        setProxyAlerts((prev) => [{ id: alertId, event: pf }, ...prev].slice(0, 3));
+        if (typeof window !== 'undefined') {
+          window.setTimeout(() => {
+            setProxyAlerts((prev) => prev.filter((item) => item.id !== alertId));
+          }, 14_000);
+          window.dispatchEvent(new CustomEvent<WSEvent>(WS_V11_EVENT, { detail: evt }));
+        }
+      }
+      scheduleSummaryRefresh();
     } else if (
       evt.type === 'llm_gateway_updated' ||
       evt.type === 'app_instance_updated' ||
+      evt.type === 'operation_updated' ||
       evt.type === 'checkpoint_relay' ||
       evt.type === 'provider_updated'
     ) {
@@ -484,6 +503,86 @@ export default function App() {
         deploymentMode={health.deployment_mode}
         publicUrl={health.public_url}
       />
+
+      {proxyAlerts.length > 0 && (
+        <div
+          aria-live="polite"
+          className="fixed bottom-4 right-4 z-[80] flex flex-col gap-2.5 w-[360px] max-w-[calc(100vw-2rem)] pointer-events-none"
+        >
+          {proxyAlerts.map(({ id, event: pf }) => {
+            const switched = Boolean(pf.switched);
+            return (
+              <div
+                key={id}
+                role="alert"
+                data-tone={switched ? 'amber' : 'coral'}
+                className="pointer-events-auto ui-float ui-anim-pop rounded-2xl border p-3.5 shadow-[var(--shadow-card)] backdrop-blur-md"
+                style={{
+                  backgroundColor: 'var(--surface-2)',
+                  borderColor: switched ? 'var(--amber-border)' : 'var(--coral-border)',
+                }}
+              >
+                <div className="flex items-start gap-2.5">
+                  <span
+                    className="mt-0.5 flex items-center justify-center w-7 h-7 rounded-xl shrink-0"
+                    style={{
+                      backgroundColor: switched ? 'var(--amber-soft)' : 'var(--coral-soft)',
+                      color: switched ? 'var(--amber-text)' : 'var(--coral-text)',
+                    }}
+                  >
+                    {switched ? <RefreshCw className="w-3.5 h-3.5" /> : <AlertTriangle className="w-3.5 h-3.5" />}
+                  </span>
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className="text-[12.5px] font-semibold truncate"
+                        style={{ color: switched ? 'var(--amber-text)' : 'var(--coral-text)' }}
+                      >
+                        {switched
+                          ? isZh
+                            ? '代理失效 · 已自动切换备用节点'
+                            : 'Proxy Failed · Switched to Backup'
+                          : isZh
+                            ? '代理失效 · 暂无健康备用节点'
+                            : 'Proxy Failed · No Healthy Spare'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setProxyAlerts((prev) => prev.filter((x) => x.id !== id))}
+                        className="p-0.5 rounded-md text-fg-muted hover:text-fg hover:bg-surface-1 cursor-pointer shrink-0"
+                        aria-label={isZh ? '关闭提醒' : 'Dismiss'}
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="text-[11.5px] leading-relaxed text-fg-secondary break-words">
+                      {switched
+                        ? isZh
+                          ? `账号 ${pf.account_email || pf.account_id} 的代理「${pf.failed_proxy_name}」连续失败 ${pf.consecutive_fails} 次已标为失效，已自动切至「${pf.new_proxy_name || pf.new_proxy_id}」${pf.new_proxy_region ? ` (${pf.new_proxy_region})` : ''}，抢卡继续运行。`
+                          : `Proxy "${pf.failed_proxy_name}" on ${pf.account_email || pf.account_id} failed ${pf.consecutive_fails}× and was marked unhealthy. Switched to backup "${pf.new_proxy_name || pf.new_proxy_id}"${pf.new_proxy_region ? ` (${pf.new_proxy_region})` : ''}.`
+                        : isZh
+                          ? `账号 ${pf.account_email || pf.account_id} 的代理「${pf.failed_proxy_name}」连续失败 ${pf.consecutive_fails} 次已标为失效，代理池暂无健康备用 IP，请检查代理池。`
+                          : `Proxy "${pf.failed_proxy_name}" on ${pf.account_email || pf.account_id} failed ${pf.consecutive_fails}× and no healthy spare proxy remains.`}
+                    </div>
+                    <div className="pt-0.5 flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          route.navigate('/settings');
+                          setProxyAlerts((prev) => prev.filter((x) => x.id !== id));
+                        }}
+                        className="text-[11px] font-semibold underline underline-offset-2 text-fg hover:opacity-80 cursor-pointer"
+                      >
+                        {isZh ? '查看代理池 →' : 'Open Proxy Pool →'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </QuickStartProvider>
   );
 }

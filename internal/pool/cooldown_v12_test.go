@@ -136,9 +136,10 @@ func TestPoolCooldownCapsAndManualRefreshRecoveryV12(t *testing.T) {
 		t.Fatalf("expected HealthMaxConcurrency with cooldown=0 bounded to %s, got until=%v", pool.MaxConcurrencyCooldown, after412Zero.CooldownUntil)
 	}
 
-	// 3. Manual Refresh Balances (RefreshAccountQuota / RefreshAllQuotas) MUST immediately clear
-	//    stale 503 GPU cooldowns AND HTTP 412 MAX_CONCURRENCY when ActiveAssignments < MaxConcurrentVMs!
-	if err := svc.MarkGPUEntitlement(ctx, acc.ID, models.AcceleratorG4, models.EntitlementCooldown, "HTTP 503 stale", 90*time.Second); err != nil {
+	// 3. RefreshAccountQuota / RefreshAllQuotas lifts stale HTTP 412 MAX_CONCURRENCY when
+	//    ActiveAssignments < MaxConcurrentVMs, while PRESERVING active unexpired 503 stockout
+	//    cooldowns and HTTP 400 TIER_RESTRICTED so routine balance polling never defeats /assign backoff!
+	if err := svc.MarkGPUEntitlement(ctx, acc.ID, models.AcceleratorG4, models.EntitlementCooldown, "HTTP 503 active", 90*time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if err := svc.MarkGPUEntitlement(ctx, acc.ID, models.AcceleratorH100, models.EntitlementTierRestricted, "HTTP 400 tier", 30*time.Minute); err != nil {
@@ -156,25 +157,25 @@ func TestPoolCooldownCapsAndManualRefreshRecoveryV12(t *testing.T) {
 	if refreshed.Health != models.HealthActiveWorking || refreshed.CooldownUntil != nil {
 		t.Fatalf("expected RefreshAccountQuota to lift MAX_CONCURRENCY (1/5) -> ACTIVE_WORKING, got health=%s until=%v", refreshed.Health, refreshed.CooldownUntil)
 	}
-	if ent := refreshed.GPUEntitlements[models.AcceleratorG4]; ent.Status != models.EntitlementAvailable || ent.CooldownUntil != nil {
-		t.Fatalf("expected RefreshAccountQuota to clear stale 503 G4 cooldown, got %+v", ent)
+	if ent := refreshed.GPUEntitlements[models.AcceleratorG4]; ent.Status != models.EntitlementCooldown || ent.CooldownUntil == nil {
+		t.Fatalf("expected RefreshAccountQuota to preserve active unexpired 503 G4 cooldown, got %+v", ent)
 	}
 	if ent := refreshed.GPUEntitlements[models.AcceleratorH100]; ent.Status != models.EntitlementTierRestricted {
 		t.Fatalf("expected HTTP 400 TIER_RESTRICTED preserved across refresh, got %+v", ent)
 	}
-	if ok, reason := svc.CanScheduleAccount(refreshed, models.AcceleratorG4); !ok {
-		t.Fatalf("expected G4 immediately schedulable after RefreshAccountQuota, got false (%s)", reason)
+	if ok, reason := svc.CanScheduleAccount(refreshed, models.AcceleratorA100); !ok {
+		t.Fatalf("expected non-cooling A100 immediately schedulable after MAX_CONCURRENCY lifted, got false (%s)", reason)
 	}
 
-	// 4. RefreshAllQuotas also clears transient 412/503 markers cleanly!
+	// 4. RefreshAllQuotas lifts 412 when slots are free while preserving active unexpired 503 cooldowns!
 	_ = svc.MarkGPUEntitlement(ctx, acc.ID, models.AcceleratorA100, models.EntitlementCooldown, "HTTP 503", 90*time.Second)
 	_ = svc.MarkAccountHealth(ctx, acc.ID, models.HealthMaxConcurrency, "HTTP 412", 2*time.Minute)
 	if _, err := svc.RefreshAllQuotas(ctx); err != nil {
 		t.Fatalf("RefreshAllQuotas: %v", err)
 	}
 	afterAll, _ := svc.GetAccount(ctx, acc.ID)
-	if afterAll.Health == models.HealthMaxConcurrency || afterAll.GPUEntitlements[models.AcceleratorA100].Status != models.EntitlementAvailable {
-		t.Fatalf("expected RefreshAllQuotas to lift 412 & 503 cooldowns, got health=%s a100=%+v", afterAll.Health, afterAll.GPUEntitlements[models.AcceleratorA100])
+	if afterAll.Health == models.HealthMaxConcurrency || afterAll.GPUEntitlements[models.AcceleratorA100].Status != models.EntitlementCooldown {
+		t.Fatalf("expected RefreshAllQuotas to lift 412 while preserving active 503 cooldown, got health=%s a100=%+v", afterAll.Health, afterAll.GPUEntitlements[models.AcceleratorA100])
 	}
 
 	// 5. Failed manual Refresh Balances (upstream 503) MUST NEVER poison a healthy account!

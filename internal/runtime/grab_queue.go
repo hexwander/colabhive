@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +27,7 @@ const (
 	maxRetainedGrabTickets = 256
 	maxActiveGrabTickets   = 128
 	terminalGrabRetainTTL  = 4 * time.Hour
+	readyGrabRetainTTL     = 12 * time.Hour
 	grabAgingStepDuration  = 5 * time.Minute
 )
 
@@ -37,13 +39,16 @@ var ErrGrabTicketForbidden = errors.New("runtime: forbidden access to GPU grab t
 
 // Overridable clocks, worker concurrency & backoff schedule for fast, deterministic unit tests.
 var (
-	grabQueueNow      = func() time.Time { return time.Now().UTC() }
-	grabWorkerLimit   = 3 // Up to 3 distinct queued tickets probing 3 distinct accounts concurrently
-	grabBaseIntervals = []time.Duration{
+	grabQueueNow         = func() time.Time { return time.Now().UTC() }
+	grabWorkerLimit      = 6  // Up to 6 distinct queued tickets active concurrently
+	grabHedgeWidth       = 8  // Single unpinned ticket streams up to 8 distinct accounts in a sliding window
+	grabGlobalProbeLimit = 12 // Global pool-wide cap on simultaneous in-flight grab probes (<=1 per Google account)
+	grabHedgeStagger     = 80 * time.Millisecond
+	grabBaseIntervals    = []time.Duration{
+		4 * time.Second,
+		8 * time.Second,
 		15 * time.Second,
 		25 * time.Second,
-		35 * time.Second,
-		45 * time.Second,
 	}
 	grabJitterFactor = 0.20
 )
@@ -55,13 +60,26 @@ type grabAccCapacitySnap struct {
 }
 
 type grabTicketEntry struct {
-	ticket        *models.GPUGrabTicket
-	req           models.GPUGrabRequest
-	fingerprint   string
-	notifyCh      chan struct{}
-	lastProbedAt  time.Time
-	attemptGen    uint64
-	attemptCancel context.CancelFunc
+	ticket          *models.GPUGrabTicket
+	req             models.GPUGrabRequest
+	fingerprint     string
+	notifyCh        chan struct{}
+	lastProbedAt    time.Time
+	attemptGen      uint64
+	attemptCancel   context.CancelFunc
+	waitingInFlight bool
+}
+
+func isSingleColabAccountSelector(sel string) bool {
+	trimmed := strings.TrimSpace(sel)
+	if trimmed == "" || strings.EqualFold(trimmed, "all") {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "group:") || strings.HasPrefix(lower, "tag:") || strings.HasPrefix(lower, "provider:") {
+		return false
+	}
+	return true
 }
 
 func computeGrabRequestFingerprint(req models.GPUGrabRequest) string {
@@ -70,10 +88,14 @@ func computeGrabRequestFingerprint(req models.GPUGrabRequest) string {
 		idxParts[i] = fmt.Sprintf("%d", idx)
 	}
 	return fmt.Sprintf(
-		"acc=%s|prov=%s|sel=%s|cnt=%d|idx=%s|maxp=%.4f|strict=%t|fb=%t|extfb=%t|hm=%t|grp=%s|sticky=%s",
+		"acc=%s|prov=%s|sel=%s|pref=%s|sacc=%t|name=%s|holder=%s|cnt=%d|idx=%s|maxp=%.4f|strict=%t|fb=%t|extfb=%t|hm=%t|shared=%t|grp=%s|sticky=%s",
 		req.Accelerator,
 		req.Provider,
 		strings.ToLower(strings.TrimSpace(req.AccountSelector)),
+		strings.ToLower(strings.TrimSpace(req.PreferredAccount)),
+		req.StrictAccount,
+		strings.ToLower(strings.TrimSpace(req.Name)),
+		strings.ToLower(strings.TrimSpace(req.LeaseHolder)),
 		req.GPUCount,
 		strings.Join(idxParts, ","),
 		req.MaxPriceUSDHr,
@@ -81,6 +103,7 @@ func computeGrabRequestFingerprint(req models.GPUGrabRequest) string {
 		req.AutoFallback,
 		req.AllowExternalFallback,
 		req.HighMem,
+		req.SharedPool,
 		strings.ToLower(strings.TrimSpace(req.CallerGroup)),
 		strings.TrimSpace(req.StickyKey),
 	)
@@ -92,6 +115,7 @@ type gpuGrabQueue struct {
 	order           []string
 	accSnap         map[string]grabAccCapacitySnap
 	groupLastServed map[string]time.Time
+	hedgedInFlight  map[string]int
 	wakeCh          chan struct{}
 	started         bool
 	closed          bool
@@ -103,6 +127,7 @@ func newGPUGrabQueue() *gpuGrabQueue {
 		tickets:         make(map[string]*grabTicketEntry),
 		accSnap:         make(map[string]grabAccCapacitySnap),
 		groupLastServed: make(map[string]time.Time),
+		hedgedInFlight:  make(map[string]int),
 		wakeCh:          make(chan struct{}, 1),
 		stopCh:          make(chan struct{}),
 	}
@@ -130,12 +155,28 @@ type persistedGrabQueue struct {
 	GroupLastServed map[string]time.Time `json:"group_last_served,omitempty"`
 }
 
+type grabQueueSnapshotStore interface {
+	SaveGrabQueueSnapshot(ctx context.Context, raw []byte) error
+	LoadGrabQueueSnapshot(ctx context.Context) ([]byte, error)
+}
+
 func (e *Engine) grabQueuePersistPath() string {
 	dir := strings.TrimSpace(e.opts.DataDir)
 	if dir == "" {
 		return ""
 	}
 	return filepath.Join(dir, "grab_queue.json")
+}
+
+func (e *Engine) grabQueuePersistenceEnabled() bool {
+	return strings.TrimSpace(e.opts.DataDir) != ""
+}
+
+func grabTicketRetainTTL(status models.GrabTicketStatus) time.Duration {
+	if status == models.GrabTicketReady {
+		return readyGrabRetainTTL
+	}
+	return terminalGrabRetainTTL
 }
 
 func snapshotGrabQueueForPersistLocked(q *gpuGrabQueue, now time.Time) []byte {
@@ -166,7 +207,7 @@ func snapshotGrabQueueForPersistLocked(q *gpuGrabQueue, now time.Time) []byte {
 			// Always persist active probing tickets as QUEUED so restart resumes probing immediately.
 			tCopy.Status = models.GrabTicketQueued
 		} else if isGrabTicketTerminal(tCopy.Status) {
-			if tCopy.CompletedAt != nil && now.Sub(*tCopy.CompletedAt) > terminalGrabRetainTTL {
+			if tCopy.CompletedAt != nil && now.Sub(*tCopy.CompletedAt) > grabTicketRetainTTL(tCopy.Status) {
 				continue
 			}
 		}
@@ -202,18 +243,30 @@ func writeGrabQueueFileAtomic(path string, data []byte) error {
 		}
 		return cErr
 	}
-	if rErr := os.Rename(tmpPath, path); rErr != nil {
-		_ = os.Remove(tmpPath)
-		return rErr
+	// On Windows, AV scanners or concurrent readers can transiently hold a sharing lock on path
+	// causing os.Rename to fail with "Access is denied". Retry briefly, then fall back to direct write.
+	var rErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 25 * time.Millisecond)
+		}
+		rErr = os.Rename(tmpPath, path)
+		if rErr == nil {
+			return nil
+		}
 	}
-	return nil
+	_ = os.Remove(tmpPath)
+	if fwErr := os.WriteFile(path, data, 0o644); fwErr == nil {
+		return nil
+	}
+	return rErr
 }
 
-// persistGrabQueue durably writes the active & recent grab queue snapshot to <DataDir>/grab_queue.json.
+// persistGrabQueue durably writes the active & recent grab queue snapshot to SQLite WAL
+// (primary, crash-safe & immune to Windows file locks) and mirrors it to <DataDir>/grab_queue.json.
 // Lock order is strictly e.grabPersistMu -> q.mu (never call while holding q.mu).
 func (e *Engine) persistGrabQueue(q *gpuGrabQueue) {
-	path := e.grabQueuePersistPath()
-	if path == "" || q == nil {
+	if !e.grabQueuePersistenceEnabled() || q == nil {
 		return
 	}
 	e.grabPersistMu.Lock()
@@ -226,25 +279,102 @@ func (e *Engine) persistGrabQueue(q *gpuGrabQueue) {
 	if len(data) == 0 {
 		return
 	}
-	_ = writeGrabQueueFileAtomic(path, data)
+	if qs, ok := e.st.(grabQueueSnapshotStore); ok && qs != nil {
+		saveCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = qs.SaveGrabQueueSnapshot(saveCtx, data)
+		cancel()
+	}
+	if path := e.grabQueuePersistPath(); path != "" {
+		_ = writeGrabQueueFileAtomic(path, data)
+	}
+}
+
+func mergePersistedGrabSnapshots(primary, secondary *persistedGrabQueue) *persistedGrabQueue {
+	if primary == nil {
+		return secondary
+	}
+	if secondary == nil {
+		return primary
+	}
+	// Prefer the fresher snapshot's entry state when a ticket ID exists in both; keep unique entries from both.
+	newer, older := primary, secondary
+	if secondary.SavedAt.After(primary.SavedAt) {
+		newer, older = secondary, primary
+	}
+	merged := &persistedGrabQueue{
+		Version:         1,
+		SavedAt:         newer.SavedAt,
+		Entries:         make([]persistedGrabEntry, 0, len(newer.Entries)+len(older.Entries)),
+		GroupLastServed: make(map[string]time.Time, len(newer.GroupLastServed)+len(older.GroupLastServed)),
+	}
+	for k, v := range older.GroupLastServed {
+		if !v.IsZero() {
+			merged.GroupLastServed[k] = v
+		}
+	}
+	for k, v := range newer.GroupLastServed {
+		if !v.IsZero() && v.After(merged.GroupLastServed[k]) {
+			merged.GroupLastServed[k] = v
+		}
+	}
+	byID := make(map[string]persistedGrabEntry, len(newer.Entries)+len(older.Entries))
+	var order []string
+	addEntry := func(ent persistedGrabEntry) {
+		id := strings.TrimSpace(ent.Ticket.ID)
+		if id == "" {
+			return
+		}
+		prev, exists := byID[id]
+		if !exists {
+			byID[id] = ent
+			order = append(order, id)
+			return
+		}
+		if ent.Ticket.UpdatedAt.After(prev.Ticket.UpdatedAt) {
+			byID[id] = ent
+		}
+	}
+	for _, ent := range older.Entries {
+		addEntry(ent)
+	}
+	for _, ent := range newer.Entries {
+		addEntry(ent)
+	}
+	for _, id := range order {
+		merged.Entries = append(merged.Entries, byID[id])
+	}
+	return merged
 }
 
 // loadPersistedGrabQueue restores unexpired QUEUED tickets and recent READY/terminal tickets
-// from <DataDir>/grab_queue.json on engine boot so restarts never wipe waiting agents' queues.
+// from SQLite (and migrates/merges any legacy <DataDir>/grab_queue.json) on engine boot so
+// restarts never wipe waiting agents' queues or recently acquired tickets.
 func (e *Engine) loadPersistedGrabQueue() {
-	path := e.grabQueuePersistPath()
-	if path == "" {
+	if !e.grabQueuePersistenceEnabled() {
 		return
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil || len(raw) == 0 {
-		return
+	var dbSnap, fileSnap *persistedGrabQueue
+	if qs, ok := e.st.(grabQueueSnapshotStore); ok && qs != nil {
+		loadCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		rawDB, err := qs.LoadGrabQueueSnapshot(loadCtx)
+		cancel()
+		if err == nil && len(rawDB) > 0 {
+			var parsed persistedGrabQueue
+			if json.Unmarshal(rawDB, &parsed) == nil {
+				dbSnap = &parsed
+			}
+		}
 	}
-	var snap persistedGrabQueue
-	if err := json.Unmarshal(raw, &snap); err != nil {
-		return
+	if path := e.grabQueuePersistPath(); path != "" {
+		if rawFile, err := os.ReadFile(path); err == nil && len(rawFile) > 0 {
+			var parsed persistedGrabQueue
+			if json.Unmarshal(rawFile, &parsed) == nil {
+				fileSnap = &parsed
+			}
+		}
 	}
-	if len(snap.Entries) == 0 && len(snap.GroupLastServed) == 0 {
+	snap := mergePersistedGrabSnapshots(dbSnap, fileSnap)
+	if snap == nil || (len(snap.Entries) == 0 && len(snap.GroupLastServed) == 0) {
 		return
 	}
 
@@ -276,7 +406,7 @@ func (e *Engine) loadPersistedGrabQueue() {
 			tCopy.NextProbeAt = &nextAt
 			hasActive = true
 		} else if isGrabTicketTerminal(tCopy.Status) {
-			if tCopy.CompletedAt != nil && now.Sub(*tCopy.CompletedAt) > terminalGrabRetainTTL {
+			if tCopy.CompletedAt != nil && now.Sub(*tCopy.CompletedAt) > grabTicketRetainTTL(tCopy.Status) {
 				continue
 			}
 		} else {
@@ -285,6 +415,7 @@ func (e *Engine) loadPersistedGrabQueue() {
 		q.tickets[id] = &grabTicketEntry{
 			ticket:       &tCopy,
 			req:          saved.Req,
+			fingerprint:  computeGrabRequestFingerprint(saved.Req),
 			notifyCh:     make(chan struct{}),
 			lastProbedAt: saved.LastProbedAt,
 		}
@@ -295,19 +426,25 @@ func (e *Engine) loadPersistedGrabQueue() {
 	}
 	q.mu.Unlock()
 
+	// If we migrated/merged legacy grab_queue.json into SQLite, write the merged state durably now.
+	if dbSnap == nil && fileSnap != nil {
+		e.persistGrabQueue(q)
+	}
+
 	if hasActive {
 		q.nudge()
 	}
 }
 
-func (e *Engine) closeGrabQueue() {
+// freezeGrabQueueForShutdown marks the grab queue closed and writes a clean checkpoint BEFORE
+// bgCtx is cancelled, so in-flight probes know this is a clean restart rather than a caller cancel.
+func (e *Engine) freezeGrabQueueForShutdown() {
 	e.grabMu.Lock()
 	q := e.grabQueue
 	e.grabMu.Unlock()
 	if q == nil {
 		return
 	}
-	e.persistGrabQueue(q)
 	q.mu.Lock()
 	if !q.closed {
 		q.closed = true
@@ -320,6 +457,17 @@ func (e *Engine) closeGrabQueue() {
 		}
 	}
 	q.mu.Unlock()
+	e.persistGrabQueue(q)
+}
+
+func (e *Engine) flushGrabQueueOnShutdown() {
+	e.grabMu.Lock()
+	q := e.grabQueue
+	e.grabMu.Unlock()
+	if q == nil {
+		return
+	}
+	e.persistGrabQueue(q)
 }
 
 // notifyGrabQueueWarmPoolReady nudges the centralized grab poller immediately when a scarce
@@ -336,7 +484,7 @@ func (e *Engine) notifyGrabQueueWarmPoolReady() {
 	hasQueued := false
 	for _, id := range q.order {
 		entry := q.tickets[id]
-		if entry != nil && entry.ticket.Status == models.GrabTicketQueued {
+		if entry != nil && entry.ticket.Status == models.GrabTicketQueued && !entry.req.SharedPool {
 			entry.ticket.NextProbeAt = &now
 			hasQueued = true
 		}
@@ -562,7 +710,7 @@ func (q *gpuGrabQueue) pruneOldLocked(now time.Time) {
 		if e == nil {
 			continue
 		}
-		if isGrabTicketTerminal(e.ticket.Status) && e.ticket.CompletedAt != nil && now.Sub(*e.ticket.CompletedAt) > terminalGrabRetainTTL {
+		if isGrabTicketTerminal(e.ticket.Status) && e.ticket.CompletedAt != nil && now.Sub(*e.ticket.CompletedAt) > grabTicketRetainTTL(e.ticket.Status) {
 			delete(q.tickets, id)
 			continue
 		}
@@ -627,8 +775,15 @@ func (e *Engine) SubmitGPUGrab(ctx context.Context, req models.GPUGrabRequest) (
 	req.APIKeyID = strings.TrimSpace(req.APIKeyID)
 	req.StickyKey = strings.TrimSpace(req.StickyKey)
 	req.IdempotencyKey = strings.TrimSpace(req.IdempotencyKey)
-	req.LeaseHolder = DeriveLeaseHolder(req.LeaseHolder, req.CallerName, req.StickyKey)
-	req.CallerGroup = NormalizeCallerGroup(req.CallerGroup, req.CallerName, req.LeaseHolder)
+	if req.SharedPool {
+		// Preserve caller_group for queue visibility/fair-share, while leaving lease_holder
+		// empty so the acquired GPU enters the shared public warm pool unlocked for all Agents.
+		req.CallerGroup = NormalizeCallerGroup(req.CallerGroup, req.CallerName, req.LeaseHolder)
+		req.LeaseHolder = ""
+	} else {
+		req.LeaseHolder = DeriveLeaseHolder(req.LeaseHolder, req.CallerName, req.StickyKey)
+		req.CallerGroup = NormalizeCallerGroup(req.CallerGroup, req.CallerName, req.LeaseHolder)
+	}
 	if isScarceWarmPoolGPU(req.Accelerator) && !req.AutoFallback {
 		req.StrictGPU = true
 	}
@@ -719,6 +874,8 @@ func (e *Engine) SubmitGPUGrab(ctx context.Context, req models.GPUGrabRequest) (
 		Provider:              req.Provider,
 		Strategy:              req.Strategy,
 		AccountSelector:       strings.TrimSpace(req.AccountSelector),
+		PreferredAccount:      strings.TrimSpace(req.PreferredAccount),
+		StrictAccount:         req.StrictAccount,
 		AllowExternalFallback: req.AllowExternalFallback,
 		MaxPriceUSDHr:         req.MaxPriceUSDHr,
 		StrictGPU:             req.StrictGPU,
@@ -727,6 +884,7 @@ func (e *Engine) SubmitGPUGrab(ctx context.Context, req models.GPUGrabRequest) (
 		CallerGroup:           req.CallerGroup,
 		LeaseHolder:           req.LeaseHolder,
 		LeaseTask:             strings.TrimSpace(req.LeaseTask),
+		SharedPool:            req.SharedPool,
 		Status:                models.GrabTicketQueued,
 		StatusMessage:         fmt.Sprintf("Queued for polite single-flight %s acquisition (up to %dm)", req.Accelerator, req.MaxWaitMin),
 		Attempts:              0,
@@ -898,6 +1056,102 @@ func (e *Engine) CancelGPUGrabTicket(_ context.Context, ticketID string, apiKeyI
 		e.persistGrabQueue(q)
 	}
 	return cp, nil
+}
+
+func unpinGrabEntryLocked(entry *grabTicketEntry, now time.Time) bool {
+	if entry == nil || entry.ticket == nil || !isGrabTicketActive(entry.ticket.Status) {
+		return false
+	}
+	if entry.req.Provider == models.ProviderSSH {
+		return false
+	}
+	sel := strings.TrimSpace(entry.req.AccountSelector)
+	if !isSingleColabAccountSelector(sel) {
+		return false
+	}
+	if strings.TrimSpace(entry.req.PreferredAccount) == "" {
+		entry.req.PreferredAccount = sel
+	}
+	entry.req.AccountSelector = ""
+	entry.req.StrictAccount = false
+	entry.ticket.AccountSelector = ""
+	entry.ticket.PreferredAccount = entry.req.PreferredAccount
+	entry.ticket.StrictAccount = false
+	entry.fingerprint = computeGrabRequestFingerprint(entry.req)
+	entry.waitingInFlight = false
+	if entry.ticket.Status == models.GrabTicketQueued {
+		nextAt := now
+		entry.ticket.NextProbeAt = &nextAt
+		entry.ticket.StatusMessage = fmt.Sprintf("Unpinned from single account (soft preference: %s) — sweeping all eligible pool accounts", entry.req.PreferredAccount)
+	}
+	entry.ticket.UpdatedAt = now
+	notifyEntryLocked(entry)
+	return true
+}
+
+// UnpinGPUGrabTicket converts an active single-account-pinned Colab ticket in-place into full-pool
+// soft-preference mode without changing its ticket_id or queue priority, so waiting Agents polling
+// colab_grab_status(ticket_id) immediately gain access to all healthy & newly added accounts.
+func (e *Engine) UnpinGPUGrabTicket(_ context.Context, ticketID string, apiKeyID string) (*models.GPUGrabTicket, error) {
+	id := strings.TrimSpace(ticketID)
+	if id == "" {
+		return nil, ErrGrabTicketNotFound
+	}
+	q := e.ensureGrabQueue()
+	callerKey := strings.TrimSpace(apiKeyID)
+	now := grabQueueNow()
+
+	q.mu.Lock()
+	entry := q.tickets[id]
+	if entry == nil {
+		q.mu.Unlock()
+		return nil, ErrGrabTicketNotFound
+	}
+	if callerKey != "" && entry.ticket.APIKeyID != callerKey {
+		q.mu.Unlock()
+		return nil, ErrGrabTicketForbidden
+	}
+	changed := unpinGrabEntryLocked(entry, now)
+	cp := cloneGrabTicket(entry.ticket, q.queuePositionLocked(id, entry.ticket.Accelerator), now)
+	q.mu.Unlock()
+
+	if changed {
+		e.persistGrabQueue(q)
+		q.nudge()
+	}
+	return cp, nil
+}
+
+// UnpinAllColabGrabTickets unpins all active single-account-pinned Colab tickets visible to apiKeyID
+// (or all tickets when apiKeyID is empty/admin) in-place, preserving every ticket_id and waking the poller.
+func (e *Engine) UnpinAllColabGrabTickets(_ context.Context, apiKeyID string) ([]*models.GPUGrabTicket, int) {
+	q := e.ensureGrabQueue()
+	callerKey := strings.TrimSpace(apiKeyID)
+	now := grabQueueNow()
+
+	q.mu.Lock()
+	unpinnedCount := 0
+	updated := make([]*models.GPUGrabTicket, 0)
+	for _, id := range q.order {
+		entry := q.tickets[id]
+		if entry == nil || entry.ticket == nil {
+			continue
+		}
+		if callerKey != "" && entry.ticket.APIKeyID != callerKey {
+			continue
+		}
+		if unpinGrabEntryLocked(entry, now) {
+			unpinnedCount++
+			updated = append(updated, cloneGrabTicket(entry.ticket, q.queuePositionLocked(id, entry.ticket.Accelerator), now))
+		}
+	}
+	q.mu.Unlock()
+
+	if unpinnedCount > 0 {
+		e.persistGrabQueue(q)
+		q.nudge()
+	}
+	return updated, unpinnedCount
 }
 
 func computeAccountFreeSlots(acc *models.Account) int {
@@ -1150,6 +1404,8 @@ func (e *Engine) runGrabQueueLoop(ctx context.Context, q *gpuGrabQueue) {
 // hasWaitingGrabTicketForGPU reports whether an active background grab ticket is currently
 // queued for gpu under apiKeyID (used by tryClaimWarmPoolSession to prevent synchronous
 // create_runtime callers from cutting in line ahead of queued agents).
+// SharedPool producer tickets are excluded because they intentionally stock the shared warm
+// pool for synchronous/agent callers rather than competing for already-warm cards.
 func (e *Engine) hasWaitingGrabTicketForGPU(gpu models.AcceleratorType, apiKeyID string) bool {
 	e.grabMu.Lock()
 	q := e.grabQueue
@@ -1166,6 +1422,9 @@ func (e *Engine) hasWaitingGrabTicketForGPU(gpu models.AcceleratorType, apiKeyID
 		if entry == nil || !isGrabTicketActive(entry.ticket.Status) {
 			continue
 		}
+		if entry.req.SharedPool {
+			continue
+		}
 		if entry.ticket.Accelerator != gpu {
 			continue
 		}
@@ -1179,9 +1438,54 @@ func (e *Engine) hasWaitingGrabTicketForGPU(gpu models.AcceleratorType, apiKeyID
 	return false
 }
 
-// hasCompatibleActiveGrabTicketForSession reports whether an active (QUEUED or PROBING) grab
-// ticket matches sess's accelerator, tenant APIKeyID, Colab provider, and account selector.
+// activeConsumerGrabSelectors snapshots the AccountSelector strings of all active (QUEUED or
+// PROBING, non-SharedPool) Colab grab tickets matching gpu and apiKeyID. Used by
+// tryClaimWarmPoolSession to enforce per-session fair-queue protection without nesting grabMu
+// inside warmPoolMu, so tickets hard-pinned to other accounts never deadlock an open warm card.
+func (e *Engine) activeConsumerGrabSelectors(gpu models.AcceleratorType, apiKeyID string) []string {
+	e.grabMu.Lock()
+	q := e.grabQueue
+	e.grabMu.Unlock()
+	if q == nil {
+		return nil
+	}
+	wantKey := strings.TrimSpace(apiKeyID)
+	now := grabQueueNow()
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var selectors []string
+	for _, id := range q.order {
+		entry := q.tickets[id]
+		if entry == nil || !isGrabTicketActive(entry.ticket.Status) {
+			continue
+		}
+		if entry.req.SharedPool {
+			continue
+		}
+		if entry.ticket.Accelerator != gpu {
+			continue
+		}
+		if strings.TrimSpace(entry.ticket.APIKeyID) != wantKey {
+			continue
+		}
+		if entry.req.Provider != "" && entry.req.Provider != models.ProviderColab {
+			continue
+		}
+		if !now.Before(entry.ticket.ExpiresAt) {
+			continue
+		}
+		selectors = append(selectors, strings.TrimSpace(entry.req.AccountSelector))
+	}
+	return selectors
+}
+
+// hasCompatibleActiveGrabTicketForSession reports whether an active (QUEUED or PROBING) consumer
+// grab ticket matches sess's accelerator, tenant APIKeyID, Colab provider, and account selector.
 func (e *Engine) hasCompatibleActiveGrabTicketForSession(sess *models.RuntimeSession, acc *models.Account) bool {
+	return e.hasCompatibleActiveGrabTicketForSessionWithOptions(sess, acc, false)
+}
+
+func (e *Engine) hasCompatibleActiveGrabTicketForSessionWithOptions(sess *models.RuntimeSession, acc *models.Account, includeSharedPool bool) bool {
 	if sess == nil {
 		return false
 	}
@@ -1198,6 +1502,9 @@ func (e *Engine) hasCompatibleActiveGrabTicketForSession(sess *models.RuntimeSes
 	for _, id := range q.order {
 		entry := q.tickets[id]
 		if entry == nil || !isGrabTicketActive(entry.ticket.Status) {
+			continue
+		}
+		if !includeSharedPool && entry.req.SharedPool {
 			continue
 		}
 		if !now.Before(entry.ticket.ExpiresAt) {
@@ -1221,8 +1528,15 @@ func (e *Engine) hasCompatibleActiveGrabTicketForSession(sess *models.RuntimeSes
 }
 
 // handoffWarmSessionToGrabQueue directly transfers a freshly cleaned warm-pool GPU in 0ms
-// to the highest-priority fair-share waiting grab ticket across all fleets (Antigravity / Orca).
+// to the highest-priority fair-share waiting consumer grab ticket across all fleets (Antigravity / Orca).
+// SharedPool producer tickets are skipped for normal warm-pool releases so unlocking/releasing a
+// card leaves it in the public warm pool (or hands it to a waiting Agent) rather than consuming a
+// producer ticket meant to acquire an additional GPU.
 func (e *Engine) handoffWarmSessionToGrabQueue(ctx context.Context, warmSess *models.RuntimeSession) (ticketID string, holder string, handed bool) {
+	return e.handoffWarmSessionToGrabQueueInternal(ctx, warmSess, false)
+}
+
+func (e *Engine) handoffWarmSessionToGrabQueueInternal(ctx context.Context, warmSess *models.RuntimeSession, allowSharedPool bool) (ticketID string, holder string, handed bool) {
 	if warmSess == nil || !warmSess.WarmPoolHeld {
 		return "", "", false
 	}
@@ -1243,6 +1557,9 @@ func (e *Engine) handoffWarmSessionToGrabQueue(ctx context.Context, warmSess *mo
 		if entry == nil || entry.ticket.Status != models.GrabTicketQueued {
 			continue
 		}
+		if !allowSharedPool && entry.req.SharedPool {
+			continue
+		}
 		if !now.Before(entry.ticket.ExpiresAt) {
 			continue
 		}
@@ -1258,7 +1575,9 @@ func (e *Engine) handoffWarmSessionToGrabQueue(ctx context.Context, warmSess *mo
 		if !accountMatchesGrabSelector(acc, entry.req.AccountSelector) {
 			continue
 		}
-		if bestEntry == nil || grabTicketBeats(entry, bestEntry, q.groupLastServed) {
+		if bestEntry == nil ||
+			(bestEntry.req.SharedPool && !entry.req.SharedPool) ||
+			(bestEntry.req.SharedPool == entry.req.SharedPool && grabTicketBeats(entry, bestEntry, q.groupLastServed)) {
 			bestID = id
 			bestEntry = entry
 		}
@@ -1293,6 +1612,10 @@ func (e *Engine) handoffWarmSessionToGrabQueue(ctx context.Context, warmSess *mo
 		LeaseTTLMin:     req.LeaseTTLMin,
 		FromGrabQueue:   true,
 	}
+	if req.SharedPool {
+		allocReq.LeaseHolder = "grab-staging:" + bestID
+		allocReq.StickyKey = ""
+	}
 
 	claimed, ok, err := e.tryClaimSpecificWarmPoolSession(handoffCtx, allocReq, req.Accelerator, allocReq.Name, warmSess.ID)
 	nowDone := grabQueueNow()
@@ -1308,7 +1631,8 @@ func (e *Engine) handoffWarmSessionToGrabQueue(ctx context.Context, warmSess *mo
 		return "", "", false
 	}
 
-	// Keep the newly handed-off card reserved exclusively for this winning ticket's LeaseHolder!
+	// Keep the newly handed-off card reserved exclusively for this winning ticket's LeaseHolder,
+	// or unlocked in the public warm pool when the winning ticket requested SharedPool mode.
 	holdUntil := nowDone.Add(time.Duration(req.HoldWarmMin) * time.Minute)
 	expectedLeaseID := claimed.LeaseID
 	var reservedOK bool
@@ -1320,19 +1644,31 @@ func (e *Engine) handoffWarmSessionToGrabQueue(ctx context.Context, warmSess *mo
 		}
 		cur.WarmPoolHeld = true
 		cur.WarmPoolUntil = &holdUntil
-		cur.LeaseHolder = req.LeaseHolder
-		cur.LeaseTask = strings.TrimSpace(req.LeaseTask)
-		if cur.LeaseID == "" {
-			cur.LeaseID = models.NewPrefixedID("lease_")
+		if req.SharedPool {
+			cur.LeaseID = ""
+			cur.LeaseHolder = ""
+			cur.LeaseTask = ""
+			cur.LeaseAcquiredAt = nil
+			cur.LeaseExpiresAt = nil
+			cur.LeaseState = models.LeaseStateWarmAvailable
+			PopulateSessionLeaseState(cur, nowDone)
+			cur.StatusMessage = fmt.Sprintf("0ms bonus handoff (%s) into shared warm pool — any Agent can claim until %s", bestID, holdUntil.Format(time.RFC3339))
+		} else {
+			cur.LeaseHolder = firstNonEmpty(req.LeaseHolder, req.CallerName, req.CallerGroup, "grab:"+bestID)
+			cur.LeaseTask = strings.TrimSpace(req.LeaseTask)
+			if cur.LeaseID == "" {
+				cur.LeaseID = models.NewPrefixedID("lease_")
+			}
+			cur.LeaseAcquiredAt = &nowDone
+			exp := nowDone.Add(clampLeaseTTL(time.Duration(req.LeaseTTLMin) * time.Minute))
+			if holdUntil.After(exp) {
+				exp = holdUntil
+			}
+			cur.LeaseExpiresAt = &exp
+			cur.LeaseState = models.LeaseStateLocked
+			PopulateSessionLeaseState(cur, nowDone)
+			cur.StatusMessage = fmt.Sprintf("0ms handoff to %s (%s) — reserved until %s", firstNonEmpty(req.LeaseHolder, req.CallerGroup), bestID, holdUntil.Format(time.RFC3339))
 		}
-		cur.LeaseAcquiredAt = &nowDone
-		exp := nowDone.Add(clampLeaseTTL(time.Duration(req.LeaseTTLMin) * time.Minute))
-		if holdUntil.After(exp) {
-			exp = holdUntil
-		}
-		cur.LeaseExpiresAt = &exp
-		cur.LeaseState = models.LeaseStateLocked
-		cur.StatusMessage = fmt.Sprintf("0ms handoff to %s (%s) — reserved until %s", firstNonEmpty(req.LeaseHolder, req.CallerGroup), bestID, holdUntil.Format(time.RFC3339))
 		cur.UpdatedAt = nowDone
 		reservedOK = true
 		return true
@@ -1368,7 +1704,11 @@ func (e *Engine) handoffWarmSessionToGrabQueue(ctx context.Context, warmSess *mo
 		bestEntry.ticket.WarmPoolUntil = claimed.WarmPoolUntil
 		bestEntry.ticket.NextProbeAt = nil
 		bestEntry.ticket.LastError = ""
-		bestEntry.ticket.StatusMessage = fmt.Sprintf("0ms warm handoff (%s) locked for %s -> session %s", claimed.Accelerator, firstNonEmpty(req.LeaseHolder, req.CallerGroup), claimed.ID)
+		if req.SharedPool {
+			bestEntry.ticket.StatusMessage = fmt.Sprintf("Acquired %s into shared warm pool (0ms bonus handoff) -> session %s", claimed.Accelerator, claimed.ID)
+		} else {
+			bestEntry.ticket.StatusMessage = fmt.Sprintf("0ms warm handoff (%s) locked for %s -> session %s", claimed.Accelerator, firstNonEmpty(req.LeaseHolder, req.CallerGroup), claimed.ID)
+		}
 		bestEntry.ticket.UpdatedAt = nowDone
 		bestEntry.ticket.CompletedAt = &nowDone
 		q.groupLastServed[req.CallerGroup] = nowDone
@@ -1401,6 +1741,9 @@ func (e *Engine) handoffWarmSessionToGrabQueue(ctx context.Context, warmSess *mo
 
 	e.publishEvent(models.WSEventSessionUpdated, claimed)
 	e.persistGrabQueue(q)
+	if req.SharedPool {
+		return bestID, "shared-pool", true
+	}
 	return bestID, firstNonEmpty(req.LeaseHolder, req.CallerGroup), true
 }
 
@@ -1444,7 +1787,9 @@ func (e *Engine) sweepExpiredGrabTickets(q *gpuGrabQueue) {
 
 func effectiveGrabPriorityRank(entry *grabTicketEntry, now time.Time) int {
 	rank := grabPriorityRank(entry.req.Priority)
-	if grabAgingStepDuration > 0 && !entry.ticket.CreatedAt.IsZero() && now.After(entry.ticket.CreatedAt) {
+	// Anti-starvation aging applies only to real waiting consumer tickets, never speculative
+	// SharedPool background stockers (otherwise old workbench-ui grabs outrank fresh Agents!).
+	if !entry.req.SharedPool && grabAgingStepDuration > 0 && !entry.ticket.CreatedAt.IsZero() && now.After(entry.ticket.CreatedAt) {
 		steps := int(now.Sub(entry.ticket.CreatedAt) / grabAgingStepDuration)
 		if steps > 2 {
 			steps = 2
@@ -1468,13 +1813,18 @@ func grabTicketBeatsAt(cand, best *grabTicketEntry, groupLastServed map[string]t
 	if pCand != pBest {
 		return pCand > pBest
 	}
-	// 2. Fair-Share across caller fleets (e.g. antigravity vs orca): least recently served group goes first!
+	// 2. Real waiting consumer tickets (Agents / pinned jobs) beat speculative shared-pool producer
+	// tickets at the same priority tier so bulk manual grabs never starve queued Agents!
+	if cand.req.SharedPool != best.req.SharedPool {
+		return !cand.req.SharedPool
+	}
+	// 3. Fair-Share across caller fleets (e.g. antigravity vs orca): least recently served group goes first!
 	gCand := groupLastServed[cand.req.CallerGroup]
 	gBest := groupLastServed[best.req.CallerGroup]
 	if !gCand.Equal(gBest) {
 		return gCand.Before(gBest)
 	}
-	// 3. Anti-starvation round-robin within group: oldest lastProbedAt (0-attempt tickets) goes first!
+	// 4. Anti-starvation round-robin within group: oldest lastProbedAt (0-attempt tickets) goes first!
 	if !cand.lastProbedAt.Equal(best.lastProbedAt) {
 		return cand.lastProbedAt.Before(best.lastProbedAt)
 	}
@@ -1546,8 +1896,8 @@ func (e *Engine) pickNextGrabTicket(q *gpuGrabQueue) (ticketID string, nextWait 
 // or inside an active cooldown window.
 func (e *Engine) checkTargetedAccountWait(ctx context.Context, req models.GPUGrabRequest, now time.Time) (selector string, waitDur time.Duration, reason string, shouldWait bool) {
 	sel := strings.TrimSpace(req.AccountSelector)
-	if sel == "" {
-		return sel, 0, "", false
+	if sel == "" || strings.EqualFold(sel, "all") {
+		return "", 0, "", false
 	}
 	lowerSel := strings.ToLower(sel)
 	if strings.HasPrefix(lowerSel, "tag:") || strings.HasPrefix(lowerSel, "group:") || strings.HasPrefix(lowerSel, "provider:") {
@@ -1586,11 +1936,11 @@ func (e *Engine) checkTargetedAccountWait(ctx context.Context, req models.GPUGra
 		return sel, d, fmt.Sprintf("Waiting: target account full (%d/%d slots active); will auto-probe when a slot frees", matched.ActiveAssignments, maxVMs), true
 	}
 	if matched.CooldownUntil != nil && matched.CooldownUntil.After(now) {
-		rem := matched.CooldownUntil.Sub(now) + 2*time.Second
+		rem := matched.CooldownUntil.Sub(now) + 250*time.Millisecond
 		return sel, rem, fmt.Sprintf("Waiting: target account cooling down (%s, %ds left)", matched.Health, int(rem.Seconds())), true
 	}
 	if ent, ok := matched.GPUEntitlements[req.Accelerator]; ok && ent.Status == models.EntitlementCooldown && ent.CooldownUntil != nil && ent.CooldownUntil.After(now) {
-		rem := ent.CooldownUntil.Sub(now) + 2*time.Second
+		rem := ent.CooldownUntil.Sub(now) + 250*time.Millisecond
 		return sel, rem, fmt.Sprintf("Waiting: %s cooling down on target account (%ds left)", req.Accelerator, int(rem.Seconds())), true
 	}
 	return sel, 0, "", false
@@ -1615,8 +1965,45 @@ func (e *Engine) processGrabTicketOnce(ctx context.Context, q *gpuGrabQueue, tic
 		return
 	}
 
-	// Skip pointless Google network probes when a pinned target account is currently full/paused/cooling!
+	// Skip pointless Google network probes when a pinned target account is currently full/paused/cooling,
+	// EXCEPT always check 0ms Warm Pool reuse FIRST (a full pinned account may already hold an idle
+	// compatible warm-pool GPU that consumes zero additional concurrent slots!).
 	selector, waitDur, waitReason, shouldWait := e.checkTargetedAccountWait(ctx, req, nowPre)
+	var preClaimedWarm *models.RuntimeSession
+	if shouldWait && !req.SharedPool && strings.TrimSpace(selector) != "" {
+		warmSessName := strings.TrimSpace(req.Name)
+		if warmSessName != "" {
+			warmSessName = sanitizeFileComponent(warmSessName, "")
+		}
+		if warmSessName == "" {
+			warmSessName = "ch-grab"
+		}
+		warmReq := models.SessionAllocRequest{
+			Name:            req.Name,
+			Accelerator:     req.Accelerator,
+			HighMem:         req.HighMem,
+			Strategy:        req.Strategy,
+			AccountSelector: selector,
+			AllowedGroups:   append([]string(nil), req.AllowedGroups...),
+			StickyKey:       req.StickyKey,
+			APIKeyID:        req.APIKeyID,
+			CallerName:      firstNonEmpty(req.CallerName, "grab-queue"),
+			Provider:        req.Provider,
+			GPUCount:        req.GPUCount,
+			GPUIndices:      append([]int(nil), req.GPUIndices...),
+			LeaseHolder:     req.LeaseHolder,
+			LeaseTask:       req.LeaseTask,
+			LeaseTTLMin:     req.LeaseTTLMin,
+			FromGrabQueue:   true,
+		}
+		warmCtx, warmCancel := context.WithDeadline(ctx, expiresAt)
+		claimed, ok, cErr := e.tryClaimWarmPoolSession(warmCtx, warmReq, req.Accelerator, warmSessName)
+		warmCancel()
+		if cErr == nil && ok && claimed != nil {
+			preClaimedWarm = claimed
+			shouldWait = false
+		}
+	}
 	if shouldWait {
 		q.mu.Lock()
 		if entry.ticket.Status == models.GrabTicketProbing && entry.attemptGen == myGen {
@@ -1624,6 +2011,7 @@ func (e *Engine) processGrabTicketOnce(ctx context.Context, q *gpuGrabQueue, tic
 			if nextAt.After(expiresAt) {
 				nextAt = expiresAt
 			}
+			entry.waitingInFlight = false
 			entry.ticket.Status = models.GrabTicketQueued
 			entry.ticket.NextProbeAt = &nextAt
 			entry.ticket.StatusMessage = waitReason
@@ -1635,14 +2023,95 @@ func (e *Engine) processGrabTicketOnce(ctx context.Context, q *gpuGrabQueue, tic
 		return
 	}
 
+	// Pool-aware pre-dispatch gate: avoid wasting worker turns, inflating `attempts`, clobbering
+	// `last_error`, or triggering 25-29s backoff when ALL eligible accounts are currently being
+	// probed in-flight by sibling workers or cooling down across the pool. Always check 0ms Warm
+	// Pool reuse first so waiting consumer tickets can still claim a warm GPU immediately!
+	if preClaimedWarm == nil {
+		avail := e.inspectGrabPoolAvailabilityDetail(ctx, q, req, nowPre)
+		if !avail.hasDemoOrSSH && !avail.hasReady && (avail.inFlightEligible > 0 || avail.earliestCooldown > 0) {
+			if !req.SharedPool {
+				warmSessName := strings.TrimSpace(req.Name)
+				if warmSessName != "" {
+					warmSessName = sanitizeFileComponent(warmSessName, "")
+				}
+				if warmSessName == "" {
+					warmSessName = "ch-grab"
+				}
+				warmReq := models.SessionAllocRequest{
+					Name:            req.Name,
+					Accelerator:     req.Accelerator,
+					HighMem:         req.HighMem,
+					Strategy:        req.Strategy,
+					AccountSelector: selector,
+					AllowedGroups:   append([]string(nil), req.AllowedGroups...),
+					StickyKey:       req.StickyKey,
+					APIKeyID:        req.APIKeyID,
+					CallerName:      firstNonEmpty(req.CallerName, "grab-queue"),
+					Provider:        req.Provider,
+					GPUCount:        req.GPUCount,
+					GPUIndices:      append([]int(nil), req.GPUIndices...),
+					LeaseHolder:     req.LeaseHolder,
+					LeaseTask:       req.LeaseTask,
+					LeaseTTLMin:     req.LeaseTTLMin,
+					FromGrabQueue:   true,
+				}
+				warmCtx, warmCancel := context.WithDeadline(ctx, expiresAt)
+				claimed, ok, cErr := e.tryClaimWarmPoolSession(warmCtx, warmReq, req.Accelerator, warmSessName)
+				warmCancel()
+				if cErr == nil && ok && claimed != nil {
+					preClaimedWarm = claimed
+				}
+			}
+			if preClaimedWarm == nil {
+				var deferDur time.Duration
+				var deferMsg string
+				waitInFlight := false
+				if avail.inFlightEligible > 0 {
+					waitInFlight = true
+					deferDur = 3 * time.Second
+					deferMsg = fmt.Sprintf("Sharing active %s pool sweep (%d account(s) probing); auto-resuming as soon as slot frees", req.Accelerator, avail.inFlightEligible)
+				} else {
+					deferDur = avail.earliestCooldown + 300*time.Millisecond
+					if deferDur < 250*time.Millisecond {
+						deferDur = 250 * time.Millisecond
+					}
+					if deferDur > 60*time.Second {
+						deferDur = 60 * time.Second
+					}
+					deferMsg = fmt.Sprintf("Waiting: all eligible accounts cooling down for %s (%ds left)", req.Accelerator, int(deferDur.Seconds()))
+				}
+				q.mu.Lock()
+				if entry.ticket.Status == models.GrabTicketProbing && entry.attemptGen == myGen {
+					nextAt := nowPre.Add(deferDur)
+					if nextAt.After(expiresAt) {
+						nextAt = expiresAt
+					}
+					entry.waitingInFlight = waitInFlight
+					entry.ticket.Status = models.GrabTicketQueued
+					entry.ticket.NextProbeAt = &nextAt
+					entry.ticket.StatusMessage = deferMsg
+					entry.ticket.UpdatedAt = nowPre
+					notifyEntryLocked(entry)
+				}
+				q.mu.Unlock()
+				return
+			}
+		}
+	}
+
 	probeCtx, probeCancel := context.WithDeadline(ctx, expiresAt)
 	defer probeCancel()
 
 	q.mu.Lock()
 	if entry.ticket.Status != models.GrabTicketProbing || entry.attemptGen != myGen {
 		q.mu.Unlock()
+		if preClaimedWarm != nil {
+			e.destroyCanceledGrabSession(preClaimedWarm, preClaimedWarm.LeaseID)
+		}
 		return
 	}
+	entry.waitingInFlight = false
 	entry.attemptCancel = probeCancel
 	entry.ticket.Attempts++
 	attempt := entry.ticket.Attempts
@@ -1670,15 +2139,35 @@ func (e *Engine) processGrabTicketOnce(ctx context.Context, q *gpuGrabQueue, tic
 		LeaseTask:             req.LeaseTask,
 		LeaseTTLMin:           req.LeaseTTLMin,
 		FromGrabQueue:         true,
+		SkipWarmPool:          req.SharedPool,
 		MaxSlowAttempts:       1, // Probe 1 slow account per turn so parallel workers sweep the pool 3x faster!
 	}
+	if req.SharedPool {
+		// Use a short internal staging lease during acquisition so concurrent callers cannot touch
+		// the VM before commit (and late cancellation tears down only this VM). Unlocked right on commit.
+		allocReq.LeaseHolder = "grab-staging:" + ticketID
+		allocReq.StickyKey = ""
+		if reservedIDs := e.collectConsumerPinnedAccountIDs(ctx, q, req.Accelerator, nowPre); len(reservedIDs) > 0 {
+			for accID := range reservedIDs {
+				allocReq.ExcludedAccountIDs = appendUniqueStr(allocReq.ExcludedAccountIDs, accID)
+			}
+		}
+	}
 
-	sess, err := e.CreateSession(probeCtx, allocReq)
+	var sess *models.RuntimeSession
+	var err error
+	if preClaimedWarm != nil {
+		sess = preClaimedWarm
+	} else {
+		sess, err = e.probeGrabWithHedging(probeCtx, q, req, allocReq, attempt, nowPre)
+	}
 	now := grabQueueNow()
 
 	if err == nil && sess != nil {
 		expectedLeaseID := sess.LeaseID
 		// Check if caller cancelled OR ticket expired while CreateSession was in-flight (R06/R07)!
+		// Note: clean engine shutdown (`q.closed`) is NOT a caller cancel — preserve & commit the
+		// freshly allocated GPU using a short detached context so restarts NEVER destroy a just-won GPU!
 		q.mu.Lock()
 		stillValidPre := entry.ticket.Status == models.GrabTicketProbing &&
 			entry.attemptGen == myGen &&
@@ -1690,45 +2179,123 @@ func (e *Engine) processGrabTicketOnce(ctx context.Context, q *gpuGrabQueue, tic
 			return
 		}
 
-		acc := e.lookupAccountBestEffort(ctx, sess.AccountID)
+		commitCtx := ctx
+		var commitCancel context.CancelFunc
+		if commitCtx.Err() != nil {
+			commitCtx, commitCancel = context.WithTimeout(context.Background(), 5*time.Second)
+			defer commitCancel()
+		}
+
+		acc := e.lookupAccountBestEffort(commitCtx, sess.AccountID)
 		prov := effectiveSessionProvider(sess, acc)
 
 		// Auto-hold newly acquired scarce Colab GPUs in warm pool for HoldWarmMin so the card
-		// stays alive and protected against idle reaping until the Agent claims it, and STILL
-		// automatically destroys if the Agent never returns!
-		if isScarceColabWarmPoolEligible(sess, acc) && req.HoldWarmMin > 0 && hasSufficientWarmPoolLifetime(sess, acc, now) {
+		// stays alive and protected against idle reaping until an Agent claims it, and STILL
+		// automatically destroys if nobody claims it before HoldWarmMin expires!
+		if req.SharedPool {
+			warmEligible := isScarceColabWarmPoolEligible(sess, acc) && req.HoldWarmMin > 0 && hasSufficientWarmPoolLifetime(sess, acc, now)
 			holdUntil := now.Add(time.Duration(req.HoldWarmMin) * time.Minute)
+			var updatedOK bool
 			e.warmPoolMu.Lock()
-			updated, _ := e.mutateSessionState(ctx, sess, false, func(cur *models.RuntimeSession) bool {
+			updated, mutErr := e.mutateSessionState(commitCtx, sess, false, func(cur *models.RuntimeSession) bool {
+				updatedOK = false
+				if cur.Status != models.SessionIdle || cur.LeaseID != expectedLeaseID {
+					return false
+				}
+				cur.LeaseID = ""
+				cur.LeaseHolder = ""
+				cur.LeaseTask = ""
+				cur.LeaseAcquiredAt = nil
+				cur.LeaseExpiresAt = nil
+				if warmEligible {
+					cur.WarmPoolHeld = true
+					cur.WarmPoolUntil = &holdUntil
+					cur.StatusMessage = fmt.Sprintf("Grabbed into shared warm pool (%s) — any Agent can claim in 0ms until %s", ticketID, holdUntil.Format(time.RFC3339))
+				} else {
+					cur.WarmPoolHeld = false
+					cur.WarmPoolUntil = nil
+					cur.StatusMessage = fmt.Sprintf("Grabbed into shared pool (%s) — open for any Agent", ticketID)
+				}
+				cur.Status = models.SessionIdle
+				PopulateSessionLeaseState(cur, now)
+				cur.UpdatedAt = now
+				updatedOK = true
+				return true
+			})
+			e.warmPoolMu.Unlock()
+			if mutErr != nil || updated == nil || !updatedOK {
+				// Reservation did not commit (DB error or concurrent owner took the session); NEVER
+				// overwrite expectedLeaseID with another owner's lease or falsely mark ticket READY!
+				e.destroyCanceledGrabSession(sess, expectedLeaseID)
+				q.mu.Lock()
+				if entry.ticket.Status == models.GrabTicketProbing && entry.attemptGen == myGen {
+					entry.attemptCancel = nil
+					entry.ticket.Status = models.GrabTicketQueued
+					nextAt := grabQueueNow().Add(2 * time.Second)
+					if nextAt.After(expiresAt) {
+						nextAt = expiresAt
+					}
+					entry.ticket.NextProbeAt = &nextAt
+					entry.ticket.UpdatedAt = grabQueueNow()
+				}
+				q.mu.Unlock()
+				return
+			}
+			sess = updated
+			expectedLeaseID = sess.LeaseID
+			e.publishEvent(models.WSEventSessionUpdated, updated)
+		} else if isScarceColabWarmPoolEligible(sess, acc) && req.HoldWarmMin > 0 && hasSufficientWarmPoolLifetime(sess, acc, now) {
+			holdUntil := now.Add(time.Duration(req.HoldWarmMin) * time.Minute)
+			var updatedOK bool
+			e.warmPoolMu.Lock()
+			updated, mutErr := e.mutateSessionState(commitCtx, sess, false, func(cur *models.RuntimeSession) bool {
+				updatedOK = false
 				if cur.Status != models.SessionIdle || cur.LeaseID != expectedLeaseID {
 					return false
 				}
 				cur.WarmPoolHeld = true
 				cur.WarmPoolUntil = &holdUntil
-				if req.LeaseHolder != "" {
-					cur.LeaseHolder = req.LeaseHolder
-					cur.LeaseTask = strings.TrimSpace(req.LeaseTask)
-					if cur.LeaseID == "" {
-						cur.LeaseID = models.NewPrefixedID("lease_")
-					}
-					cur.LeaseAcquiredAt = &now
-					exp := now.Add(clampLeaseTTL(time.Duration(req.LeaseTTLMin) * time.Minute))
-					if holdUntil.After(exp) {
-						exp = holdUntil
-					}
-					cur.LeaseExpiresAt = &exp
-					cur.LeaseState = models.LeaseStateLocked
+				resHolder := firstNonEmpty(req.LeaseHolder, req.CallerName, req.CallerGroup, "grab:"+ticketID)
+				cur.LeaseHolder = resHolder
+				cur.LeaseTask = strings.TrimSpace(req.LeaseTask)
+				if cur.LeaseID == "" {
+					cur.LeaseID = models.NewPrefixedID("lease_")
 				}
+				cur.LeaseAcquiredAt = &now
+				exp := now.Add(clampLeaseTTL(time.Duration(req.LeaseTTLMin) * time.Minute))
+				if holdUntil.After(exp) {
+					exp = holdUntil
+				}
+				cur.LeaseExpiresAt = &exp
+				cur.LeaseState = models.LeaseStateLocked
+				PopulateSessionLeaseState(cur, now)
 				cur.Status = models.SessionIdle
 				cur.StatusMessage = fmt.Sprintf("Grabbed by background queue (%s) — reserved for %s until %s", ticketID, firstNonEmpty(req.LeaseHolder, req.CallerGroup), holdUntil.Format(time.RFC3339))
 				cur.UpdatedAt = now
+				updatedOK = true
 				return true
 			})
 			e.warmPoolMu.Unlock()
-			if updated != nil {
-				sess = updated
-				e.publishEvent(models.WSEventSessionUpdated, updated)
+			if mutErr != nil || updated == nil || !updatedOK {
+				// Reservation did not commit; do NOT adopt a concurrent owner's LeaseID or mark READY!
+				e.destroyCanceledGrabSession(sess, expectedLeaseID)
+				q.mu.Lock()
+				if entry.ticket.Status == models.GrabTicketProbing && entry.attemptGen == myGen {
+					entry.attemptCancel = nil
+					entry.ticket.Status = models.GrabTicketQueued
+					nextAt := grabQueueNow().Add(2 * time.Second)
+					if nextAt.After(expiresAt) {
+						nextAt = expiresAt
+					}
+					entry.ticket.NextProbeAt = &nextAt
+					entry.ticket.UpdatedAt = grabQueueNow()
+				}
+				q.mu.Unlock()
+				return
 			}
+			sess = updated
+			expectedLeaseID = sess.LeaseID
+			e.publishEvent(models.WSEventSessionUpdated, updated)
 		}
 
 		nowCommit := grabQueueNow()
@@ -1746,7 +2313,15 @@ func (e *Engine) processGrabTicketOnce(ctx context.Context, q *gpuGrabQueue, tic
 			entry.ticket.WarmPoolUntil = sess.WarmPoolUntil
 			entry.ticket.NextProbeAt = nil
 			entry.ticket.LastError = ""
-			entry.ticket.StatusMessage = fmt.Sprintf("Acquired %s (%s) on attempt #%d -> session %s", sess.Accelerator, prov, attempt, sess.ID)
+			if req.SharedPool {
+				if sess.WarmPoolHeld {
+					entry.ticket.StatusMessage = fmt.Sprintf("Acquired %s (%s) into shared warm pool on attempt #%d -> session %s (any Agent can claim in 0ms)", sess.Accelerator, prov, attempt, sess.ID)
+				} else {
+					entry.ticket.StatusMessage = fmt.Sprintf("Acquired %s (%s) into shared pool on attempt #%d -> session %s (unlocked for any Agent)", sess.Accelerator, prov, attempt, sess.ID)
+				}
+			} else {
+				entry.ticket.StatusMessage = fmt.Sprintf("Acquired %s (%s) on attempt #%d -> session %s", sess.Accelerator, prov, attempt, sess.ID)
+			}
 			entry.ticket.UpdatedAt = nowCommit
 			entry.ticket.CompletedAt = &nowCommit
 			q.groupLastServed[req.CallerGroup] = nowCommit
@@ -1761,11 +2336,41 @@ func (e *Engine) processGrabTicketOnce(ctx context.Context, q *gpuGrabQueue, tic
 			return
 		}
 		e.persistGrabQueue(q)
+		// If a SharedPool grab parked a fresh scarce GPU into the public warm pool and a consumer
+		// Agent is already waiting in the grab queue, hand it off in 0ms immediately!
+		if req.SharedPool && sess.WarmPoolHeld && !e.isShuttingDown() {
+			if _, _, handed := e.handoffWarmSessionToGrabQueue(commitCtx, sess); !handed {
+				e.notifyGrabQueueWarmPoolReady()
+			}
+		}
 		return
 	}
 
+	// If this probe was interrupted by clean engine shutdown/restart, revert cleanly back to QUEUED
+	// without recording "context canceled" as a failure or pushing NextProbeAt into the future!
+	if err != nil && errors.Is(err, context.Canceled) && (e.isShuttingDown() || ctx.Err() != nil) {
+		q.mu.Lock()
+		isShutdown := q.closed || e.isShuttingDown()
+		if isShutdown && entry.ticket.Status == models.GrabTicketProbing && entry.attemptGen == myGen {
+			entry.attemptCancel = nil
+			if entry.ticket.Attempts > 0 {
+				entry.ticket.Attempts--
+			}
+			entry.ticket.Status = models.GrabTicketQueued
+			nextAt := now
+			entry.ticket.NextProbeAt = &nextAt
+			entry.ticket.UpdatedAt = now
+		}
+		q.mu.Unlock()
+		if isShutdown {
+			return
+		}
+	}
+
 	// Check whether other uncooled eligible accounts remain right now before entering pool-wide backoff.
-	hasReadyOther, earliestCool := e.inspectGrabPoolAvailability(ctx, req, now)
+	availAfter := e.inspectGrabPoolAvailabilityDetail(ctx, q, req, now)
+	hasReadyOther := availAfter.hasReady
+	earliestCool := availAfter.earliestCooldown
 
 	// Provision attempt failed: either fail fast on permanent error, expire if out of time, or backoff politely.
 	q.mu.Lock()
@@ -1778,7 +2383,12 @@ func (e *Engine) processGrabTicketOnce(ctx context.Context, q *gpuGrabQueue, tic
 	if err != nil {
 		errMsg = err.Error()
 	}
-	entry.ticket.LastError = errMsg
+	lowerErr := strings.ToLower(errMsg)
+	inFlightCollision := strings.Contains(lowerErr, "grab probe already in flight")
+	// Don't clobber a real upstream failure reason (e.g. HTTP 503) with transient sibling in-flight noise.
+	if !inFlightCollision || strings.TrimSpace(entry.ticket.LastError) == "" {
+		entry.ticket.LastError = errMsg
+	}
 	entry.ticket.UpdatedAt = now
 
 	if isPermanentGrabError(err) {
@@ -1803,16 +2413,27 @@ func (e *Engine) processGrabTicketOnce(ctx context.Context, q *gpuGrabQueue, tic
 	}
 
 	var backoff time.Duration
-	lowerErr := strings.ToLower(errMsg)
-	if hasReadyOther && !strings.Contains(lowerErr, "no eligible") && !strings.Contains(lowerErr, "no accounts") {
-		// Another healthy uncooled account is ready right now -> step immediately to it instead of sleeping!
-		backoff = 1 * time.Second
+	waitInFlight := false
+	if inFlightCollision && !hasReadyOther {
+		// Transient TOCTOU race with a sibling probe on the same account: never penalize with 25-29s
+		// backoff or count as a wasted attempt — park briefly and wake in 0ms when the sibling finishes.
+		if entry.ticket.Attempts > 0 {
+			entry.ticket.Attempts--
+		}
+		waitInFlight = true
+		backoff = 2*time.Second + time.Duration(rand.Intn(1000))*time.Millisecond
+	} else if hasReadyOther && !strings.Contains(lowerErr, "no eligible") && !strings.Contains(lowerErr, "no accounts") {
+		// Another healthy uncooled account is ready right now -> step quickly without spin-looping!
+		backoff = 1500 * time.Millisecond
+		if grabBaseIntervals[0] > 0 && grabBaseIntervals[0] < backoff {
+			backoff = grabBaseIntervals[0]
+		}
 	} else {
 		backoff = nextGrabBackoff(attempt)
 		if earliestCool > 0 {
-			coolWake := earliestCool + 1*time.Second
-			if coolWake < 1*time.Second {
-				coolWake = 1 * time.Second
+			coolWake := earliestCool + 300*time.Millisecond
+			if coolWake < 250*time.Millisecond {
+				coolWake = 250 * time.Millisecond
 			}
 			if coolWake < backoff {
 				backoff = coolWake
@@ -1823,22 +2444,31 @@ func (e *Engine) processGrabTicketOnce(ctx context.Context, q *gpuGrabQueue, tic
 	if nextAt.After(expiresAt) {
 		nextAt = expiresAt
 	}
+	entry.waitingInFlight = waitInFlight
 	entry.ticket.Status = models.GrabTicketQueued
 	entry.ticket.NextProbeAt = &nextAt
-	if backoff <= 2*time.Second {
+	if waitInFlight {
+		entry.ticket.StatusMessage = fmt.Sprintf("Sharing active %s pool sweep; auto-resuming as soon as slot frees", req.Accelerator)
+	} else if backoff <= 2*time.Second {
 		entry.ticket.StatusMessage = fmt.Sprintf("Attempt #%d unavailable (%s); trying next free account immediately", attempt, truncateGrabReason(errMsg, 80))
 	} else {
-		entry.ticket.StatusMessage = fmt.Sprintf("Attempt #%d unavailable (%s); next polite probe in %ds", attempt, truncateGrabReason(errMsg, 90), int(backoff.Seconds()))
+		entry.ticket.StatusMessage = fmt.Sprintf("Attempt #%d unavailable (%s); next probe in %ds", attempt, truncateGrabReason(errMsg, 90), int(backoff.Seconds()))
 	}
 	notifyEntryLocked(entry)
 	q.mu.Unlock()
-	e.persistGrabQueue(q)
+	if !waitInFlight {
+		e.persistGrabQueue(q)
+	}
+	e.wakeInFlightWaiters(q, req.Accelerator, hasReadyOther)
 }
 
 func (e *Engine) destroyCanceledGrabSession(sess *models.RuntimeSession, expectedLeaseID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	opID, err := e.beginSessionDrain(ctx, sess, "", false, models.TerminationUserStopped, func(cur *models.RuntimeSession) (bool, error) {
+		if expectedLeaseID == "" {
+			return cur.Status == models.SessionIdle && cur.LeaseID == "" && strings.TrimSpace(cur.LeaseHolder) == "", nil
+		}
 		return cur.LeaseID == expectedLeaseID, nil
 	})
 	if err == nil && opID != "" {
@@ -1847,9 +2477,222 @@ func (e *Engine) destroyCanceledGrabSession(sess *models.RuntimeSession, expecte
 	}
 }
 
+// evaluateGrabAccountEligibility checks whether acc can realistically serve `tier` right now
+// (or returns a remaining cooldown duration if it is temporarily cooling down). Shared by both
+// inspectGrabPoolAvailability and planSlidingGrabSweep so pre-filtering matches router.go rules
+// and never wastes concurrency slots on 0-CU Free accounts or paused contributor accounts.
+func evaluateGrabAccountEligibility(
+	acc *models.Account,
+	tier models.AcceleratorType,
+	allowedGroups map[string]bool,
+	now time.Time,
+) (ready bool, neverCool bool, coolRemaining time.Duration) {
+	if acc == nil || !acc.Enabled || acc.ID == "" {
+		return false, false, 0
+	}
+	if len(allowedGroups) > 0 {
+		matchedGroup := false
+		for _, g := range acc.Groups {
+			if allowedGroups[strings.ToLower(strings.TrimSpace(g))] {
+				matchedGroup = true
+				break
+			}
+		}
+		if !matchedGroup {
+			return false, false, 0
+		}
+	}
+	// Permanent / manual / auth / denylist blocks are ineligible.
+	switch acc.Health {
+	case models.HealthPausedManual, models.HealthRevokedByUser, models.HealthAuthExpired,
+		models.HealthQuarantinedDenylist, models.HealthPausedCapReached,
+		models.HealthPausedScheduleWindow:
+		return false, false, 0
+	}
+	// Transient cooldown health (429 / 412 / transient proxy blip) recovers automatically once CooldownUntil passes (matches router.go:714).
+	if acc.CooldownUntil != nil && acc.CooldownUntil.After(now) {
+		return false, false, acc.CooldownUntil.Sub(now)
+	}
+	if !acc.Health.IsSchedulable() &&
+		acc.Health != models.HealthCooldownRateLimit &&
+		acc.Health != models.HealthMaxConcurrency &&
+		!(acc.Health == models.HealthProxyError && acc.CooldownUntil != nil) {
+		return false, false, 0
+	}
+	maxVMs := acc.EffectiveMaxConcurrentVMs()
+	if maxVMs > 0 && acc.ActiveAssignments >= maxVMs {
+		return false, false, 0
+	}
+
+	// Pre-filter Free / 0-CU accounts and Contributor guardrails for paid tiers so we never waste
+	// sliding-window slots on accounts router.go would immediately reject.
+	spec, hasSpec := models.GetHardwareSpec(tier)
+	if hasSpec && acc.EffectiveProvider() == models.ProviderColab {
+		if acc.IsContributor {
+			g := acc.Guardrails
+			if g.Paused || (g.ExpiresAt != nil && now.After(*g.ExpiresAt)) {
+				return false, false, 0
+			}
+			if g.MaxConcurrentVMs > 0 && acc.ActiveAssignments >= g.MaxConcurrentVMs {
+				return false, false, 0
+			}
+			if len(g.AllowedGPUs) > 0 && !containsAcceleratorRuntime(g.AllowedGPUs, tier) {
+				return false, false, 0
+			}
+			if !g.AllowPaidCUBurn && !spec.FreeTierEligible && spec.DefaultBurnRateCUHr > 0 {
+				return false, false, 0
+			}
+		} else if !spec.FreeTierEligible {
+			if acc.Health == models.HealthQuotaLowFreeOnly {
+				return false, false, 0
+			}
+			if acc.SchedulableCU <= 0.25 && acc.PaidCUBalance <= 0.25 {
+				return false, false, 0
+			}
+		}
+	}
+
+	neverCool = true
+	if ent, ok := acc.GPUEntitlements[tier]; ok {
+		switch ent.Status {
+		case models.EntitlementIneligible:
+			return false, false, 0
+		case models.EntitlementTierRestricted:
+			if ent.CooldownUntil == nil || ent.CooldownUntil.After(now) {
+				return false, false, 0
+			}
+		case models.EntitlementCooldown:
+			if ent.CooldownUntil != nil && ent.CooldownUntil.After(now) {
+				return false, false, ent.CooldownUntil.Sub(now)
+			}
+			neverCool = false
+		}
+	}
+	return true, neverCool, 0
+}
+
+// collectConsumerPinnedAccountIDs returns Colab account IDs currently targeted by active
+// non-SharedPool consumer tickets for `gpu`, provided at least one other enabled Colab account
+// exists in the pool. SharedPool producer tickets yield these accounts so pinned Agents never
+// starve behind `grab probe already in flight` collisions.
+func (e *Engine) collectConsumerPinnedAccountIDs(
+	ctx context.Context,
+	q *gpuGrabQueue,
+	gpu models.AcceleratorType,
+	now time.Time,
+) map[string]bool {
+	if q == nil {
+		return nil
+	}
+	var accs []*models.Account
+	if e.pool != nil {
+		accs, _ = e.pool.ListAccounts(ctx)
+	} else if e.st != nil {
+		accs, _ = e.st.ListAccounts(ctx)
+	}
+	if len(accs) < 2 {
+		return nil
+	}
+	q.mu.Lock()
+	selectors := collectConsumerPinnedSelectorsLocked(q, gpu, now)
+	q.mu.Unlock()
+	return matchConsumerPinnedAccounts(accs, selectors)
+}
+
+func collectConsumerPinnedSelectorsLocked(q *gpuGrabQueue, gpu models.AcceleratorType, now time.Time) []string {
+	if q == nil {
+		return nil
+	}
+	var selectors []string
+	for _, id := range q.order {
+		ent := q.tickets[id]
+		if ent == nil || ent.req.SharedPool || !isGrabTicketActive(ent.ticket.Status) || !now.Before(ent.ticket.ExpiresAt) {
+			continue
+		}
+		if ent.ticket.Accelerator != gpu {
+			continue
+		}
+		if sel := strings.TrimSpace(ent.req.AccountSelector); sel != "" {
+			selectors = append(selectors, sel)
+		}
+	}
+	return selectors
+}
+
+func matchConsumerPinnedAccounts(accs []*models.Account, selectors []string) map[string]bool {
+	if len(selectors) == 0 {
+		return nil
+	}
+	pinned := make(map[string]bool)
+	enabledColabCount := 0
+	for _, acc := range accs {
+		if acc == nil || !acc.Enabled || acc.ID == "" || acc.EffectiveProvider() != models.ProviderColab {
+			continue
+		}
+		enabledColabCount++
+		for _, sel := range selectors {
+			if accountMatchesGrabSelector(acc, sel) {
+				pinned[acc.ID] = true
+				break
+			}
+		}
+	}
+	// Only yield pinned accounts when at least one other enabled Colab account exists for SharedPool.
+	if len(pinned) == 0 || len(pinned) >= enabledColabCount {
+		return nil
+	}
+	return pinned
+}
+
+type grabPoolAvailability struct {
+	hasReady         bool
+	inFlightEligible int
+	earliestCooldown time.Duration
+	hasDemoOrSSH     bool
+}
+
+// wakeInFlightWaiters immediately wakes QUEUED tickets that deferred while all eligible accounts
+// were being probed in-flight: cross-GPU tickets always wake on any freed account (since cooldowns
+// are per-GPU), and same-GPU tickets wake whenever ready uncooled accounts remain.
+func (e *Engine) wakeInFlightWaiters(q *gpuGrabQueue, probedGPU models.AcceleratorType, sameGPUReady bool) {
+	if q == nil {
+		return
+	}
+	now := grabQueueNow()
+	q.mu.Lock()
+	woke := false
+	for _, id := range q.order {
+		ent := q.tickets[id]
+		if ent == nil || ent.ticket == nil || ent.ticket.Status != models.GrabTicketQueued || !ent.waitingInFlight {
+			continue
+		}
+		if ent.ticket.Accelerator != probedGPU || sameGPUReady {
+			ent.waitingInFlight = false
+			ent.ticket.NextProbeAt = &now
+			woke = true
+		}
+	}
+	q.mu.Unlock()
+	if woke {
+		q.nudge()
+	}
+}
+
 // inspectGrabPoolAvailability checks whether any eligible matching account is currently free and
 // out of cooldown (not in-flight), or returns the soonest remaining cooldown across the pool.
 func (e *Engine) inspectGrabPoolAvailability(ctx context.Context, req models.GPUGrabRequest, now time.Time) (hasReady bool, earliestCooldown time.Duration) {
+	e.grabMu.Lock()
+	q := e.grabQueue
+	e.grabMu.Unlock()
+	d := e.inspectGrabPoolAvailabilityDetail(ctx, q, req, now)
+	return d.hasReady, d.earliestCooldown
+}
+
+func (e *Engine) inspectGrabPoolAvailabilityDetail(ctx context.Context, q *gpuGrabQueue, req models.GPUGrabRequest, now time.Time) grabPoolAvailability {
+	var out grabPoolAvailability
+	if e.opts.DemoMode || req.Provider == models.ProviderSSH || req.AllowExternalFallback {
+		out.hasDemoOrSSH = true
+	}
 	var accs []*models.Account
 	if e.pool != nil {
 		accs, _ = e.pool.ListAccounts(ctx)
@@ -1857,7 +2700,24 @@ func (e *Engine) inspectGrabPoolAvailability(ctx context.Context, req models.GPU
 		accs, _ = e.st.ListAccounts(ctx)
 	}
 	if len(accs) == 0 {
-		return false, 0
+		return out
+	}
+
+	var yieldedPinned map[string]bool
+	var hedged map[string]int
+	if q != nil {
+		q.mu.Lock()
+		if req.SharedPool && strings.TrimSpace(req.AccountSelector) == "" {
+			selectors := collectConsumerPinnedSelectorsLocked(q, req.Accelerator, now)
+			yieldedPinned = matchConsumerPinnedAccounts(accs, selectors)
+		}
+		if len(q.hedgedInFlight) > 0 {
+			hedged = make(map[string]int, len(q.hedgedInFlight))
+			for k, v := range q.hedgedInFlight {
+				hedged[k] = v
+			}
+		}
+		q.mu.Unlock()
 	}
 
 	e.inFlightMu.Lock()
@@ -1867,8 +2727,18 @@ func (e *Engine) inspectGrabPoolAvailability(ctx context.Context, req models.GPU
 	}
 	e.inFlightMu.Unlock()
 
+	allowedGroups := make(map[string]bool, len(req.AllowedGroups))
+	for _, g := range req.AllowedGroups {
+		if t := strings.ToLower(strings.TrimSpace(g)); t != "" {
+			allowedGroups[t] = true
+		}
+	}
+
 	for _, acc := range accs {
 		if acc == nil || !acc.Enabled {
+			continue
+		}
+		if yieldedPinned[acc.ID] {
 			continue
 		}
 		if !accountMatchesGrabSelector(acc, req.AccountSelector) {
@@ -1881,44 +2751,23 @@ func (e *Engine) inspectGrabPoolAvailability(ctx context.Context, req models.GPU
 		if req.Provider == "" && !req.AllowExternalFallback && prov != models.ProviderColab {
 			continue
 		}
-		if acc.Health == models.HealthPausedManual || acc.Health == models.HealthRevokedByUser ||
-			acc.Health == models.HealthAuthExpired || acc.Health == models.HealthQuarantinedDenylist {
-			continue
+		if e.isDemoSession(acc, nil) || prov == models.ProviderSSH {
+			out.hasDemoOrSSH = true
 		}
-		if acc.MaxConcurrentVMs > 0 && acc.ActiveAssignments >= acc.MaxConcurrentVMs {
-			continue
-		}
-		if inFlight[acc.ID] > 0 {
-			continue
-		}
-		if acc.CooldownUntil != nil && acc.CooldownUntil.After(now) {
-			rem := acc.CooldownUntil.Sub(now)
-			if earliestCooldown == 0 || rem < earliestCooldown {
-				earliestCooldown = rem
-			}
-			continue
-		}
-		if ent, ok := acc.GPUEntitlements[req.Accelerator]; ok {
-			switch ent.Status {
-			case models.EntitlementIneligible:
+		ready, _, coolRem := evaluateGrabAccountEligibility(acc, req.Accelerator, allowedGroups, now)
+		if ready {
+			if inFlight[acc.ID] > 0 || hedged[acc.ID] > 0 {
+				out.inFlightEligible++
 				continue
-			case models.EntitlementTierRestricted:
-				if ent.CooldownUntil == nil || ent.CooldownUntil.After(now) {
-					continue
-				}
-			case models.EntitlementCooldown:
-				if ent.CooldownUntil != nil && ent.CooldownUntil.After(now) {
-					rem := ent.CooldownUntil.Sub(now)
-					if earliestCooldown == 0 || rem < earliestCooldown {
-						earliestCooldown = rem
-					}
-					continue
-				}
 			}
+			out.hasReady = true
+			continue
 		}
-		hasReady = true
+		if coolRem > 0 && (out.earliestCooldown == 0 || coolRem < out.earliestCooldown) {
+			out.earliestCooldown = coolRem
+		}
 	}
-	return hasReady, earliestCooldown
+	return out
 }
 
 func truncateGrabReason(s string, maxLen int) string {
@@ -1927,4 +2776,504 @@ func truncateGrabReason(s string, maxLen int) string {
 		return s
 	}
 	return s[:maxLen-3] + "..."
+}
+
+type scoredGrabCandidate struct {
+	id         string
+	proxyKey   string
+	freeSlots  int
+	cu         float64
+	neverCool  bool
+	tierWeight int
+	preferred  bool
+}
+
+// interleaveGrabCandidatesByProxy spreads candidates round-robin across distinct proxy / exit-IP
+// buckets so each concurrent sliding-window wave probes multiple Google Colab regional GPU pools
+// (e.g. US-West + US-East + EU + Asia) simultaneously instead of hammering one sold-out POP.
+func interleaveGrabCandidatesByProxy(sorted []scoredGrabCandidate) []scoredGrabCandidate {
+	if len(sorted) <= 2 {
+		return sorted
+	}
+	buckets := make(map[string][]scoredGrabCandidate)
+	bucketOrder := make([]string, 0, 8)
+	for _, c := range sorted {
+		if _, exists := buckets[c.proxyKey]; !exists {
+			bucketOrder = append(bucketOrder, c.proxyKey)
+		}
+		buckets[c.proxyKey] = append(buckets[c.proxyKey], c)
+	}
+	if len(bucketOrder) <= 1 {
+		return sorted
+	}
+	out := make([]scoredGrabCandidate, 0, len(sorted))
+	for len(out) < len(sorted) {
+		progressed := false
+		for _, pk := range bucketOrder {
+			list := buckets[pk]
+			if len(list) == 0 {
+				continue
+			}
+			out = append(out, list[0])
+			buckets[pk] = list[1:]
+			progressed = true
+		}
+		if !progressed {
+			break
+		}
+	}
+	return out
+}
+
+// planSlidingGrabSweep builds an ordered, proxy-interleaved list of ALL eligible uncooled Colab
+// accounts for req plus the concurrency window cap (`windowCap`, `globalCap`). Callers stream
+// through the list with zero head-of-line blocking (fast 503s immediately launch the next account).
+func (e *Engine) planSlidingGrabSweep(ctx context.Context, q *gpuGrabQueue, req models.GPUGrabRequest, now time.Time, attempt int) (candIDs []string, windowCap int, globalCap int) {
+	if sel := strings.TrimSpace(req.AccountSelector); sel != "" && !strings.EqualFold(sel, "all") {
+		return nil, 0, 0
+	}
+	if req.Provider != "" && req.Provider != models.ProviderColab {
+		return nil, 0, 0
+	}
+	if grabHedgeWidth <= 1 {
+		return nil, 0, 0
+	}
+	var accs []*models.Account
+	if e.pool != nil {
+		accs, _ = e.pool.ListAccounts(ctx)
+	} else if e.st != nil {
+		accs, _ = e.st.ListAccounts(ctx)
+	}
+	if len(accs) < 2 {
+		return nil, 0, 0
+	}
+
+	e.inFlightMu.Lock()
+	inFlight := make(map[string]int, len(e.inFlightProv))
+	totalInFlight := 0
+	for k, v := range e.inFlightProv {
+		inFlight[k] = v
+		totalInFlight += v
+	}
+	e.inFlightMu.Unlock()
+
+	throttled := e.isRateLimitThrottled(now)
+
+	q.mu.Lock()
+	activeGPUTiers := make(map[models.AcceleratorType]struct{}, 4)
+	for _, id := range q.order {
+		ent := q.tickets[id]
+		if ent != nil && isGrabTicketActive(ent.ticket.Status) && now.Before(ent.ticket.ExpiresAt) {
+			activeGPUTiers[ent.ticket.Accelerator] = struct{}{}
+		}
+	}
+	tierDiv := len(activeGPUTiers)
+	if tierDiv < 1 {
+		tierDiv = 1
+	}
+	globalCap = grabGlobalProbeLimit
+	if throttled && globalCap > 2 {
+		globalCap = globalCap / 2
+	}
+	if globalCap < 1 {
+		globalCap = 1
+	}
+	hedgedTotal := 0
+	for _, v := range q.hedgedInFlight {
+		hedgedTotal += v
+	}
+	inUse := totalInFlight
+	if hedgedTotal > inUse {
+		inUse = hedgedTotal
+	}
+	budget := globalCap - inUse
+	if budget < 2 {
+		q.mu.Unlock()
+		return nil, 0, 0
+	}
+	// Divide global probe budget by distinct active GPU tiers (e.g. A100 + G4 = 2) rather than
+	// raw ticket count (e.g. 15 A100 tickets), so the highest-priority ticket sweeps ALL ready
+	// accounts at full width and hands any simultaneous bonus wins to waiting tickets in 0ms!
+	perTierCap := globalCap / tierDiv
+	if perTierCap < 2 {
+		perTierCap = 2
+	}
+	windowCap = grabHedgeWidth
+	if throttled && windowCap > 2 {
+		windowCap = windowCap / 2
+	}
+	if windowCap > perTierCap {
+		windowCap = perTierCap
+	}
+	if windowCap > budget {
+		windowCap = budget
+	}
+	if windowCap < 2 {
+		q.mu.Unlock()
+		return nil, 0, 0
+	}
+
+	allowedGroups := make(map[string]bool, len(req.AllowedGroups))
+	for _, g := range req.AllowedGroups {
+		if t := strings.ToLower(strings.TrimSpace(g)); t != "" {
+			allowedGroups[t] = true
+		}
+	}
+
+	// Yield accounts explicitly pinned by active consumer Agent tickets when at least one other
+	// enabled Colab account exists, so speculative SharedPool sweeps never starve pinned Agents
+	// behind `grab probe already in flight` collisions (even across rotation/proxy interleaving).
+	var yieldedPinned map[string]bool
+	if req.SharedPool {
+		selectors := collectConsumerPinnedSelectorsLocked(q, req.Accelerator, now)
+		yieldedPinned = matchConsumerPinnedAccounts(accs, selectors)
+	}
+
+	cands := make([]scoredGrabCandidate, 0, len(accs))
+	for _, acc := range accs {
+		if acc == nil || !acc.Enabled || acc.ID == "" {
+			continue
+		}
+		if yieldedPinned[acc.ID] {
+			continue
+		}
+		if acc.EffectiveProvider() != models.ProviderColab {
+			continue
+		}
+		if e.isDemoSession(acc, nil) {
+			continue
+		}
+		if inFlight[acc.ID] > 0 || q.hedgedInFlight[acc.ID] > 0 {
+			continue
+		}
+		ready, neverCool, _ := evaluateGrabAccountEligibility(acc, req.Accelerator, allowedGroups, now)
+		if !ready {
+			continue
+		}
+		freeSlots := computeAccountFreeSlots(acc)
+		if freeSlots <= 0 {
+			freeSlots = 1
+		}
+		tierWeight := 1
+		if acc.SubscriptionTier == models.TierAIUltra {
+			tierWeight = 3
+		} else if acc.SubscriptionTier == models.TierProPlus {
+			tierWeight = 2
+		}
+		proxyKey := strings.TrimSpace(acc.ProxyID)
+		if proxyKey == "" && acc.Proxy != nil {
+			proxyKey = strings.TrimSpace(acc.Proxy.URL)
+		}
+		if proxyKey == "" {
+			proxyKey = "direct"
+		}
+		prefMatch := strings.TrimSpace(req.PreferredAccount) != "" && accountMatchesGrabSelector(acc, req.PreferredAccount)
+		cands = append(cands, scoredGrabCandidate{
+			id:         acc.ID,
+			proxyKey:   proxyKey,
+			freeSlots:  freeSlots,
+			cu:         acc.SchedulableCU,
+			neverCool:  neverCool,
+			tierWeight: tierWeight,
+			preferred:  prefMatch,
+		})
+	}
+	q.mu.Unlock()
+
+	if len(cands) < 2 {
+		return nil, 0, 0
+	}
+
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].preferred != cands[j].preferred {
+			return cands[i].preferred
+		}
+		if cands[i].neverCool != cands[j].neverCool {
+			return cands[i].neverCool
+		}
+		if cands[i].tierWeight != cands[j].tierWeight {
+			return cands[i].tierWeight > cands[j].tierWeight
+		}
+		if cands[i].freeSlots != cands[j].freeSlots {
+			return cands[i].freeSlots > cands[j].freeSlots
+		}
+		if cands[i].cu != cands[j].cu {
+			return cands[i].cu > cands[j].cu
+		}
+		return cands[i].id < cands[j].id
+	})
+
+	// Spread probes across distinct proxy/regional POPs first, then rotate by attempt so every
+	// account in the pool gets fair coverage across consecutive sweeps. If a soft PreferredAccount
+	// is ready, pin it to position 0 ahead of rotation while keeping all other accounts behind it!
+	cands = interleaveGrabCandidatesByProxy(cands)
+	offset := 0
+	if attempt > 1 && len(cands) > 1 {
+		offset = ((attempt - 1) * windowCap) % len(cands)
+	}
+	candIDs = make([]string, 0, len(cands))
+	var prefIDs []string
+	var otherIDs []string
+	for i := 0; i < len(cands); i++ {
+		c := cands[(offset+i)%len(cands)]
+		if c.preferred {
+			prefIDs = append(prefIDs, c.id)
+		} else {
+			otherIDs = append(otherIDs, c.id)
+		}
+	}
+	candIDs = append(candIDs, prefIDs...)
+	candIDs = append(candIDs, otherIDs...)
+	if windowCap > len(candIDs) {
+		windowCap = len(candIDs)
+	}
+	return candIDs, windowCap, globalCap
+}
+
+// adoptOrDestroyBonusGrabSession rescues a simultaneous bonus GPU won by a sibling hedged leg:
+// if another compatible grab ticket is waiting right now, place the GPU in warm pool and hand it
+// off in 0ms; otherwise immediately destroy it so zero orphan VMs ever leak.
+func (e *Engine) adoptOrDestroyBonusGrabSession(sess *models.RuntimeSession) {
+	if sess == nil {
+		return
+	}
+	acc := e.lookupAccountBestEffort(context.Background(), sess.AccountID)
+	if e.hasCompatibleActiveGrabTicketForSessionWithOptions(sess, acc, true) {
+		now := grabQueueNow()
+		until := now.Add(2 * time.Minute)
+		expectedLeaseID := sess.LeaseID
+		e.warmPoolMu.Lock()
+		warmed, err := e.mutateSessionState(context.Background(), sess, false, func(cur *models.RuntimeSession) bool {
+			if cur.Status != models.SessionIdle || cur.LeaseID != expectedLeaseID {
+				return false
+			}
+			cur.WarmPoolHeld = true
+			cur.WarmPoolUntil = &until
+			cur.LeaseID = ""
+			cur.LeaseHolder = ""
+			cur.LeaseTask = ""
+			cur.LeaseAcquiredAt = nil
+			cur.LeaseExpiresAt = nil
+			cur.LeaseState = models.LeaseStateWarmAvailable
+			cur.StatusMessage = fmt.Sprintf("Bonus hedged %s ready for 0ms queue handoff", cur.Accelerator)
+			cur.UpdatedAt = now
+			return true
+		})
+		e.warmPoolMu.Unlock()
+		if err == nil && warmed != nil {
+			if _, _, handed := e.handoffWarmSessionToGrabQueueInternal(context.Background(), warmed, true); handed {
+				return
+			}
+			// If a compatible consumer ticket is currently mid-PROBING (not QUEUED yet), keep the
+			// freshly won bonus GPU staged in the warm pool (bounded 2m TTL) and wake the queue so
+			// it gets claimed in 0ms instead of being destroyed immediately!
+			if e.hasCompatibleActiveGrabTicketForSessionWithOptions(warmed, acc, false) {
+				e.publishEvent(models.WSEventSessionUpdated, warmed)
+				e.notifyGrabQueueWarmPoolReady()
+				return
+			}
+			// No active consumer ticket remains (e.g. cancelled in the meantime): destroy cleanly.
+			e.destroyCanceledGrabSession(warmed, "")
+			return
+		}
+	}
+	e.destroyCanceledGrabSession(sess, sess.LeaseID)
+}
+
+// probeGrabWithHedging runs a zero-head-of-line-blocking sliding-window concurrent sweep across
+// ALL eligible uncooled Colab accounts (proxy-interleaved to hit multiple Google regions at once).
+// Whenever any leg returns a fast stockout (e.g. 300ms HTTP 503), its concurrency slot immediately
+// launches the next unprobed account instead of stalling behind slow hanging connections!
+// The first winning account returns in 0ms while sibling legs are cancelled (with any simultaneous
+// bonus wins handed off in 0ms to other queued tickets or cleanly destroyed).
+func (e *Engine) probeGrabWithHedging(
+	ctx context.Context,
+	q *gpuGrabQueue,
+	req models.GPUGrabRequest,
+	allocReq models.SessionAllocRequest,
+	attempt int,
+	now time.Time,
+) (*models.RuntimeSession, error) {
+	// 1. Always check 0ms Warm Pool claim first before dispatching any Google API probes.
+	sessName := strings.TrimSpace(allocReq.Name)
+	if sessName != "" {
+		sessName = sanitizeFileComponent(sessName, "")
+	}
+	if sessName == "" {
+		sessName = "ch-grab"
+	}
+	if claimed, ok, claimErr := e.tryClaimWarmPoolSession(ctx, allocReq, allocReq.Accelerator, sessName); claimErr == nil && ok && claimed != nil {
+		return claimed, nil
+	}
+
+	// 2. Plan a proxy-interleaved sliding-window sweep across eligible uncooled Colab accounts.
+	// If fewer than 2 ready (or pinned/demo/SSH), fall straight back to single-leg CreateSession.
+	candIDs, windowCap, globalCap := e.planSlidingGrabSweep(ctx, q, req, now, attempt)
+	if len(candIDs) < 2 || windowCap < 2 {
+		return e.CreateSession(ctx, allocReq)
+	}
+
+	raceCtx, raceCancel := context.WithCancel(ctx)
+	type hedgeRes struct {
+		sess *models.RuntimeSession
+		err  error
+	}
+	resCh := make(chan hedgeRes, len(candIDs))
+	var wg sync.WaitGroup
+	stagger := grabHedgeStagger
+	if stagger < 0 {
+		stagger = 0
+	}
+
+	nextIdx := 0
+	inFlight := 0
+
+	tryLaunchNext := func(delay time.Duration) bool {
+		if raceCtx.Err() != nil {
+			return false
+		}
+		for nextIdx < len(candIDs) {
+			accID := candIDs[nextIdx]
+			nextIdx++
+
+			q.mu.Lock()
+			if q.hedgedInFlight[accID] > 0 {
+				q.mu.Unlock()
+				continue
+			}
+			hedgedTotal := 0
+			for _, v := range q.hedgedInFlight {
+				hedgedTotal += v
+			}
+			if hedgedTotal >= globalCap {
+				q.mu.Unlock()
+				// Put accID back so it can be retried once a slot frees.
+				nextIdx--
+				return false
+			}
+			q.hedgedInFlight[accID]++
+			q.mu.Unlock()
+
+			wg.Add(1)
+			inFlight++
+
+			legReq := allocReq
+			legReq.AccountSelector = "id:" + accID
+			legReq.MaxSlowAttempts = 1
+			// Deep-copy mutable exclusion slices so concurrent hedged legs never race on shared backing arrays.
+			legReq.ExcludedAccountIDs = append([]string(nil), allocReq.ExcludedAccountIDs...)
+			legReq.ExcludedAccountTiers = append([]string(nil), allocReq.ExcludedAccountTiers...)
+			legReq.AllowedGroups = append([]string(nil), allocReq.AllowedGroups...)
+			legReq.GPUIndices = append([]int(nil), allocReq.GPUIndices...)
+
+			go func(id string, r models.SessionAllocRequest, d time.Duration) {
+				defer wg.Done()
+				var relOnce sync.Once
+				releaseSlot := func() {
+					relOnce.Do(func() {
+						q.mu.Lock()
+						if q.hedgedInFlight[id] <= 1 {
+							delete(q.hedgedInFlight, id)
+						} else {
+							q.hedgedInFlight[id]--
+						}
+						q.mu.Unlock()
+						// Immediately wake cross-GPU tickets (e.g. G4/H100) waiting for this account!
+						e.wakeInFlightWaiters(q, req.Accelerator, false)
+					})
+				}
+				defer releaseSlot()
+
+				if d > 0 {
+					t := time.NewTimer(d)
+					select {
+					case <-raceCtx.Done():
+						t.Stop()
+						releaseSlot()
+						resCh <- hedgeRes{err: raceCtx.Err()}
+						return
+					case <-t.C:
+					}
+				}
+				if raceCtx.Err() != nil {
+					releaseSlot()
+					resCh <- hedgeRes{err: raceCtx.Err()}
+					return
+				}
+				s, err := e.CreateSession(raceCtx, r)
+				// Release global hedge slot BEFORE delivering resCh so dispatcher can immediately
+				// reuse the freed slot to launch the next eligible account with 0ms delay.
+				releaseSlot()
+				resCh <- hedgeRes{sess: s, err: err}
+			}(accID, legReq, delay)
+			return true
+		}
+		return false
+	}
+
+	// Seed the initial sliding window (gently staggered to avoid burst spikes).
+	for inFlight < windowCap {
+		if !tryLaunchNext(time.Duration(inFlight) * stagger) {
+			break
+		}
+	}
+	if inFlight == 0 {
+		raceCancel()
+		return e.CreateSession(ctx, allocReq)
+	}
+
+	var winner *models.RuntimeSession
+	var transientErr error
+	var fallbackErr error
+	for inFlight > 0 {
+		res := <-resCh
+		inFlight--
+		if res.err == nil && res.sess != nil {
+			winner = res.sess
+			raceCancel()
+			break
+		}
+		if res.err != nil && !errors.Is(res.err, context.Canceled) {
+			if !isPermanentGrabError(res.err) {
+				transientErr = res.err
+			} else if fallbackErr == nil {
+				fallbackErr = res.err
+			}
+		}
+		// Immediately slide window forward into the next unprobed account (zero head-of-line blocking!).
+		if raceCtx.Err() == nil && inFlight < windowCap {
+			tryLaunchNext(0)
+		}
+	}
+
+	if winner != nil {
+		// Reap remaining sibling legs asynchronously so the winner returns in 0ms while
+		// rescuing any bonus simultaneous win for another queued ticket (or destroying cleanly).
+		remaining := inFlight
+		go func() {
+			defer raceCancel()
+			for i := 0; i < remaining; i++ {
+				res := <-resCh
+				if res.err == nil && res.sess != nil {
+					e.adoptOrDestroyBonusGrabSession(res.sess)
+				}
+			}
+			wg.Wait()
+			e.wakeInFlightWaiters(q, req.Accelerator, true)
+		}()
+		return winner, nil
+	}
+
+	raceCancel()
+	wg.Wait()
+	if transientErr != nil {
+		return nil, transientErr
+	}
+	if fallbackErr != nil {
+		return nil, fallbackErr
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return nil, errors.New("no eligible pooled account available for requested accelerator")
 }

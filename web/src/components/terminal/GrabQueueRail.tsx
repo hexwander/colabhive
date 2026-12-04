@@ -27,6 +27,7 @@ import {
   Radar,
   ShieldCheck,
   Sparkles,
+  Unlock,
   X,
   XCircle,
 } from 'lucide-react';
@@ -143,22 +144,37 @@ function GrabCardLiveTiming({
 // Single Grab Ticket Rail Card (3-Tier Clean Hierarchy + Safe 2-Step Cancel)
 // ============================================================================
 
+function isTicketPinnedSingleColabAccount(tk: GPUGrabTicket): boolean {
+  if (!isGrabTicketActive(tk) || tk.provider === 'ssh') return false;
+  const sel = (tk.account_selector || '').trim();
+  if (!sel || sel.toLowerCase() === 'all') return false;
+  const lower = sel.toLowerCase();
+  if (lower.startsWith('group:') || lower.startsWith('tag:') || lower.startsWith('provider:')) {
+    return false;
+  }
+  return true;
+}
+
 interface GrabTicketCardProps {
   ticket: GPUGrabTicket;
   selected: boolean;
   cancelling: boolean;
+  unpinning?: boolean;
   isZh: boolean;
   onSelect: () => void;
   onCancel: () => void;
+  onUnpin?: () => void;
 }
 
 function GrabTicketCard({
   ticket,
   selected,
   cancelling,
+  unpinning = false,
   isZh,
   onSelect,
   onCancel,
+  onUnpin,
 }: GrabTicketCardProps) {
   const [confirmCancel, setConfirmCancel] = useState(false);
   const confirmTimerRef = useRef<number | null>(null);
@@ -309,6 +325,25 @@ function GrabTicketCard({
           </span>
         )}
 
+        {ticket.shared_pool && (
+          <span
+            className="inline-flex items-center gap-0.5 h-[19px] px-1.5 rounded-full text-[10px] font-medium border"
+            style={{
+              backgroundColor: 'var(--emerald-soft)',
+              borderColor: 'var(--emerald-border)',
+              color: 'var(--emerald-text)',
+            }}
+            title={
+              isZh
+                ? '抢到后不锁卡，直接进入公共热池给所有 Agent 0ms 领用'
+                : 'Unlocked shared pool — any Agent can claim in 0ms once grabbed'
+            }
+          >
+            <Unlock className="w-2.5 h-2.5 shrink-0" />
+            <span>{isZh ? '共享池' : 'Shared'}</span>
+          </span>
+        )}
+
         {ticket.strict_gpu && (
           <span
             className="inline-flex items-center gap-0.5 h-[19px] px-1.5 rounded-full text-[10px] font-medium border text-fg-muted bg-surface-2/80"
@@ -318,6 +353,35 @@ function GrabTicketCard({
             <Lock className="w-2.5 h-2.5 shrink-0" />
             <span>{isZh ? '锁卡' : 'Strict'}</span>
           </span>
+        )}
+
+        {isTicketPinnedSingleColabAccount(ticket) && (
+          <button
+            type="button"
+            disabled={unpinning}
+            onClick={(e) => {
+              e.stopPropagation();
+              onUnpin?.();
+            }}
+            className="inline-flex items-center gap-0.5 h-[19px] px-1.5 rounded-full text-[10px] font-medium border cursor-pointer transition-colors hover:opacity-90"
+            style={{
+              backgroundColor: 'var(--amber-soft)',
+              borderColor: 'var(--amber-border)',
+              color: 'var(--amber-text)',
+            }}
+            title={
+              isZh
+                ? `当前仅限单号 ${ticket.account_selector}；点击一键解除锁号，原地改为全池扫卡（保留 ticket_id）`
+                : `Pinned to ${ticket.account_selector}; click to unpin and sweep all healthy accounts in-place`
+            }
+          >
+            {unpinning ? (
+              <Loader2 className="w-2.5 h-2.5 animate-spin shrink-0" />
+            ) : (
+              <Unlock className="w-2.5 h-2.5 shrink-0" />
+            )}
+            <span>{isZh ? '锁单号 · 解锁' : 'Pinned · Unpin'}</span>
+          </button>
         )}
       </div>
 
@@ -625,9 +689,11 @@ interface GrabTicketDeckProps {
   tickets: GPUGrabTicket[];
   selectedTicketId: string | null;
   cancellingId: string | null;
+  unpinningId?: string | null;
   isZh: boolean;
   onSelectTicket: (ticketId: string) => void;
   onCancelTicket: (ticketId: string) => void;
+  onUnpinTicket?: (ticketId: string) => void;
   onExpandList: () => void;
 }
 
@@ -635,9 +701,11 @@ function GrabTicketDeck({
   tickets,
   selectedTicketId,
   cancellingId,
+  unpinningId,
   isZh,
   onSelectTicket,
   onCancelTicket,
+  onUnpinTicket,
   onExpandList,
 }: GrabTicketDeckProps) {
   const [focusedId, setFocusedId] = useState<string | null>(() => {
@@ -852,9 +920,11 @@ function GrabTicketDeck({
             ticket={frontTicket}
             selected={selectedTicketId === frontTicket.id}
             cancelling={cancellingId === frontTicket.id}
+            unpinning={unpinningId === frontTicket.id}
             isZh={isZh}
             onSelect={() => onSelectTicket(frontTicket.id)}
             onCancel={() => onCancelTicket(frontTicket.id)}
+            onUnpin={onUnpinTicket ? () => onUnpinTicket(frontTicket.id) : undefined}
           />
         </div>
       </div>
@@ -953,6 +1023,10 @@ export interface GrabQueueRailProps {
   isZh: boolean;
   onSelectTicket: (ticketId: string) => void;
   onCancelTicket: (ticketId: string) => void;
+  unpinningId?: string | null;
+  unpinningAll?: boolean;
+  onUnpinTicket?: (ticketId: string) => void;
+  onUnpinAllTickets?: () => void;
   onJumpToSession: (sessionId: string) => void;
   onOpenSubmitModal: () => void;
 }
@@ -961,9 +1035,13 @@ export function GrabQueueRail({
   tickets,
   selectedTicketId,
   cancellingId,
+  unpinningId,
+  unpinningAll = false,
   isZh,
   onSelectTicket,
   onCancelTicket,
+  onUnpinTicket,
+  onUnpinAllTickets,
   onJumpToSession,
   onOpenSubmitModal,
 }: GrabQueueRailProps) {
@@ -1022,6 +1100,7 @@ export function GrabQueueRail({
   }
 
   const probingCount = activeTickets.filter((t) => t.status === 'PROBING').length;
+  const pinnedColabCount = activeTickets.filter(isTicketPinnedSingleColabAccount).length;
   const showModeToggle = activeTickets.length >= 2;
 
   return (
@@ -1119,6 +1198,50 @@ export function GrabQueueRail({
         </div>
       )}
 
+      {/* 1-Click Unpin Banner when legacy/pinned Colab tickets are stranded on single accounts */}
+      {pinnedColabCount > 0 && onUnpinAllTickets && (
+        <div className="px-1">
+          <button
+            type="button"
+            disabled={unpinningAll}
+            onClick={onUnpinAllTickets}
+            className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl border text-[10.5px] font-medium cursor-pointer transition-colors hover:opacity-95"
+            style={{
+              backgroundColor: 'var(--amber-soft)',
+              borderColor: 'var(--amber-border)',
+              color: 'var(--amber-text)',
+            }}
+            title={
+              isZh
+                ? '将这些锁死单号的 Colab 排卡单原地改为全池扫卡（保留原 ticket_id 与排队顺位，立刻用上新加账号）'
+                : 'Convert single-account-pinned Colab tickets to full-pool sweep in-place (preserves ticket_id & rank)'
+            }
+          >
+            <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+              {unpinningAll ? (
+                <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+              ) : (
+                <Unlock className="w-3 h-3 shrink-0" />
+              )}
+              <span className="truncate">
+                {isZh
+                  ? `${pinnedColabCount} 张锁死单号`
+                  : `${pinnedColabCount} single-account pinned`}
+              </span>
+            </span>
+            <span className="shrink-0 font-semibold">
+              {unpinningAll
+                ? isZh
+                  ? '解锁中…'
+                  : 'Unpinning…'
+                : isZh
+                  ? '一键全池扫卡'
+                  : 'Unpin all'}
+            </span>
+          </button>
+        </div>
+      )}
+
       {/* Active Grab Cards: Single Card | Stacked Poker Deck | Bounded Compact List */}
       {activeTickets.length === 1 && (
         <div className="ui-stagger">
@@ -1126,9 +1249,11 @@ export function GrabQueueRail({
             ticket={activeTickets[0]}
             selected={selectedTicketId === activeTickets[0].id}
             cancelling={cancellingId === activeTickets[0].id}
+            unpinning={unpinningId === activeTickets[0].id}
             isZh={isZh}
             onSelect={() => onSelectTicket(activeTickets[0].id)}
             onCancel={() => onCancelTicket(activeTickets[0].id)}
+            onUnpin={onUnpinTicket ? () => onUnpinTicket(activeTickets[0].id) : undefined}
           />
         </div>
       )}
@@ -1138,9 +1263,11 @@ export function GrabQueueRail({
           tickets={activeTickets}
           selectedTicketId={selectedTicketId}
           cancellingId={cancellingId}
+          unpinningId={unpinningId}
           isZh={isZh}
           onSelectTicket={onSelectTicket}
           onCancelTicket={onCancelTicket}
+          onUnpinTicket={onUnpinTicket}
           onExpandList={() => updateViewMode('list')}
         />
       )}
@@ -1351,6 +1478,7 @@ export function SubmitGrabModal({
   const [maxWaitMin, setMaxWaitMin] = useState<number>(60);
   const [holdWarmMin, setHoldWarmMin] = useState<number>(20);
   const [strictGpu, setStrictGpu] = useState(true);
+  const [sharedPool, setSharedPool] = useState(true);
   const [priority, setPriority] = useState<'high' | 'normal' | 'low'>('normal');
   const [accountSelector, setAccountSelector] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -1388,6 +1516,7 @@ export function SubmitGrabModal({
           auto_fallback: !strictGpu,
           priority,
           caller_group: 'workbench-ui',
+          shared_pool: sharedPool,
           status: 'QUEUED',
           status_message: `Queued for polite single-flight ${accelerator} acquisition (up to ${maxWaitMin}m)`,
           attempts: 0,
@@ -1416,6 +1545,7 @@ export function SubmitGrabModal({
         account_selector: accountSelector || undefined,
         caller_group: 'workbench-ui',
         caller_name: 'workbench-ui',
+        shared_pool: sharedPool,
       };
       const res = await api.submitGrabTicket(body);
       onSubmitted(res.ticket, Boolean(res.deduplicated));
@@ -1438,8 +1568,8 @@ export function SubmitGrabModal({
       title={isZh ? '新建后台抢卡排队任务' : 'Queue Background GPU Grab'}
       subtitle={
         isZh
-          ? '当 A100 / H100 / G4 暂时缺货或账号满载时，交给后台防风控队列自动礼貌抢卡：等待期间 0 CU 消耗，抢到后自动热池锁定保活。'
-          : 'When scarce GPUs are busy or out of stock, queue a polite anti-ban background grab: 0 CU burned while waiting, auto-warm-locked once acquired.'
+          ? '当 A100 / H100 / G4 暂时缺货或账号满载时，交给后台防风控队列自动礼貌抢卡：等待期间 0 CU 消耗，默认放入共享热池给所有 Agent 随来随用。'
+          : 'When scarce GPUs are busy or out of stock, queue a polite anti-ban background grab: 0 CU while waiting, shared with all Agents in warm pool by default.'
       }
       footer={
         <div className="flex items-center justify-end gap-2">
@@ -1615,6 +1745,82 @@ export function SubmitGrabModal({
                   </option>
                 ))}
             </select>
+          </div>
+
+          <div className="border-t border-line-faint" />
+
+          {/* Post-grab ownership mode: Shared public pool (default) vs Workbench exclusive lock */}
+          <div className="space-y-2">
+            <div className="text-[12px] font-medium text-fg-secondary">
+              {isZh ? '抢到后归属方式' : 'Post-grab ownership'}
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <button
+                type="button"
+                aria-pressed={sharedPool}
+                onClick={() => setSharedPool(true)}
+                className={cn(
+                  'rounded-xl border p-2.5 text-left cursor-pointer transition-all',
+                  sharedPool
+                    ? 'bg-surface-2 shadow-[var(--shadow-card)]'
+                    : 'bg-surface-1/75 border-line-faint hover:bg-surface-2 hover:border-line-strong',
+                )}
+                style={
+                  sharedPool
+                    ? {
+                        borderColor: 'var(--emerald)',
+                        backgroundColor: 'color-mix(in srgb, var(--emerald-soft) 55%, var(--surface-2))',
+                      }
+                    : undefined
+                }
+              >
+                <div className="flex items-center gap-1.5 text-[12px] font-semibold text-fg">
+                  <Unlock
+                    className="w-3.5 h-3.5 shrink-0"
+                    style={{ color: sharedPool ? 'var(--emerald-text)' : undefined }}
+                  />
+                  <span>{isZh ? '共享给所有 Agent（推荐）' : 'Share with all Agents'}</span>
+                </div>
+                <p className="mt-1 text-[11px] leading-relaxed text-fg-secondary">
+                  {isZh
+                    ? '不锁卡，直接进公共热池保活：任意 Agent、终端与应用商店均可 0ms 领用；连排多张仍会各自抢出独立新卡。'
+                    : 'Unlocked in public warm pool for 0ms claim by any Agent, Workbench, or App Store.'}
+                </p>
+              </button>
+
+              <button
+                type="button"
+                aria-pressed={!sharedPool}
+                onClick={() => setSharedPool(false)}
+                className={cn(
+                  'rounded-xl border p-2.5 text-left cursor-pointer transition-all',
+                  !sharedPool
+                    ? 'bg-surface-2 shadow-[var(--shadow-card)]'
+                    : 'bg-surface-1/75 border-line-faint hover:bg-surface-2 hover:border-line-strong',
+                )}
+                style={
+                  !sharedPool
+                    ? {
+                        borderColor: 'var(--sky)',
+                        backgroundColor: 'color-mix(in srgb, var(--sky-soft) 55%, var(--surface-2))',
+                      }
+                    : undefined
+                }
+              >
+                <div className="flex items-center gap-1.5 text-[12px] font-semibold text-fg">
+                  <Lock
+                    className="w-3.5 h-3.5 shrink-0"
+                    style={{ color: !sharedPool ? 'var(--sky-text)' : undefined }}
+                  />
+                  <span>{isZh ? '锁定给工作台自己用' : 'Lock for Workbench only'}</span>
+                </div>
+                <p className="mt-1 text-[11px] leading-relaxed text-fg-secondary">
+                  {isZh
+                    ? '独占锁给 workbench-ui，防止后台 Agent 截胡；适合留给应用商店装 ComfyUI 或大模型专用。'
+                    : 'Exclusively locked to workbench-ui so background Agents cannot claim it.'}
+                </p>
+              </button>
+            </div>
           </div>
 
           <div className="border-t border-line-faint" />

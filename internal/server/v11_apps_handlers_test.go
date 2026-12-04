@@ -86,7 +86,7 @@ func TestV11AppsPlugins256KiBCapPatchIdleTimeoutAndCloud422(t *testing.T) {
 		tpls[0].ID != "llm-chat" || tpls[1].ID != "wangp" || tpls[2].ID != "comfyui" || tpls[3].ID != "unsloth-studio" || tpls[4].ID != "jupyterlab" {
 		t.Fatalf("expected 5 real core templates [llm-chat, wangp, comfyui, unsloth-studio, jupyterlab], got status=%d tpls=%+v", tplResp.StatusCode, tpls)
 	}
-	if !tpls[2].SupportsCustomModelURL || len(tpls[2].ModelOptions) != 4 {
+	if !tpls[2].SupportsCustomModelURL || len(tpls[2].ModelOptions) != 5 {
 		t.Fatalf("expected comfyui with 4 ModelOptions and SupportsCustomModelURL=true, got %+v", tpls[2])
 	}
 

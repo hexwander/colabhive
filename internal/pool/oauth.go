@@ -583,46 +583,85 @@ func (s *Service) fetchGoogleIdentity(
 	return email, name, avatar, scopes
 }
 
+type proxyReportedError struct {
+	err error
+}
+
+func (e *proxyReportedError) Error() string {
+	if e == nil || e.err == nil {
+		return ""
+	}
+	return e.err.Error()
+}
+
+func (e *proxyReportedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+// ProxyFailureAlreadyReported tells downstream runtime failure classifiers that AcquireAccessToken
+// already accounted for this transport failure against the proxy's consecutive-failure streak.
+func (e *proxyReportedError) ProxyFailureAlreadyReported() bool { return true }
+
 // AcquireAccessToken returns a valid, decrypted OAuth2 access token and sticky proxy URL for accountID,
 // proactively refreshing via Google's token endpoint when within 5 minutes of expiry.
 func (s *Service) AcquireAccessToken(ctx context.Context, accountID string) (accessToken string, proxyURL string, err error) {
-	return s.acquireAccessTokenInternal(ctx, accountID, false)
+	tok, pURL, failedProxyID, transportErr, err := s.acquireAccessTokenWithProxyStatus(ctx, accountID, false)
+	if transportErr != nil && failedProxyID != "" {
+		// Run proxy failure tracking / auto-failover strictly OUTSIDE accountMutex to avoid lock cycles.
+		if ev := s.ReportProxyFailure(ctx, accountID, failedProxyID, transportErr.Error()); ev != nil && ev.Switched {
+			// Immediately retry token refresh ONCE over the newly assigned healthy backup proxy!
+			tok2, pURL2, _, _, err2 := s.acquireAccessTokenWithProxyStatus(ctx, accountID, false)
+			if err2 == nil {
+				return tok2, pURL2, nil
+			}
+			return tok2, pURL2, &proxyReportedError{err: err2}
+		}
+		if err != nil {
+			return tok, pURL, &proxyReportedError{err: err}
+		}
+	}
+	return tok, pURL, err
 }
 
 // AcquireAccessTokenForTeardown acquires an access token specifically to unassign live Colab VMs
 // during contributor revocation or account deletion before stored OAuth tokens are wiped.
 func (s *Service) AcquireAccessTokenForTeardown(ctx context.Context, accountID string) (accessToken string, proxyURL string, err error) {
-	return s.acquireAccessTokenInternal(ctx, accountID, true)
+	tok, pURL, _, _, err := s.acquireAccessTokenWithProxyStatus(ctx, accountID, true)
+	return tok, pURL, err
 }
 
-func (s *Service) acquireAccessTokenInternal(
+func (s *Service) acquireAccessTokenWithProxyStatus(
 	ctx context.Context,
 	accountID string,
 	allowRevokedTeardown bool,
-) (accessToken string, proxyURL string, err error) {
+) (accessToken string, proxyURL string, failedProxyID string, transportErr error, err error) {
 	mu := s.accountMutex(accountID)
 	mu.Lock()
 	defer mu.Unlock()
 
 	acc, err := s.st.GetAccount(ctx, accountID)
 	if err != nil {
-		return "", "", err
+		return "", "", "", nil, err
 	}
 	if acc.Health == models.HealthRevokedByUser && !allowRevokedTeardown {
-		return "", "", errors.New("pool: account contribution has been revoked")
+		return "", "", "", nil, errors.New("pool: account contribution has been revoked")
 	}
 	if acc.EffectiveProvider() != models.ProviderColab {
-		return "", "", fmt.Errorf("pool: account %s uses provider %s (skip Google Colab OAuth)", acc.ID, acc.EffectiveProvider())
+		return "", "", "", nil, fmt.Errorf("pool: account %s uses provider %s (skip Google Colab OAuth)", acc.ID, acc.EffectiveProvider())
 	}
 
 	proxyURL = s.resolveAccountProxyURL(ctx, acc)
+	boundProxyID := strings.TrimSpace(acc.ProxyID)
 	now := s.now()
 
 	// Return cached access token if valid for more than 5 minutes.
 	if acc.EncryptedAccessToken != "" && acc.TokenExpiresAt != nil && acc.TokenExpiresAt.Sub(now) > tokenRefreshMargin {
 		tok, dErr := s.cipher.DecryptString(acc.EncryptedAccessToken)
 		if dErr == nil && tok != "" {
-			return tok, proxyURL, nil
+			return tok, proxyURL, "", nil, nil
 		}
 	}
 
@@ -631,15 +670,15 @@ func (s *Service) acquireAccessTokenInternal(
 		if acc.EncryptedAccessToken != "" && (acc.TokenExpiresAt == nil || now.Before(*acc.TokenExpiresAt)) {
 			tok, dErr := s.cipher.DecryptString(acc.EncryptedAccessToken)
 			if dErr == nil && tok != "" {
-				return tok, proxyURL, nil
+				return tok, proxyURL, "", nil, nil
 			}
 		}
-		return "", proxyURL, errors.New("pool: account has no refresh token stored; re-authentication required")
+		return "", proxyURL, "", nil, errors.New("pool: account has no refresh token stored; re-authentication required")
 	}
 
 	refreshToken, err := s.cipher.DecryptString(acc.EncryptedRefreshToken)
 	if err != nil {
-		return "", proxyURL, fmt.Errorf("pool: decrypt refresh token: %w", err)
+		return "", proxyURL, "", nil, fmt.Errorf("pool: decrypt refresh token: %w", err)
 	}
 
 	clientID := acc.OAuthClientID
@@ -654,7 +693,7 @@ func (s *Service) acquireAccessTokenInternal(
 		acc.Health = models.HealthProxyError
 		acc.HealthReason = err.Error()
 		_ = s.st.SaveAccount(ctx, acc)
-		return "", proxyURL, err
+		return "", proxyURL, boundProxyID, err, err
 	}
 
 	form := url.Values{}
@@ -665,16 +704,20 @@ func (s *Service) acquireAccessTokenInternal(
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.GoogleTokenURI, strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", proxyURL, err
+		return "", proxyURL, "", nil, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return "", proxyURL, fmt.Errorf("pool: refresh token request failed: %w", err)
+		wrapErr := fmt.Errorf("pool: refresh token request failed: %w", err)
+		return "", proxyURL, boundProxyID, wrapErr, wrapErr
 	}
 	defer resp.Body.Close()
+	if boundProxyID != "" {
+		s.ReportProxySuccess(boundProxyID)
+	}
 
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 65536))
 	var tok googleTokenResponse
@@ -691,16 +734,16 @@ func (s *Service) acquireAccessTokenInternal(
 			}
 			_ = s.st.SaveAccount(ctx, acc)
 			s.publish(models.WSEventAccountUpdated, acc)
-			return "", proxyURL, fmt.Errorf("pool: %s", acc.HealthReason)
+			return "", proxyURL, "", nil, fmt.Errorf("pool: %s", acc.HealthReason)
 		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || tok.AccessToken == "" {
-		return "", proxyURL, fmt.Errorf("pool: token refresh HTTP %d (%s)", resp.StatusCode, tok.Error)
+		return "", proxyURL, "", nil, fmt.Errorf("pool: token refresh HTTP %d (%s)", resp.StatusCode, tok.Error)
 	}
 
 	encAccess, err := s.cipher.EncryptString(tok.AccessToken)
 	if err != nil {
-		return "", proxyURL, err
+		return "", proxyURL, "", nil, err
 	}
 	acc.EncryptedAccessToken = encAccess
 	refreshToSeal := refreshToken
@@ -710,7 +753,7 @@ func (s *Service) acquireAccessTokenInternal(
 	if refreshToSeal != "" {
 		encRef, rErr := s.cipher.EncryptString(refreshToSeal)
 		if rErr != nil {
-			return "", proxyURL, rErr
+			return "", proxyURL, "", nil, rErr
 		}
 		acc.EncryptedRefreshToken = encRef
 	}
@@ -725,7 +768,7 @@ func (s *Service) acquireAccessTokenInternal(
 		acc.HealthReason = ""
 	}
 	if err := s.st.SaveAccount(ctx, acc); err != nil {
-		return "", proxyURL, err
+		return "", proxyURL, "", nil, err
 	}
-	return tok.AccessToken, proxyURL, nil
+	return tok.AccessToken, proxyURL, "", nil, nil
 }

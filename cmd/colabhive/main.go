@@ -43,7 +43,7 @@ import (
 const maxStdioBridgeBytes = 64 << 20 // 64 MiB max JSON-RPC line / HTTP bridge response
 
 var (
-	version   = "1.2.0"
+	version   = "1.3.0"
 	commit    = "dev"
 	buildDate = "unknown"
 )

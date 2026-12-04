@@ -179,6 +179,24 @@ var curatedCatalog = []models.LLMModelSpec{
 		HuggingFaceRepo: "huihui-ai/Huihui-DeepSeek-V4-Flash-abliterated-ds4-GGUF",
 		Tags:            []string{"uncensored", "deepseek-v4", "96gb-g4", "flagship"},
 	},
+	{
+		ID:              "minimax-m2.7-heretic",
+		DisplayName:     "MiniMax-M2.7 Heretic Abliterated · 229B MoE (10B Active · IQ4_XS)",
+		DisplayNameZh:   "MiniMax-M2.7 Heretic 无审查旗舰 · 229B MoE (10B 激活 · IQ4_XS)",
+		ProviderFamily:  "MiniMax",
+		Summary:         "Community Heretic ARA abliterated MiniMax-M2.7 229B sparse MoE (only 10B active params, 200K context, IQ4_XS quant avoiding Q4_K NaN overflow) — blazing coding, agentic tool-use & unfiltered writing on 96GB G4 / High-RAM.",
+		SummaryZh:       "2026 最火开源编码与 Agent 旗舰 MiniMax-M2.7 Heretic 无审查版（229B MoE 仅激活 10B、200K 上下文，采用 IQ4_XS 高稳量化规避溢出），适合 96GB G4 + 高内存干重活。",
+		ParameterSize:   "229B-MoE",
+		Quantization:    "IQ4_XS",
+		ContextLength:   131072,
+		MinVRAMGB:       96,
+		RecommendedGPU:  models.AcceleratorG4,
+		FreeTierReady:   false,
+		DefaultEngine:   models.LLMEngineOllama,
+		OllamaTag:       "hf.co/Youssofal/MiniMax-M2.7-Abliterated-Heretic-GGUF:IQ4_XS",
+		HuggingFaceRepo: "Youssofal/MiniMax-M2.7-Abliterated-Heretic-GGUF",
+		Tags:            []string{"uncensored", "minimax-m2.7", "heretic", "96gb-g4", "coding"},
+	},
 }
 
 // DefaultCatalog returns a defensive copy of the 8 curated Nov 2026 uncensored open-weight LLM specs.
@@ -642,6 +660,8 @@ func EstimatedModelBytes(spec models.LLMModelSpec) int64 {
 		return 50220000000
 	case "deepseek-v4.1-flash-uncensored":
 		return 80760000000
+	case "minimax-m2.7-heretic":
+		return 118000000000
 	default:
 		if spec.MinVRAMGB > 0 {
 			return int64(spec.MinVRAMGB) * gb * 8 / 10

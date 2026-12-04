@@ -21,7 +21,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/hexwander/colabhive/releases/latest"><img src="https://img.shields.io/badge/release-v1.2.0-F59E0B?style=flat-square" alt="v1.2.0" /></a>
+  <a href="https://github.com/hexwander/colabhive/releases/latest"><img src="https://img.shields.io/badge/release-v1.3.0-F59E0B?style=flat-square" alt="v1.3.0" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-10B981?style=flat-square" alt="Apache-2.0" /></a>
   <a href="./go.mod"><img src="https://img.shields.io/badge/Go-1.26_单文件运行-0284C7?style=flat-square" alt="Go 1.26" /></a>
   <a href="#原生桌面与系统托盘"><img src="https://img.shields.io/badge/Desktop-Windows_托盘_%2B_macOS_菜单栏-18181B?style=flat-square" alt="Desktop" /></a>

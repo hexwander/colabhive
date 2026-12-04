@@ -70,16 +70,29 @@ func argStrictOptionalStr(args map[string]any, key string) (string, error) {
 	return strings.TrimSpace(s), nil
 }
 
+func isSingleColabAccountArg(sel string) bool {
+	trimmed := strings.TrimSpace(sel)
+	if trimmed == "" || strings.EqualFold(trimmed, "all") {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "group:") || strings.HasPrefix(lower, "tag:") || strings.HasPrefix(lower, "provider:") {
+		return false
+	}
+	return true
+}
+
 func (s *Server) registerGrabQueueTools() {
 	s.registerTool(ToolDefinition{
 		Name: "colab_grab_gpu",
 		Description: "Enqueue a centralized, anti-ban background GPU reservation ticket (recommended whenever A100/G4/H100 faces Google 503 shortages — NEVER busy-loop create_runtime!). " +
-			"Single-flight poller avoids hammering Google, deduplicates repeat calls for the same request fingerprint, claims same-API-key warm-pool GPUs when released, and holds acquired Colab flagship GPUs in Warm Pool until you claim them.",
+			"Single-flight sliding-window poller sweeps ALL healthy & newly added accounts in parallel without hammering Google, claims same-API-key warm-pool GPUs in 0ms when released, and holds acquired Colab flagship GPUs in Warm Pool until you claim them. " +
+			"To enqueue multiple parallel GPUs from the same session, pass distinct `name` / `lease_holder` (or `idempotency_key`) and OMIT `account` — NEVER pin individual Colab emails as a workaround.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"gpu":                     map[string]any{"type": "string", "enum": allowedAcceleratorSchemaEnum(), "default": "A100"},
-				"name":                    map[string]any{"type": "string", "description": "Optional friendly session name once acquired."},
+				"name":                    map[string]any{"type": "string", "description": "Optional friendly session name once acquired (use distinct names/lease_holders to queue multiple parallel GPUs from one session)."},
 				"high_mem":                map[string]any{"type": "boolean", "default": true},
 				"strict_gpu":              map[string]any{"type": "boolean", "description": "Defaults true for G4/H100/A100 so slower GPUs are never silently substituted."},
 				"auto_fallback":           map[string]any{"type": "boolean", "default": false},
@@ -92,10 +105,11 @@ func (s *Server) registerGrabQueueTools() {
 				"max_price_usd_hr":        map[string]any{"type": "number"},
 				"allow_external_fallback": map[string]any{"type": "boolean", "default": false, "description": "Allow bursting to connected SSH GPU hosts when Colab has no slots."},
 				"strategy":                map[string]any{"type": "string", "default": "waste-zero"},
-				"account":                 map[string]any{"type": "string", "description": "Optional account selector. Prefer OMITTING this so ColabHive routes across all free/healthy accounts automatically!"},
+				"account":                 map[string]any{"type": "string", "description": "Optional account selector. STRONGLY PREFER OMITTING this on Colab so ColabHive sweeps all healthy & newly added accounts in parallel! On Colab, passing a single email defaults to soft preference (probed first, auto-spills over to the full pool when busy/cooling) unless strict_account=true."},
+				"strict_account":          map[string]any{"type": "boolean", "default": false, "description": "Only when true (or provider='ssh') hard-locks the grab exclusively to `account` without spilling over to other healthy accounts. Leave false (default) for Colab."},
 				"priority":                map[string]any{"type": "string", "enum": []string{"high", "normal", "low"}, "default": "normal", "description": "Queue priority tier (high > normal > low)."},
 				"caller_group":            map[string]any{"type": "string", "description": "Optional fleet/group tag (e.g. 'antigravity', 'orca') for Fair-Share round-robin scheduling."},
-				"lease_holder":            map[string]any{"type": "string", "description": "Exclusive lock owner tag (auto-derived if omitted) preventing other agents from colliding on your GPU."},
+				"lease_holder":            map[string]any{"type": "string", "description": "Exclusive lock owner tag (auto-derived if omitted; use distinct lease_holder per worker when queuing multiple parallel GPUs from one session)."},
 				"lease_task":              map[string]any{"type": "string", "description": "Short description of your task shown in ColabHive UI while locked."},
 				"lease_ttl_min":           map[string]any{"type": "integer", "default": 30, "description": "Exclusive lease TTL in minutes (5..180, auto-renewed on every colab_exec)."},
 				"idempotency_key":         map[string]any{"type": "string", "description": "Optional key to deduplicate repeat grab requests."},
@@ -339,9 +353,13 @@ func buildGrabTicketBanner(t *models.GPUGrabTicket, deduplicated bool) string {
 		if deduplicated {
 			prefix = "♻️ EXISTING GPU GRAB TICKET RETURNED (DEDUPLICATED)"
 		}
+		softNote := ""
+		if strings.TrimSpace(t.PreferredAccount) != "" && strings.TrimSpace(t.AccountSelector) == "" {
+			softNote = fmt.Sprintf(" [soft preference: %s -> auto-spilling across full pool including new accounts]", t.PreferredAccount)
+		}
 		return fmt.Sprintf(
-			"%s: ticket=%s for %s (queue_pos=%d, attempts=%d, next_probe_in=%ds). Do NOT busy-loop create_runtime; call colab_grab_status(ticket_id=%q, wait_sec=45) or check again after ~%ds.",
-			prefix, t.ID, t.Accelerator, t.QueuePosition, t.Attempts, t.NextProbeInSec, t.ID, t.RecommendedPollAfterSec,
+			"%s: ticket=%s for %s (queue_pos=%d, attempts=%d, next_probe_in=%ds)%s. Do NOT busy-loop create_runtime; call colab_grab_status(ticket_id=%q, wait_sec=45) or check again after ~%ds.",
+			prefix, t.ID, t.Accelerator, t.QueuePosition, t.Attempts, t.NextProbeInSec, softNote, t.ID, t.RecommendedPollAfterSec,
 		)
 	case models.GrabTicketCancelled:
 		if strings.TrimSpace(t.StatusMessage) != "" {
@@ -412,6 +430,20 @@ func (s *Server) toolGrabGPU(ctx context.Context, cctx callContext, args map[str
 		return nil, traceSummary{reqGPU: reqGPU}, err
 	}
 
+	strictAccount := argBool(args, "strict_account", false)
+	rawAccount := strings.TrimSpace(cctx.effectiveAccount(argStr(args, "account")))
+	accountSelector := rawAccount
+	preferredAccount := ""
+	softPreferred := false
+	if rawAccount != "" && normProv != models.ProviderSSH && isSingleColabAccountArg(rawAccount) && !strictAccount {
+		// On Colab, treat an explicit single-account selector as a soft preference by default so
+		// Agents never strand themselves on one cooling/503 account while other healthy or newly
+		// added Ultra accounts sit idle. Set strict_account=true only when hard-pinning is required.
+		preferredAccount = rawAccount
+		accountSelector = ""
+		softPreferred = true
+	}
+
 	grabReq := models.GPUGrabRequest{
 		Name:                  firstStr(argStr(args, "name"), argStr(args, "session")),
 		Accelerator:           reqGPU,
@@ -419,7 +451,9 @@ func (s *Server) toolGrabGPU(ctx context.Context, cctx callContext, args map[str
 		StrictGPU:             strictGPU,
 		AutoFallback:          autoFallback,
 		Strategy:              cctx.effectiveStrategy(argStr(args, "strategy")),
-		AccountSelector:       cctx.effectiveAccount(argStr(args, "account")),
+		AccountSelector:       accountSelector,
+		PreferredAccount:      preferredAccount,
+		StrictAccount:         strictAccount || (accountSelector != "" && normProv == models.ProviderSSH),
 		AllowedGroups:         cctx.allowedGroups(),
 		Provider:              normProv,
 		GPUCount:              gpuCount,
@@ -454,6 +488,13 @@ func (s *Server) toolGrabGPU(ctx context.Context, cctx callContext, args map[str
 		"ticket":        ticket,
 		"deduplicated":  deduplicated,
 		"handoff_scope": "same_api_key",
+	}
+	if softPreferred {
+		payload["account_pin_mode"] = "soft_preference"
+		payload["account_routing_note"] = fmt.Sprintf(
+			"Colab account %q is treated as a soft preference (probed first when ready, automatically spilling over to all other healthy & newly added accounts). Omit 'account' for parallel workers (use distinct 'name'/'lease_holder' instead), or set strict_account=true only when hard-pinning is truly required.",
+			rawAccount,
+		)
 	}
 	if ticket.Status == models.GrabTicketReady {
 		payload["session_id"] = ticket.SessionID

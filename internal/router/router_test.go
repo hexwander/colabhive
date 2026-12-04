@@ -1205,3 +1205,49 @@ func TestStrategyFreeFirstThreeTierRoutingOrder(t *testing.T) {
 		t.Fatalf("expected ErrNoEligibleAccount for unknown provider selector, got %v", err)
 	}
 }
+
+func TestRouterAllowsExpiredProxyErrorCooldownRecovery(t *testing.T) {
+	ctx := context.Background()
+	st := newMemStore()
+	svc := NewServiceWithDirs(st, nil, &memHub{}, t.TempDir(), "", "", "linux")
+	now := time.Now().UTC()
+	future := now.Add(20 * time.Second)
+	past := now.Add(-2 * time.Second)
+
+	acc := &models.Account{
+		ID:               "acc_proxy_blip",
+		Email:            "proxyblip@lab.dev",
+		Provider:         models.ProviderColab,
+		SubscriptionTier: models.TierAIUltra,
+		Enabled:          true,
+		Health:           models.HealthProxyError,
+		CooldownUntil:    &future,
+		PaidCUBalance:    500,
+		SchedulableCU:    500,
+		MaxConcurrentVMs: 5,
+	}
+	_ = st.SaveAccount(ctx, acc)
+
+	if _, _, err := svc.SelectAccountAndTier(ctx, models.SessionAllocRequest{
+		Accelerator: models.AcceleratorA100,
+	}); !errors.Is(err, ErrNoEligibleAccount) {
+		t.Fatalf("expected cooling HealthProxyError account to be skipped, got err=%v", err)
+	}
+
+	acc.CooldownUntil = &past
+	_ = st.SaveAccount(ctx, acc)
+	got, _, err := svc.SelectAccountAndTier(ctx, models.SessionAllocRequest{
+		Accelerator: models.AcceleratorA100,
+	})
+	if err != nil || got == nil || got.ID != acc.ID {
+		t.Fatalf("expected expired HealthProxyError cooldown to become schedulable for confirmation probe, got acc=%+v err=%v", got, err)
+	}
+
+	acc.CooldownUntil = nil
+	_ = st.SaveAccount(ctx, acc)
+	if _, _, err := svc.SelectAccountAndTier(ctx, models.SessionAllocRequest{
+		Accelerator: models.AcceleratorA100,
+	}); !errors.Is(err, ErrNoEligibleAccount) {
+		t.Fatalf("expected permanent HealthProxyError (nil CooldownUntil) to remain blocked, got err=%v", err)
+	}
+}

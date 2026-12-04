@@ -79,10 +79,19 @@ func (e *Engine) SyncRemoteAssignments(ctx context.Context) (*models.SessionSync
 	adoptedCount := 0
 	anyStateChanged := false
 
-	for _, acc := range accounts {
+	// Rotate the starting offset across ticks (and bound each account's fetch budget) so slow proxies
+	// at the front of the list can NEVER repeatedly starve tail accounts inside the 15s sync window.
+	nAcc := len(accounts)
+	startIdx := 0
+	if nAcc > 0 {
+		startIdx = e.syncCursor % nAcc
+	}
+	for i := 0; i < nAcc; i++ {
 		if ctx.Err() != nil {
 			break
 		}
+		acc := accounts[(startIdx+i)%nAcc]
+		e.syncCursor = (startIdx + i + 1) % nAcc
 		if acc == nil || !acc.Enabled || acc.Health == models.HealthRevokedByUser {
 			continue
 		}
@@ -96,23 +105,33 @@ func (e *Engine) SyncRemoteAssignments(ctx context.Context) (*models.SessionSync
 			continue
 		}
 
-		accessTok, proxyURL, cErr := e.acquireCredentials(ctx, acc)
+		accCtx, accCancel := context.WithTimeout(ctx, 6*time.Second)
+		accessTok, proxyURL, cErr := e.acquireCredentials(accCtx, acc)
 		if cErr != nil || strings.TrimSpace(accessTok) == "" {
+			accCancel()
 			continue
 		}
 		httpClient, _, dErr := e.buildClientAndDialer(proxyURL)
 		if dErr != nil {
+			accCancel()
 			continue
+		}
+		dataClient := httpClient
+		if dataProxyURL := e.resolveDataPlaneProxyURL(accCtx, proxyURL); dataProxyURL != proxyURL {
+			if dc, _, dcErr := e.buildClientAndDialer(dataProxyURL); dcErr == nil && dc != nil {
+				dataClient = dc
+			}
 		}
 
 		syncFetchStartedAt := time.Now().UTC()
-		remoteList, fErr := e.fetchAccountAssignments(ctx, httpClient, accessTok)
+		remoteList, fErr := e.fetchAccountAssignments(accCtx, httpClient, accessTok)
+		accCancel()
 		if fErr != nil {
 			// Do not disturb existing sessions if upstream assignments poll failed transiently.
 			continue
 		}
 
-		adoptedForAcc, changedForAcc := e.reconcileAccountAssignments(ctx, acc, httpClient, remoteList, syncFetchStartedAt)
+		adoptedForAcc, changedForAcc := e.reconcileAccountAssignments(ctx, acc, dataClient, remoteList, syncFetchStartedAt)
 		adoptedCount += adoptedForAcc
 		if changedForAcc || adoptedForAcc > 0 {
 			anyStateChanged = true
@@ -259,13 +278,55 @@ func (e *Engine) reconcileAccountAssignments(
 		return 0, false
 	}
 
+	now := time.Now().UTC()
+	// Prefer ColabHive-managed sessions (!AdoptedExternal) when indexing active sessions by endpoint,
+	// and self-heal any ghost AdoptedExternal duplicate pointing at the exact same live Colab VM
+	// without unassigning the underlying cloud runtime.
 	activeByEndpoint := make(map[string]*models.RuntimeSession)
+	var duplicateAdopted []*models.RuntimeSession
 	for _, s := range allSessions {
-		if s == nil || s.Status == models.SessionStopped || s.Status == models.SessionLost {
+		if s == nil || s.Status == models.SessionStopped || s.Status == models.SessionLost || s.Endpoint == "" {
 			continue
 		}
-		if s.Endpoint != "" {
+		prev, exists := activeByEndpoint[s.Endpoint]
+		if !exists {
 			activeByEndpoint[s.Endpoint] = s
+			continue
+		}
+		if prev.AdoptedExternal && !s.AdoptedExternal {
+			duplicateAdopted = append(duplicateAdopted, prev)
+			activeByEndpoint[s.Endpoint] = s
+		} else if !prev.AdoptedExternal && s.AdoptedExternal {
+			duplicateAdopted = append(duplicateAdopted, s)
+		} else if s.CreatedAt.After(prev.CreatedAt) {
+			activeByEndpoint[s.Endpoint] = s
+		}
+	}
+	for _, ghost := range duplicateAdopted {
+		owner := activeByEndpoint[ghost.Endpoint]
+		if owner == nil || owner.ID == ghost.ID {
+			continue
+		}
+		dedupNow := now
+		retired := false
+		updatedGhost, _ := e.mutateSessionState(ctx, ghost, false, func(cur *models.RuntimeSession) bool {
+			if !cur.AdoptedExternal || cur.Status == models.SessionStopped || cur.Status == models.SessionLost {
+				return false
+			}
+			cur.Status = models.SessionStopped
+			cur.TerminationReason = models.TerminationUserStopped
+			cur.StatusMessage = fmt.Sprintf("Deduplicated against managed ColabHive session %s", owner.ID)
+			cur.StoppedAt = &dedupNow
+			cur.UpdatedAt = dedupNow
+			retired = true
+			return true
+		})
+		if retired {
+			e.deleteMemState(ghost.ID)
+			if updatedGhost != nil {
+				e.publishEvent(models.WSEventSessionUpdated, updatedGhost)
+			}
+			stateChanged = true
 		}
 	}
 
@@ -280,14 +341,14 @@ func (e *Engine) reconcileAccountAssignments(
 		}
 	}
 
-	now := time.Now().UTC()
 	seenEndpoints := make(map[string]bool, len(assignments))
 
 	for _, a := range assignments {
 		seenEndpoints[a.Endpoint] = true
 		sess, exists := activeByEndpoint[a.Endpoint]
-		if !exists && e.isEndpointInFlight(acc.ID, a.Endpoint) {
-			// Skip endpoints currently being bootstrapped by provisionOnAccount!
+		if !exists && (e.isEndpointInFlight(acc.ID, a.Endpoint) || e.hasInFlightProvision(acc.ID)) {
+			// Skip endpoints currently being allocated or bootstrapped by provisionOnAccount so
+			// SyncRemoteAssignments never creates a ghost AdoptedExternal duplicate of an in-flight VM!
 			continue
 		}
 
@@ -367,14 +428,19 @@ func (e *Engine) reconcileAccountAssignments(
 				if len(probeCopy.RecentLogs) > 0 {
 					cur.RecentLogs = probeCopy.RecentLogs
 				}
-				if cur.Status != models.SessionZombieAlert && cur.Status != models.SessionDraining {
-					// Do not downgrade an active managed ExecuteCode call that just entered BUSY!
+				if (cur.Status == models.SessionIdle || cur.Status == models.SessionBusy) &&
+					(probeCopy.Status == models.SessionIdle || probeCopy.Status == models.SessionBusy) {
+					// Only apply live IDLE/BUSY activity updates — NEVER replay a stale DRAINING or
+					// terminal lifecycle status from probeCopy onto a freshly parked/re-leased VM, and
+					// do not downgrade an active managed ExecuteCode call that just entered BUSY!
 					if !(cur.Status == models.SessionBusy && !cur.AdoptedExternal && (e.sessionHasActiveExecutions(cur.ID) || updatedNow.Sub(cur.UpdatedAt) < 10*time.Second)) {
 						cur.Status = probeCopy.Status
 					}
 				}
-				cur.KeepaliveHealthy = true
-				cur.LastKeepaliveAt = &now
+				if cur.LastKeepaliveAt == nil {
+					cur.KeepaliveHealthy = true
+					cur.LastKeepaliveAt = &now
+				}
 				cur.UptimeSec = computeUptimeSec(cur)
 				cur.UpdatedAt = updatedNow
 				return true
@@ -453,8 +519,13 @@ func (e *Engine) reconcileAccountAssignments(
 		if e.isDemoSession(acc, s) || s.Endpoint == "" || seenEndpoints[s.Endpoint] {
 			continue
 		}
-		// Skip endpoints currently in-flight OR sessions saved after our `/tun/m/assignments` snapshot started!
-		if e.isEndpointInFlight(acc.ID, s.Endpoint) || (!syncFetchStartedAt.IsZero() && !s.CreatedAt.Before(syncFetchStartedAt)) {
+		// Skip endpoints currently in-flight OR sessions committed after our `/tun/m/assignments` snapshot started!
+		// Note: `CreatedAt` is recorded at Step 1 start while `Timeline[0].CompletedAt` reflects actual commit time.
+		commitAt := s.CreatedAt
+		if len(s.Timeline) > 0 && s.Timeline[0].CompletedAt != nil && s.Timeline[0].CompletedAt.After(commitAt) {
+			commitAt = *s.Timeline[0].CompletedAt
+		}
+		if e.isEndpointInFlight(acc.ID, s.Endpoint) || (!syncFetchStartedAt.IsZero() && !commitAt.Before(syncFetchStartedAt)) {
 			continue
 		}
 

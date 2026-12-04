@@ -27,6 +27,7 @@ type RouterPolicy struct {
 	ResourcePollIntervalSec int               `json:"resource_poll_interval_sec"`
 	WarmPoolScarceGPUs      bool              `json:"warm_pool_scarce_gpus"`
 	WarmPoolTTLMin          int               `json:"warm_pool_ttl_min,omitempty"`
+	ProxyGrabOnly           bool              `json:"proxy_grab_only"` // Route only control-plane/grab calls via proxy; use fast direct link for *.prod.r.colab.dev runtime data plane
 	UpdatedAt               time.Time         `json:"updated_at"`
 }
 
@@ -44,6 +45,7 @@ func DefaultRouterPolicy() RouterPolicy {
 		ResourcePollIntervalSec: 10,
 		WarmPoolScarceGPUs:      true,
 		WarmPoolTTLMin:          20,
+		ProxyGrabOnly:           true,
 		UpdatedAt:               time.Now().UTC(),
 	}
 }
@@ -206,9 +208,29 @@ const (
 	WSEventExperimentUpdated WSEventType = "experiment_updated"
 	WSEventTraceEvent        WSEventType = "trace_event"
 	WSEventGuardrailPreempt  WSEventType = "guardrail_preempt"
+	WSEventProxyFailover     WSEventType = "proxy_failover"
 	WSEventZombieAlert       WSEventType = "zombie_alert"
 	WSEventHeartbeat         WSEventType = "heartbeat"
 )
+
+// ProxyFailoverEvent is broadcast when a bound proxy fails consecutively at runtime,
+// gets automatically marked unhealthy, and its account is switched to a healthy backup proxy
+// (or flagged when no healthy spare proxy remains).
+type ProxyFailoverEvent struct {
+	AccountID         string    `json:"account_id"`
+	AccountEmail      string    `json:"account_email"`
+	FailedProxyID     string    `json:"failed_proxy_id"`
+	FailedProxyName   string    `json:"failed_proxy_name"`
+	FailedProxyMasked string    `json:"failed_proxy_masked,omitempty"`
+	NewProxyID        string    `json:"new_proxy_id,omitempty"`
+	NewProxyName      string    `json:"new_proxy_name,omitempty"`
+	NewProxyRegion    string    `json:"new_proxy_region,omitempty"`
+	NewProxyMasked    string    `json:"new_proxy_masked,omitempty"`
+	Switched          bool      `json:"switched"`
+	ConsecutiveFails  int       `json:"consecutive_fails"`
+	Reason            string    `json:"reason,omitempty"`
+	Timestamp         time.Time `json:"timestamp"`
+}
 
 // SessionStreamChunk streams live stdout/stderr/system lines for `/exp` WebSocket terminals.
 type SessionStreamChunk struct {

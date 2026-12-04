@@ -4,6 +4,27 @@ All notable changes to **ColabHive** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-04
+
+### Added
+- **Sliding-Window Grab Queue v2 & In-Place Unpin (`internal/runtime/grab_queue.go`, `internal/mcp/grab_lifetime_v12.go`, `GrabQueueRail.tsx`)**:
+  - Proxy-interleaved sliding-window multi-account sweeping with adaptive 429/503 backoff, per-GPU-tier concurrency budgeting, zero-collision in-flight pre-dispatch gating, and instant cross-GPU wakeup.
+  - Soft Colab `preferred_account` (`strict_account=false` by default in MCP) with automatic full-pool spillover, worker-aware dedup (`name` + `lease_holder`), SQLite grab-queue persistence, shared unlocked warm-pool default for manual grabs, and in-place unpin API (`POST /api/v1/grab-queue/{id}/unpin`, `/unpin-all`) + 1-click **Unpin All** in Workbench.
+- **Proxy Pool Automation & Self-Healing Failover (`internal/proxy`, `internal/pool/proxy_failover.go`, `SettingsPage.tsx`)**:
+  - Bulk Webshare `.txt` drag-and-drop import (SOCKS5 default), batch real Colab `/tun/m/assignments` probing, regional auto-assign, grab-only proxy mode, and automatic disable + failover to idle healthy spares with live toast alerts.
+- **App Store Operations API & New Model Presets (`internal/appstore`, `internal/llmgw`)**:
+  - Unified async Operations API (`POST/GET/PATCH /api/v1/operations`), in-ComfyUI direct cloud GPU downloader bridge, FLUX.2 recipe, MiniMax H3 INT8 ConvRot 5-piece preset, and MiniMax-M2.7 Heretic LLM catalog support.
+
+### Fixed & Improved
+- **Long-Running GPU Keepalive & Transient Error Immunity (`internal/runtime/watchdog.go`, `jupyter.go`)**:
+  - Aligned TFE `/tun/m/<endpoint>/keep-alive/` and added a 3-minute silent Jupyter kernel `pass` heartbeat covering both warm-pool standby GPUs and `BUSY` detached `nohup` training workloads (with automatic 1h runtime proxy token refresh) without mutating `LastExecutionAt`.
+  - Prevented transient OAuth/proxy `EOF` and upstream 5xx blips from marking healthy live GPUs `LOST` via single short retry and upstream assignment verification.
+- **Scarce GPU Protection & Warm-Pool Handoff (`internal/runtime/warm_pool.go`, `lease.go`, `internal/mcp`)**:
+  - Shielded healthy scarce Colab GPUs (`G4`/`H100`/`A100`) from destructive MCP `force_destroy` and duplicate stops; added startup reap grace, 8s active warm-pool queue handoff, TTL extension while compatible tickets probe, and per-account fair-queue matching so other-account pinned tickets never deadlock open warm cards.
+  - Fixed `warmPoolMu` self-deadlock on release handoff, `lease_holder` self-lockout across auto-suffixed MCP HTTP clients, ghost-sync dedup, and raised peak-hour `GrabAssignTimeout` (`25s` direct / `30s` proxied).
+- **Observatory & Topology Signal-to-Noise (`ObservatoryPage.tsx`, `AppShell.tsx`, `RouterTopologyGraph.tsx`)**:
+  - Excluded non-scheduling accounts from Observatory cards, top/sidebar pool rings, quota alerts, and live routing topology so dashboards reflect active schedulable capacity only.
+
 ## [1.2.0] - 2026-11-28
 
 ### Added
@@ -66,6 +87,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Zero-Drive External Contributor Portal (`/contribute/:code`)**: Least-privilege `colaboratory`-only OAuth scope, WebSocket Drive-mount firewall, personal `min_reserve_cu` floor, and 1-click self-service revocation receipts.
 - **Native Windows Desktop & System Tray App (`colabhive-desktop.exe`)** + **macOS `ColabHive.app` Menu Bar** + **Drop-in `colab` CLI & Zero-Dependency Python SDK** + **Docker Cloud Server Stack**.
 
+[1.3.0]: https://github.com/hexwander/colabhive/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/hexwander/colabhive/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/hexwander/colabhive/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/hexwander/colabhive/releases/tag/v1.0.0

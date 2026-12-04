@@ -210,6 +210,31 @@ func clampLeaseTTL(ttl time.Duration) time.Duration {
 	return ttl
 }
 
+type leaseHolderCtxKey struct{}
+
+// WithLeaseHolder attaches an explicit exclusive-lease holder identity to ctx so
+// runtime helpers like InstallPackages (whose public signature does not take a
+// LeaseHolder parameter) can preserve caller identity when executing on a
+// grab-reserved warm-pool GPU.
+func WithLeaseHolder(ctx context.Context, holder string) context.Context {
+	trimmed := strings.TrimSpace(holder)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, leaseHolderCtxKey{}, trimmed)
+}
+
+// LeaseHolderFromContext extracts an explicit lease holder previously attached via WithLeaseHolder.
+func LeaseHolderFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(leaseHolderCtxKey{}).(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
 // DeriveLeaseHolder computes a stable, readable exclusive-lease owner tag from explicit
 // lease_holder, MCP clientName, and stickyKey (e.g. "antigravity:a1b2c3", "orca:worker-2").
 func DeriveLeaseHolder(explicitHolder, callerName, stickyKey string) string {
@@ -321,6 +346,118 @@ func PopulateSessionLeaseState(sess *models.RuntimeSession, now time.Time) {
 	sess.LeaseState = models.LeaseStateFree
 }
 
+func isAutoStickyHexSuffix(s string) bool {
+	if len(s) != 8 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func splitAutoStickyHolder(h string) (base, suffix string, ok bool) {
+	h = strings.TrimSpace(h)
+	idx := strings.LastIndex(h, ":")
+	if idx <= 0 || idx >= len(h)-1 {
+		return "", "", false
+	}
+	base = strings.TrimSpace(h[:idx])
+	suffix = strings.TrimSpace(h[idx+1:])
+	if base == "" || !isAutoStickyHexSuffix(suffix) {
+		return "", "", false
+	}
+	return base, suffix, true
+}
+
+func isGenericLeaseClientName(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	switch n {
+	case "", "default", "agent", "client", "user", "workbench", "workbench-ui",
+		"mcp", "mcp-client", "mcp-http-client", "mcp-stdio-client",
+		"antigravity", "antigravity-client", "codex", "codex-cli",
+		"claude", "claude-code", "cursor", "orca", "colab-cli",
+		"go-http-client", "go-http-client/1.1", "python-httpx", "python-requests",
+		"python-urllib", "curl", "node", "undici", "axios", "aiohttp", "httpx", "urllib":
+		return true
+	}
+	for _, pref := range []string{"go-http-client/", "python-requests/", "python-httpx/", "python-urllib/", "curl/", "mozilla/", "mcp-http-", "mcp-stdio-"} {
+		if strings.HasPrefix(n, pref) {
+			return true
+		}
+	}
+	return false
+}
+
+// LeaseHolderMatches reports whether callerHolder represents the same logical agent as sessHolder
+// while preserving strict isolation between parallel agents sharing generic client names (e.g.
+// "antigravity-client:1111aaaa" vs "antigravity-client:2222bbbb") and explicit sub-identities
+// (e.g. "antigravity:w1" vs "antigravity:w2").
+func LeaseHolderMatches(sessHolder, callerHolder string) bool {
+	h := strings.TrimSpace(sessHolder)
+	c := strings.TrimSpace(callerHolder)
+	if h == "" || c == "" {
+		return false
+	}
+	if strings.EqualFold(h, c) {
+		return true
+	}
+	hBase, _, hAuto := splitAutoStickyHolder(h)
+	cBase, _, cAuto := splitAutoStickyHolder(c)
+	// Case A: explicit bare lease_holder ("explorer-w40-reason") vs auto-derived ("explorer-w40-reason:d1aef649").
+	if !strings.Contains(h, ":") && cAuto && strings.EqualFold(cBase, h) {
+		return true
+	}
+	// Case B: dedicated named agent auto-derived ("explorer-w40-reason:15b7e64c") vs explicit bare ("explorer-w40-reason").
+	if hAuto && !strings.Contains(c, ":") && !isGenericLeaseClientName(hBase) && strings.EqualFold(hBase, c) {
+		return true
+	}
+	// Case C: dedicated named agent reconnecting across short-lived HTTP MCP scripts
+	// ("explorer-w40-reason:15b7e64c" vs "explorer-w40-reason:d1aef649").
+	if hAuto && cAuto && !isGenericLeaseClientName(hBase) && strings.EqualFold(hBase, cBase) {
+		return true
+	}
+	return false
+}
+
+// stickyHolderMatchesKey reports whether callerHolder matches sessStickyKey either directly or via
+// the 8-hex suffix auto-appended by DeriveLeaseHolder from that exact MCP stickyKey.
+func stickyHolderMatchesKey(callerHolder, sessStickyKey string) bool {
+	c := strings.TrimSpace(callerHolder)
+	sk := strings.TrimSpace(sessStickyKey)
+	if c == "" || sk == "" {
+		return false
+	}
+	if strings.EqualFold(c, sk) {
+		return true
+	}
+	_, suffix, ok := splitAutoStickyHolder(c)
+	if !ok {
+		return false
+	}
+	lowSK := strings.ToLower(sk)
+	if !strings.HasPrefix(lowSK, "mcp-http-") && !strings.HasPrefix(lowSK, "mcp-stdio-") {
+		return false
+	}
+	if len(sk) < 8 {
+		return false
+	}
+	return strings.EqualFold(suffix, sk[len(sk)-8:])
+}
+
+func hasActiveExclusiveLease(sess *models.RuntimeSession, now time.Time) bool {
+	if sess == nil || strings.TrimSpace(sess.LeaseHolder) == "" {
+		return false
+	}
+	if now.IsZero() {
+		now = warmPoolNow()
+	}
+	return sess.LeaseExpiresAt == nil || now.Before(*sess.LeaseExpiresAt)
+}
+
 // CheckSessionLeaseAccess verifies whether callerHolder is permitted to execute on or mutate sess.
 // Returns *SessionLockedError when sess has an active unexpired exclusive lease held by someone else.
 func (e *Engine) CheckSessionLeaseAccess(sess *models.RuntimeSession, callerHolder string, forceSteal bool) error {
@@ -340,11 +477,11 @@ func (e *Engine) CheckSessionLeaseAccess(sess *models.RuntimeSession, callerHold
 		return nil
 	}
 	caller := strings.TrimSpace(callerHolder)
-	if caller != "" && strings.EqualFold(caller, holder) {
+	if LeaseHolderMatches(holder, caller) {
 		return nil
 	}
-	// Also allow match when caller matches StickyKey of the owning session.
-	if caller != "" && sess.StickyKey != "" && strings.EqualFold(caller, strings.TrimSpace(sess.StickyKey)) {
+	// Also allow match when caller matches StickyKey (or was auto-derived from the same MCP StickyKey).
+	if stickyHolderMatchesKey(caller, sess.StickyKey) {
 		return nil
 	}
 	return &SessionLockedError{
@@ -390,12 +527,18 @@ func (e *Engine) AcquireOrRenewSessionLease(
 		}
 		now := warmPoolNow()
 		exp := now.Add(effTTL)
-		isNewHolder := !strings.EqualFold(strings.TrimSpace(cur.LeaseHolder), cleanHolder) || cur.LeaseID == ""
+		sameOwner := LeaseHolderMatches(cur.LeaseHolder, cleanHolder) || stickyHolderMatchesKey(cleanHolder, cur.StickyKey)
+		isNewHolder := !sameOwner || cur.LeaseID == ""
 		if isNewHolder {
 			cur.LeaseID = models.NewPrefixedID("lease_")
 			cur.LeaseAcquiredAt = &now
+			cur.StickyKey = ""
+			cur.LeaseHolder = cleanHolder
+		} else if strings.TrimSpace(cur.LeaseHolder) == "" {
+			cur.LeaseHolder = cleanHolder
+		} else if _, _, cleanIsAuto := splitAutoStickyHolder(cleanHolder); !cleanIsAuto {
+			cur.LeaseHolder = cleanHolder
 		}
-		cur.LeaseHolder = cleanHolder
 		if strings.TrimSpace(task) != "" {
 			cur.LeaseTask = strings.TrimSpace(task)
 		}
@@ -426,7 +569,7 @@ func (e *Engine) RenewSessionLeaseIfMatch(ctx context.Context, sessionID, expect
 	var rejectErr error
 	_, err = e.mutateSessionState(ctx, sess, true, func(cur *models.RuntimeSession) bool {
 		rejectErr = nil
-		if expectedLeaseID == "" || cur.LeaseID != expectedLeaseID || !strings.EqualFold(cur.LeaseHolder, holder) {
+		if expectedLeaseID == "" || cur.LeaseID != expectedLeaseID || !LeaseHolderMatches(cur.LeaseHolder, holder) {
 			rejectErr = models.ErrSessionLeaseMismatch
 			return false
 		}
@@ -866,7 +1009,8 @@ func (e *Engine) releaseDrainingSession(ctx context.Context, sess *models.Runtim
 			}
 			var reclaimedForDestroy bool
 			e.warmPoolMu.Lock()
-			_, _ = e.mutateSessionState(ctx, parked, false, func(cur *models.RuntimeSession) bool {
+			reclaimedSess, recErr := e.mutateSessionState(ctx, parked, false, func(cur *models.RuntimeSession) bool {
+				reclaimedForDestroy = false
 				if !cur.WarmPoolHeld || cur.Status != models.SessionIdle || cur.LeaseHolder != "" {
 					return false
 				}
@@ -878,7 +1022,10 @@ func (e *Engine) releaseDrainingSession(ctx context.Context, sess *models.Runtim
 				return true
 			})
 			e.warmPoolMu.Unlock()
-			if !reclaimedForDestroy {
+			if recErr != nil || reclaimedSess == nil || !reclaimedForDestroy || reclaimedSess.Status != models.SessionDraining {
+				if recErr != nil {
+					return nil, recErr
+				}
 				// A concurrent grab worker claimed it right before teardown.
 				fresh, _ := e.GetSession(ctx, parked.ID)
 				if fresh == nil {

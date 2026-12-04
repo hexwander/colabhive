@@ -112,6 +112,17 @@ export type AppInstanceState =
   | 'stopped'
   | 'error';
 
+export interface RecipeAsset {
+  filename: string;
+  category: string;
+  url: string;
+  size_gb?: number;
+  sha256?: string;
+  required: boolean;
+  role_label?: string;
+  role_label_zh?: string;
+}
+
 export interface AppModelOption {
   id: string;
   name: string;
@@ -123,6 +134,14 @@ export interface AppModelOption {
   download_url?: string;
   target_subdir?: string;
   filename?: string;
+  recipe_id?: string;
+  recipe_revision?: string;
+  workflow_title?: string;
+  workflow_title_zh?: string;
+  est_download_gb?: number;
+  disk_required_gb?: number;
+  has_verified_workflow?: boolean;
+  assets?: RecipeAsset[];
 }
 
 export type PluginKind = 'engine' | 'ui' | 'bundle';
@@ -196,6 +215,149 @@ export interface AppPluginManifest {
   version?: string;
 }
 
+export type AppSessionLostPolicy = 'ask' | 'stop' | 'auto_resume';
+export type AppReadinessLevel = '' | 'service_ready' | 'recipe_ready';
+
+export type OperationKind = 'app_launch' | 'comfy_model_install';
+export type OperationPhase =
+  | 'accepted'
+  | 'attaching'
+  | 'allocating'
+  | 'waiting'
+  | 'preparing'
+  | 'assets'
+  | 'verifying'
+  | 'awaiting_confirmation'
+  | 'ready'
+  | 'cancel_requested'
+  | 'cleanup'
+  | 'canceled'
+  | 'cleanup_failed'
+  | 'failed';
+
+export interface OperationBinding {
+  operation_id: string;
+  instance_id?: string;
+  session_id?: string;
+  lease_id?: string;
+  binding_generation: number;
+  reused_session?: boolean;
+  template_id?: string;
+}
+
+export interface OperationProgress {
+  stage?: 'acquire_gpu' | 'setup_env' | 'download_models' | 'verify' | 'ready' | string;
+  stage_index?: number;
+  stage_total?: number;
+  asset_index?: number;
+  asset_total?: number;
+  asset_name?: string;
+  downloaded_bytes?: number;
+  total_bytes?: number;
+  speed_bps?: number;
+  eta_seconds?: number;
+  percent?: number | null;
+  message?: string;
+  message_zh?: string;
+}
+
+export interface OperationCleanup {
+  status: 'none' | 'detached' | 'released' | 'cleanup_pending' | 'cleanup_failed' | string;
+  message?: string;
+  message_zh?: string;
+  retained_gpu?: boolean;
+  still_billing?: boolean;
+  error?: string;
+}
+
+export interface ComfyModelInstallInputItem {
+  filename?: string;
+  category?: string;
+  url?: string;
+}
+
+export interface ComfyModelInstallRequest {
+  instance_id: string;
+  workflow_name?: string;
+  items: ComfyModelInstallInputItem[];
+}
+
+export interface ComfyModelInstallItem {
+  filename: string;
+  category: string;
+  url: string;
+  source_host: string;
+  size_bytes?: number;
+  size_known: boolean;
+  already_present?: boolean;
+  status: 'pending' | 'present' | 'downloading' | 'installed' | 'failed' | 'skipped' | string;
+  error?: string;
+}
+
+export interface ComfyModelUnknownItem {
+  name: string;
+  category?: string;
+  reason: string;
+  reason_zh?: string;
+}
+
+export interface ComfyModelInstallPlan {
+  plan_version: string;
+  instance_id: string;
+  session_id: string;
+  workflow_name?: string;
+  target_dir: string;
+  items: ComfyModelInstallItem[];
+  unknown_items?: ComfyModelUnknownItem[];
+  total_download_bytes: number;
+  unknown_size_count?: number;
+  disk_free_bytes?: number;
+  disk_known: boolean;
+  disk_sufficient: boolean;
+  required_vram_gb?: number;
+  session_vram_gb?: number;
+  vram_sufficient: boolean;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface AppOperation {
+  id: string;
+  kind: OperationKind;
+  phase: OperationPhase;
+  revision: number;
+  control_generation: number;
+  idempotency_key?: string;
+  instance_id?: string;
+  template_id?: string;
+  target_label?: string;
+  binding?: OperationBinding;
+  progress?: OperationProgress;
+  cleanup?: OperationCleanup;
+  plan?: ComfyModelInstallPlan;
+  instance?: AppInstance;
+  error?: string;
+  error_code?: string;
+  logs?: string[];
+  log_total?: number;
+  created_at: string;
+  updated_at: string;
+  completed_at?: string;
+}
+
+export interface CreateOperationRequest {
+  kind: OperationKind;
+  launch?: AppLaunchRequest;
+  comfy_model?: ComfyModelInstallRequest;
+}
+
+export interface PatchOperationRequest {
+  action: 'confirm' | 'cancel';
+  plan_version?: string;
+  expected_control_generation?: number;
+  release_gpu?: boolean;
+}
+
 export interface AppInstance {
   id: string;
   template_id: string;
@@ -206,6 +368,7 @@ export interface AppInstance {
   status_step?: string;
   status_step_zh?: string;
   progress_pct: number;
+  progress?: OperationProgress;
   session_id?: string;
   account_id?: string;
   account_label?: string;
@@ -222,6 +385,14 @@ export interface AppInstance {
   web_proxy_url: string;
   idle_auto_stop_min: number;
   auto_resume_enabled: boolean;
+  on_session_lost?: AppSessionLostPolicy;
+  cleanup_status?: 'none' | 'detached' | 'released' | 'cleanup_pending' | 'cleanup_failed' | string;
+  readiness_level?: AppReadinessLevel;
+  recipe_id?: string;
+  recipe_revision?: string;
+  recipe_title?: string;
+  recipe_workflow_file?: string;
+  binding_generation?: number;
   failover_count: number;
   last_failover_note?: string;
   selected_model_id?: string;
@@ -256,6 +427,8 @@ export interface AppLaunchRequest {
   preferred_local_port?: number;
   idle_auto_stop_min?: number;
   auto_resume_enabled?: boolean;
+  on_session_lost?: AppSessionLostPolicy;
+  ignore_vram_warning?: boolean;
   custom_repo_url?: string;
   custom_command?: string;
   custom_remote_port?: number;

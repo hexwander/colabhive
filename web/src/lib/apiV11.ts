@@ -17,15 +17,18 @@ import type {
   AppCategory,
   AppInstance,
   AppLaunchRequest,
+  AppOperation,
   AppPluginManifest,
   AppTemplate,
   CheckpointPolicy,
   CheckpointRecord,
   CheckpointResumeRequest,
   CheckpointSyncRequest,
+  CreateOperationRequest,
   LLMGatewayStatus,
   LLMModelSpec,
   LLMStartRequest,
+  PatchOperationRequest,
   SavingsReceiptStats,
 } from '../types';
 import { APIError, UNAUTHORIZED_EVENT, getStoredAdminToken } from './api';
@@ -328,6 +331,26 @@ const DEMO_LLM_CATALOG: LLMModelSpec[] = [
     ollama_tag: 'hf.co/huihui-ai/Huihui-DeepSeek-V4-Flash-abliterated-ds4-GGUF:latest',
     huggingface_repo: 'huihui-ai/Huihui-DeepSeek-V4-Flash-abliterated-ds4-GGUF',
     tags: ['单卡满速', '284B满血MoE', '96GB G4'],
+  },
+  {
+    id: 'minimax-m2.7-heretic',
+    display_name: 'MiniMax-M2.7 Heretic Abliterated · 229B MoE (10B Active · IQ4_XS)',
+    display_name_zh: 'MiniMax-M2.7 Heretic 无审查旗舰 · 229B MoE (10B 激活 · IQ4_XS)',
+    provider_family: 'MiniMax',
+    summary:
+      'Heretic ARA abliterated MiniMax-M2.7 229B MoE (10B active, 200K context, IQ4_XS quant) — top-tier coding, agentic tool-use & unfiltered writing on 96GB G4 + High-RAM.',
+    summary_zh:
+      '2026 最火开源编码与 Agent 旗舰 MiniMax-M2.7 Heretic 无审查版（229B MoE 仅激活 10B、200K 上下文，IQ4_XS 稳态量化），适合 96GB G4 + 高内存。',
+    parameter_size: '229B-MoE',
+    quantization: 'IQ4_XS',
+    context_length: 131072,
+    min_vram_gb: 96,
+    recommended_gpu: 'G4',
+    free_tier_ready: false,
+    default_engine: 'ollama',
+    ollama_tag: 'hf.co/Youssofal/MiniMax-M2.7-Abliterated-Heretic-GGUF:IQ4_XS',
+    huggingface_repo: 'Youssofal/MiniMax-M2.7-Abliterated-Heretic-GGUF',
+    tags: ['MiniMax旗舰', 'Heretic去审查', '编码+Agent'],
   },
 ];
 
@@ -2485,6 +2508,159 @@ export const v11Api = {
         return { ...updated };
       },
       LONG_OPERATION_TIMEOUT_MS,
+    );
+  },
+
+  // --------------------------------------------------------------------------
+  // v1.2.1 Minimal Unified Operations API (POST / GET / PATCH /api/v1/operations)
+  // --------------------------------------------------------------------------
+  createOperation: async (
+    req: CreateOperationRequest,
+    idempotencyKey?: string,
+  ): Promise<AppOperation> => {
+    const headers: Record<string, string> = {};
+    if (idempotencyKey?.trim()) {
+      headers['Idempotency-Key'] = idempotencyKey.trim();
+    }
+    return v11Request<AppOperation>(
+      '/api/v1/operations',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(req),
+      },
+      async () => {
+        const now = nowIso();
+        const opId = `op_demo_${Date.now().toString(36)}`;
+        if (req.kind === 'app_launch' && req.launch) {
+          const launched = await v11Api.launchApp({ ...req.launch, launch_op_id: opId });
+          return {
+            id: opId,
+            kind: 'app_launch',
+            phase: 'ready',
+            revision: 2,
+            control_generation: 1,
+            idempotency_key: idempotencyKey,
+            instance_id: launched.id,
+            template_id: launched.template_id,
+            target_label: launched.name_zh || launched.name,
+            binding: {
+              operation_id: opId,
+              instance_id: launched.id,
+              session_id: launched.session_id,
+              lease_id: launched.lease_id,
+              binding_generation: 1,
+              reused_session: launched.reused_session,
+              template_id: launched.template_id,
+            },
+            progress: {
+              stage: 'ready',
+              stage_index: 4,
+              stage_total: 4,
+              percent: 100,
+              message: launched.status_step,
+              message_zh: launched.status_step_zh,
+            },
+            instance: launched,
+            created_at: now,
+            updated_at: now,
+            completed_at: now,
+          };
+        }
+        const items = (req.comfy_model?.items ?? []).map((it) => ({
+          filename: it.filename || 'demo_model.safetensors',
+          category: it.category || 'checkpoints',
+          url: it.url || 'https://huggingface.co/demo/model.safetensors',
+          source_host: 'huggingface.co',
+          size_bytes: 1_500_000_000,
+          size_known: true,
+          already_present: false,
+          status: 'pending' as const,
+        }));
+        return {
+          id: opId,
+          kind: 'comfy_model_install',
+          phase: 'awaiting_confirmation',
+          revision: 1,
+          control_generation: 1,
+          instance_id: req.comfy_model?.instance_id,
+          template_id: 'comfyui',
+          plan: {
+            plan_version: `plan_demo_${Date.now().toString(36)}`,
+            instance_id: req.comfy_model?.instance_id || 'demo',
+            session_id: 'sess-demo',
+            workflow_name: req.comfy_model?.workflow_name,
+            target_dir: '/content/ComfyUI/models',
+            items,
+            total_download_bytes: items.length * 1_500_000_000,
+            disk_free_bytes: 60_000_000_000,
+            disk_known: true,
+            disk_sufficient: true,
+            required_vram_gb: 16,
+            session_vram_gb: 40,
+            vram_sufficient: true,
+            created_at: now,
+            expires_at: now,
+          },
+          created_at: now,
+          updated_at: now,
+        };
+      },
+    );
+  },
+
+  listOperations: async (activeOnly = false, signal?: AbortSignal): Promise<AppOperation[]> => {
+    const qs = activeOnly ? '?active_only=true' : '';
+    const raw = await v11Request<unknown>(
+      `/api/v1/operations${qs}`,
+      { signal },
+      () => [],
+    );
+    return unwrapArray<AppOperation>(raw, ['operations', 'items', 'data']);
+  },
+
+  getOperation: async (id: string, logCursor = 0, signal?: AbortSignal): Promise<AppOperation> => {
+    const params = new URLSearchParams({ id });
+    if (logCursor > 0) params.set('log_cursor', String(logCursor));
+    return v11Request<AppOperation>(
+      `/api/v1/operations?${params.toString()}`,
+      { signal },
+      () => {
+        throw new APIError('Operation not found in demo mode', 404);
+      },
+    );
+  },
+
+  patchOperation: async (id: string, req: PatchOperationRequest): Promise<AppOperation> => {
+    return v11Request<AppOperation>(
+      `/api/v1/operations/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(req),
+      },
+      async () => {
+        const now = nowIso();
+        return {
+          id,
+          kind: 'comfy_model_install',
+          phase: req.action === 'cancel' ? 'canceled' : 'ready',
+          revision: 2,
+          control_generation: 2,
+          progress: {
+            stage: 'ready',
+            stage_index: 4,
+            stage_total: 4,
+            percent: 100,
+            message_zh:
+              req.action === 'cancel'
+                ? '已取消操作'
+                : '演示模式：模型已装入云端 ComfyUI/models',
+          },
+          created_at: now,
+          updated_at: now,
+          completed_at: now,
+        };
+      },
     );
   },
 

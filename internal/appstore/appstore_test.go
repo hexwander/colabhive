@@ -451,27 +451,32 @@ func TestCuratedTemplatesCatalogThreeCoreRealAppsAndValidation(t *testing.T) {
 		comfy.DefaultRemotePort != 8188 ||
 		comfy.DefaultLocalPort != 8188 ||
 		!comfy.SupportsCustomModelURL ||
-		len(comfy.ModelOptions) != 4 {
-		t.Fatalf("index 2 must be real comfyui card with 4 model options, got %+v", comfy)
+		len(comfy.ModelOptions) != 5 {
+		t.Fatalf("index 2 must be real comfyui card with 5 model options, got %+v", comfy)
 	}
 	if comfy.ModelOptions[0].ID != "blank" || comfy.ModelOptions[0].DownloadURL != "" {
 		t.Fatalf("comfyui option 0 must be blank (0 GB preload), got %+v", comfy.ModelOptions[0])
 	}
-	if comfy.ModelOptions[1].ID != "z-image-turbo" ||
-		comfy.ModelOptions[1].DownloadURL != "https://huggingface.co/Comfy-Org/z_image_turbo/resolve/main/split_files/diffusion_models/z_image_turbo_bf16.safetensors" ||
-		comfy.ModelOptions[1].TargetSubdir != "models/diffusion_models" ||
-		comfy.ModelOptions[1].Filename != "z_image_turbo_bf16.safetensors" {
-		t.Fatalf("unexpected z-image-turbo model option: %+v", comfy.ModelOptions[1])
+	if comfy.ModelOptions[1].ID != "minimax-h3-int8" ||
+		comfy.ModelOptions[1].RecommendedGPU != models.AcceleratorG4 ||
+		comfy.ModelOptions[1].DownloadURL != "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors" {
+		t.Fatalf("unexpected minimax-h3-int8 model option: %+v", comfy.ModelOptions[1])
 	}
-	if comfy.ModelOptions[2].ID != "qwen-image-fp8" ||
-		comfy.ModelOptions[2].RecommendedGPU != models.AcceleratorL4 ||
-		comfy.ModelOptions[2].DownloadURL != "https://huggingface.co/Comfy-Org/Qwen-Image/resolve/main/split_files/diffusion_models/qwen_image_2512_fp8_e4m3fn.safetensors" {
-		t.Fatalf("unexpected qwen-image-fp8 model option: %+v", comfy.ModelOptions[2])
+	if comfy.ModelOptions[2].ID != "z-image-turbo" ||
+		comfy.ModelOptions[2].DownloadURL != "https://huggingface.co/Comfy-Org/z_image_turbo/resolve/main/split_files/diffusion_models/z_image_turbo_bf16.safetensors" ||
+		comfy.ModelOptions[2].TargetSubdir != "models/diffusion_models" ||
+		comfy.ModelOptions[2].Filename != "z_image_turbo_bf16.safetensors" {
+		t.Fatalf("unexpected z-image-turbo model option: %+v", comfy.ModelOptions[2])
 	}
-	if comfy.ModelOptions[3].ID != "flux2-dev-fp8" ||
-		comfy.ModelOptions[3].RecommendedGPU != models.AcceleratorG4 ||
-		comfy.ModelOptions[3].DownloadURL != "https://huggingface.co/Comfy-Org/flux2-dev/resolve/main/split_files/diffusion_models/flux2_dev_fp8mixed.safetensors" {
-		t.Fatalf("unexpected flux2-dev-fp8 model option: %+v", comfy.ModelOptions[3])
+	if comfy.ModelOptions[3].ID != "qwen-image-fp8" ||
+		comfy.ModelOptions[3].RecommendedGPU != models.AcceleratorL4 ||
+		comfy.ModelOptions[3].DownloadURL != "https://huggingface.co/Comfy-Org/Qwen-Image/resolve/main/split_files/diffusion_models/qwen_image_2512_fp8_e4m3fn.safetensors" {
+		t.Fatalf("unexpected qwen-image-fp8 model option: %+v", comfy.ModelOptions[3])
+	}
+	if comfy.ModelOptions[4].ID != "flux2-dev-fp8" ||
+		comfy.ModelOptions[4].RecommendedGPU != models.AcceleratorG4 ||
+		comfy.ModelOptions[4].DownloadURL != "https://huggingface.co/Comfy-Org/flux2-dev/resolve/main/split_files/diffusion_models/flux2_dev_fp8mixed.safetensors" {
+		t.Fatalf("unexpected flux2-dev-fp8 model option: %+v", comfy.ModelOptions[4])
 	}
 
 	// 4. Unsloth Studio at index 3.

@@ -62,6 +62,7 @@ import {
   getSSHSlotCounts,
   isAccountHealthCritical,
 } from '../../lib/providers';
+import { isAccountScheduling } from '../../lib/accountOrder';
 import { getSSHNodeDisplayState } from '../../lib/sshNodeState';
 import {
   computeAccountCycleTotal as resolveAccountCycleCap,
@@ -1492,12 +1493,26 @@ export function AppShell({
   // Mode 2: Console Workspace — Structured Sidebar + Top Ring Header
   // ==========================================================================
   const isBurning = summary.active_burn_rate_cu_hr > 0;
-  const poolCuText = `${Math.round(summary.total_available_cu).toLocaleString('en-US')} CU`;
   const activeLabel = `${summary.active_vms} ${zh ? '运行中' : 'Running'}`;
 
-  // Pooled account ring chips (only supported executable providers; max 3 inline in Header & Sidebar)
+  // Pooled account ring chips & watchlist alerts ONLY cover actively scheduling accounts
+  // (plus any account currently hosting a live GPU) so disabled/paused/expired accounts
+  // in Account Pool never clutter the top bar, sidebar pool rings, or quota alerts.
   const supportedAccounts = filterSupportedPoolAccounts(accounts);
-  const allAccountRingChips: AccountRingChipData[] = supportedAccounts.map((acc, idx) => {
+  const schedulingAccounts = supportedAccounts.filter(
+    (acc) => isAccountScheduling(acc) || acc.active_assignments > 0,
+  );
+  const schedulingAvailableCu =
+    supportedAccounts.length > 0
+      ? schedulingAccounts.reduce(
+          (sum, acc) =>
+            sum + (getAccountProvider(acc) === 'colab' ? Math.max(0, acc.paid_cu_balance) : 0),
+          0,
+        )
+      : summary.total_available_cu;
+  const poolCuText = `${Math.round(schedulingAvailableCu).toLocaleString('en-US')} CU`;
+
+  const allAccountRingChips: AccountRingChipData[] = schedulingAccounts.map((acc, idx) => {
     const prov = getAccountProvider(acc);
     const pct = computeAccountPct(acc);
     const cap = resolveAccountCycleCap(acc);
@@ -1526,7 +1541,7 @@ export function AppShell({
     }
     return {
       id: acc.id,
-      shortLabel: deriveShortAccountLabel(acc, idx, zh, privacyMask, supportedAccounts),
+      shortLabel: deriveShortAccountLabel(acc, idx, zh, privacyMask, schedulingAccounts),
       identityLabel,
       quotaText,
       fullLabel,
@@ -1546,7 +1561,7 @@ export function AppShell({
 
   // Live Tasks (`运行中`) & Quota Watchlist (`额度提醒`)
   const liveTaskRows = buildLiveTaskRows(experiments, sessions, accounts, summary, zh, offlineSnapshot);
-  const watchlistNotices = buildWatchlistNotices(accounts, zh, privacyMask);
+  const watchlistNotices = buildWatchlistNotices(schedulingAccounts, zh, privacyMask);
   const visibleAlerts = watchlistNotices.filter((n) => !dismissedAlerts.includes(n.id));
 
   const dismissAllAlerts = () => {
@@ -1612,7 +1627,7 @@ export function AppShell({
       icon: Gauge,
       trailing: (
         <AnimatedNumber
-          value={summary.total_available_cu}
+          value={schedulingAvailableCu}
           suffix=" CU"
           className="text-[11px] text-fg-muted"
         />

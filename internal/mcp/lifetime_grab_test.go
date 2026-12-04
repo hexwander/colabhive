@@ -334,7 +334,7 @@ func (m *leaseAwareMockRuntime) CheckSessionLeaseAccess(sess *models.RuntimeSess
 	if forceSteal || sess == nil || sess.LeaseHolder == "" {
 		return nil
 	}
-	if strings.EqualFold(strings.TrimSpace(callerHolder), strings.TrimSpace(sess.LeaseHolder)) {
+	if runtime.LeaseHolderMatches(sess.LeaseHolder, callerHolder) {
 		return nil
 	}
 	return &runtime.SessionLockedError{
@@ -421,5 +421,84 @@ func TestMCPLeaseConflictGuardAndReleaseGPU(t *testing.T) {
 	}
 	if !rt.releaseCalled || !strings.Contains(relRes.Content[0].Text, "GPU HANDOFF COMPLETE") || !strings.Contains(relRes.Content[0].Text, "orca:w2") {
 		t.Fatalf("expected GPU handoff banner to orca:w2, got: %s", relRes.Content[0].Text)
+	}
+}
+
+func TestMCPGrabGPUSoftPreferredColabAccountAndStrictAccountOption(t *testing.T) {
+	ctx := context.Background()
+	var captured []models.GPUGrabRequest
+	rt := &grabberAndQueueMockRuntime{
+		grabberMockRuntime: newGrabberMockRuntime(),
+		submitFn: func(_ context.Context, req models.GPUGrabRequest) (*models.GPUGrabTicket, bool, error) {
+			captured = append(captured, req)
+			now := time.Now().UTC()
+			return &models.GPUGrabTicket{
+				ID:               "grab_soft_test",
+				Accelerator:      req.Accelerator,
+				AccountSelector:  req.AccountSelector,
+				PreferredAccount: req.PreferredAccount,
+				StrictAccount:    req.StrictAccount,
+				Status:           models.GrabTicketQueued,
+				QueuePosition:    1,
+				CreatedAt:        now,
+				UpdatedAt:        now,
+				ExpiresAt:        now.Add(30 * time.Minute),
+			}, false, nil
+		},
+	}
+	srv := NewServer(nil, rt, nil, nil)
+	cctx := callContext{stickyKey: "agent-soft-pin", clientName: "censoradv"}
+
+	// 1. Passing single Colab email WITHOUT strict_account -> auto-converted to soft PreferredAccount!
+	res1, _, err := srv.toolGrabGPU(ctx, cctx, map[string]any{
+		"gpu":     "A100",
+		"account": "preferred@example.com",
+	})
+	if err != nil {
+		t.Fatalf("toolGrabGPU soft-pref failed: %v", err)
+	}
+	if len(captured) != 1 || captured[0].AccountSelector != "" || captured[0].PreferredAccount != "preferred@example.com" || captured[0].StrictAccount {
+		t.Fatalf("expected Colab single email without strict_account to become soft PreferredAccount, got %+v", captured[0])
+	}
+	if !strings.Contains(res1.Content[0].Text, "soft_preference") || !strings.Contains(res1.Content[0].Text, "auto-spilling across full pool") {
+		t.Fatalf("expected soft preference hint in MCP output, got: %s", res1.Content[0].Text)
+	}
+
+	// 2. Passing strict_account=true -> hard-pins AccountSelector!
+	_, _, err = srv.toolGrabGPU(ctx, cctx, map[string]any{
+		"gpu":            "A100",
+		"account":        "preferred@example.com",
+		"strict_account": true,
+	})
+	if err != nil {
+		t.Fatalf("toolGrabGPU strict failed: %v", err)
+	}
+	if captured[1].AccountSelector != "preferred@example.com" || !captured[1].StrictAccount {
+		t.Fatalf("expected strict_account=true to hard-pin AccountSelector, got %+v", captured[1])
+	}
+
+	// 3. SSH provider ALWAYS hard-pins AccountSelector (files live on specific host)!
+	_, _, err = srv.toolGrabGPU(ctx, cctx, map[string]any{
+		"gpu":      "A100",
+		"provider": "ssh",
+		"account":  "ssh-box-1",
+	})
+	if err != nil {
+		t.Fatalf("toolGrabGPU ssh failed: %v", err)
+	}
+	if captured[2].AccountSelector != "ssh-box-1" || !captured[2].StrictAccount {
+		t.Fatalf("expected SSH provider to keep hard AccountSelector, got %+v", captured[2])
+	}
+
+	// 4. Group selector ("group:research-core") stays enforced as AccountSelector!
+	_, _, err = srv.toolGrabGPU(ctx, cctx, map[string]any{
+		"gpu":     "A100",
+		"account": "group:research-core",
+	})
+	if err != nil {
+		t.Fatalf("toolGrabGPU group selector failed: %v", err)
+	}
+	if captured[3].AccountSelector != "group:research-core" || captured[3].PreferredAccount != "" {
+		t.Fatalf("expected group: selector to stay AccountSelector, got %+v", captured[3])
 	}
 }

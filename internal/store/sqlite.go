@@ -123,6 +123,9 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 		if err := s.ensureSessionsStatusCreatedIndexLocked(ctx); err != nil {
 			return err
 		}
+		if err := s.ensureGrabQueueStateTableLocked(ctx); err != nil {
+			return err
+		}
 		return nil
 	}
 
@@ -246,7 +249,59 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 	if err := s.ensureSSHGPUReservationsTableLocked(ctx); err != nil {
 		return err
 	}
-	return s.ensureSessionsStatusCreatedIndexLocked(ctx)
+	if err := s.ensureSessionsStatusCreatedIndexLocked(ctx); err != nil {
+		return err
+	}
+	return s.ensureGrabQueueStateTableLocked(ctx)
+}
+
+func (s *SQLiteStore) ensureGrabQueueStateTableLocked(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS grab_queue_state (
+			id INTEGER PRIMARY KEY CHECK (id = 1),
+			payload_json TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);
+	`); err != nil {
+		return fmt.Errorf("store: ensure grab_queue_state table: %w", err)
+	}
+	return nil
+}
+
+// SaveGrabQueueSnapshot durably persists the serialized background GPU grab queue snapshot
+// inside SQLite WAL so desktop/daemon restarts or Windows file locks never wipe queued or
+// recently acquired grab tickets.
+func (s *SQLiteStore) SaveGrabQueueSnapshot(ctx context.Context, raw []byte) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO grab_queue_state (id, payload_json, updated_at)
+		VALUES (1, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			payload_json = excluded.payload_json,
+			updated_at = excluded.updated_at
+	`, string(raw), now)
+	if err != nil {
+		return fmt.Errorf("store: save grab_queue_state: %w", err)
+	}
+	return nil
+}
+
+// LoadGrabQueueSnapshot reads the latest persisted grab queue JSON snapshot from SQLite.
+func (s *SQLiteStore) LoadGrabQueueSnapshot(ctx context.Context) ([]byte, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT payload_json FROM grab_queue_state WHERE id = 1`).Scan(&raw)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("store: load grab_queue_state: %w", err)
+	}
+	return []byte(raw), nil
 }
 
 func (s *SQLiteStore) ensureSessionsStatusCreatedIndexLocked(ctx context.Context) error {
@@ -638,7 +693,7 @@ func (s *SQLiteStore) ListAccounts(ctx context.Context) ([]*models.Account, erro
 	}
 	if len(out) > 0 {
 		proxies, err := s.ListProxies(ctx)
-		if err == nil && len(proxies) > 0 {
+		if err == nil {
 			pmap := make(map[string]*models.ProxyConfig, len(proxies))
 			for _, p := range proxies {
 				cp := *p
@@ -649,6 +704,10 @@ func (s *SQLiteStore) ListAccounts(ctx context.Context) ([]*models.Account, erro
 				if acc.ProxyID != "" {
 					if p, ok := pmap[acc.ProxyID]; ok {
 						acc.Proxy = p
+					} else {
+						// Self-heal dangling ProxyID references left over from previously deleted proxies.
+						acc.ProxyID = ""
+						acc.Proxy = nil
 					}
 				}
 			}
@@ -661,10 +720,16 @@ func (s *SQLiteStore) hydrateAccountProxy(ctx context.Context, acc *models.Accou
 	if acc == nil || acc.ProxyID == "" {
 		return
 	}
-	if p, err := s.GetProxy(ctx, acc.ProxyID); err == nil {
+	p, err := s.GetProxy(ctx, acc.ProxyID)
+	if err == nil && p != nil {
 		cp := *p
 		cp.URL = ""
 		acc.Proxy = &cp
+		return
+	}
+	if errors.Is(err, ErrNotFound) {
+		acc.ProxyID = ""
+		acc.Proxy = nil
 	}
 }
 
@@ -781,9 +846,44 @@ func (s *SQLiteStore) DeleteProxy(ctx context.Context, id string) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	if _, err := s.db.ExecContext(ctx, `UPDATE accounts SET proxy_id = '' WHERE proxy_id = ?`, id); err != nil {
-		return fmt.Errorf("store: unbind accounts from proxy %q: %w", id, err)
+	// Unbind proxy_id in BOTH the SQL column and payload_json so GetAccount/SaveAccount never
+	// resurrect a deleted proxy ID from stale JSON.
+	rows, err := s.db.QueryContext(ctx, `SELECT id, payload_json FROM accounts WHERE proxy_id = ? OR payload_json LIKE ?`, id, `%"proxy_id":"`+id+`"%`)
+	if err != nil {
+		return fmt.Errorf("store: query accounts bound to proxy %q: %w", id, err)
 	}
+	type accRow struct {
+		id      string
+		payload string
+	}
+	var toUpdate []accRow
+	for rows.Next() {
+		var r accRow
+		if scanErr := rows.Scan(&r.id, &r.payload); scanErr == nil {
+			toUpdate = append(toUpdate, r)
+		}
+	}
+	_ = rows.Close()
+
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, r := range toUpdate {
+		var acc models.Account
+		if uErr := json.Unmarshal([]byte(r.payload), &acc); uErr == nil && acc.ProxyID == id {
+			acc.ProxyID = ""
+			acc.Proxy = nil
+			acc.UpdatedAt = time.Now().UTC()
+			if updatedRaw, mErr := json.Marshal(&acc); mErr == nil {
+				if _, eErr := s.db.ExecContext(ctx, `UPDATE accounts SET proxy_id = '', updated_at = ?, payload_json = ? WHERE id = ?`, nowStr, string(updatedRaw), r.id); eErr != nil {
+					return fmt.Errorf("store: unbind account %q from proxy %q: %w", r.id, id, eErr)
+				}
+				continue
+			}
+		}
+		if _, eErr := s.db.ExecContext(ctx, `UPDATE accounts SET proxy_id = '' WHERE id = ?`, r.id); eErr != nil {
+			return fmt.Errorf("store: unbind account %q from proxy %q: %w", r.id, id, eErr)
+		}
+	}
+
 	res, err := s.db.ExecContext(ctx, `DELETE FROM proxies WHERE id = ?`, id)
 	if err != nil {
 		return fmt.Errorf("store: delete proxy %q: %w", id, err)

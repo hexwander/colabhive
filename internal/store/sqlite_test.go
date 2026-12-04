@@ -527,3 +527,48 @@ func TestLegacySQLiteProdDBMigrationPreservesExistingAccounts(t *testing.T) {
 		t.Fatalf("reloaded migrated account mismatch: %+v (%v)", reloadedAcc, err)
 	}
 }
+
+func TestDeleteProxyUnbindsAccountPayloadJSON(t *testing.T) {
+	ctx := context.Background()
+	st, err := OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer st.Close()
+
+	prx := &models.ProxyConfig{
+		ID:       "prx_del_test",
+		Name:     "Temp SOCKS5",
+		Protocol: models.ProxySOCKS5,
+		URL:      "socks5://user:pass@127.0.0.1:1080",
+		Healthy:  true,
+	}
+	if err := st.SaveProxy(ctx, prx); err != nil {
+		t.Fatalf("SaveProxy: %v", err)
+	}
+	acc := &models.Account{
+		ID:       "acc_bound_proxy",
+		Email:    "bound@example.com",
+		Provider: models.ProviderColab,
+		Health:   models.HealthHealthy,
+		Enabled:  true,
+		ProxyID:  prx.ID,
+	}
+	if err := st.SaveAccount(ctx, acc); err != nil {
+		t.Fatalf("SaveAccount: %v", err)
+	}
+	if err := st.DeleteProxy(ctx, prx.ID); err != nil {
+		t.Fatalf("DeleteProxy: %v", err)
+	}
+	got, err := st.GetAccount(ctx, acc.ID)
+	if err != nil {
+		t.Fatalf("GetAccount after DeleteProxy: %v", err)
+	}
+	if got.ProxyID != "" || got.Proxy != nil {
+		t.Fatalf("expected DeleteProxy to clear ProxyID in both SQL column and payload_json, got ProxyID=%q Proxy=%+v", got.ProxyID, got.Proxy)
+	}
+	list, err := st.ListAccounts(ctx)
+	if err != nil || len(list) != 1 || list[0].ProxyID != "" || list[0].Proxy != nil {
+		t.Fatalf("expected ListAccounts to return unbound direct account, got %+v (%v)", list, err)
+	}
+}

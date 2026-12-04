@@ -16,6 +16,7 @@ import {
   ALL_ROUTING_STRATEGIES,
   type AcceleratorType,
   type Account,
+  type GPUGrabTicket,
   type RouteBinding,
   type RouterPolicy,
   type RuntimeSession,
@@ -118,6 +119,7 @@ export function AgentRouterPage({
       ? initialAccounts
       : initialCache?.accounts ?? [],
   );
+  const [grabTickets, setGrabTickets] = useState<GPUGrabTicket[]>([]);
 
   // Sync live App-level sessions/accounts into local view if they arrive after mount.
   useEffect(() => {
@@ -172,10 +174,11 @@ export function AgentRouterPage({
       api.listStickyBindings(),
       api.listTraces(100),
     ]);
-    // 2. Refresh active sessions (active_only=true skips 1,000+ historical rows) & accounts concurrently.
+    // 2. Refresh active sessions (active_only=true skips 1,000+ historical rows), accounts, and active grab queue concurrently.
     const auxPromise = Promise.all([
       api.listSessions({ active_only: true }).catch(() => null),
       api.listAccounts().catch(() => null),
+      api.listGrabTickets(true).catch(() => null),
     ]);
 
     try {
@@ -202,7 +205,7 @@ export function AgentRouterPage({
         });
       }
 
-      const [sessList, accList] = await auxPromise;
+      const [sessList, accList, grabRes] = await auxPromise;
       if (Array.isArray(sessList)) {
         setSessions(sessList);
         patchPageCache('router', { sessions: sessList });
@@ -210,6 +213,9 @@ export function AgentRouterPage({
       if (Array.isArray(accList)) {
         setAccounts(accList);
         patchPageCache('router', { accounts: accList });
+      }
+      if (grabRes && Array.isArray(grabRes.tickets)) {
+        setGrabTickets(grabRes.tickets);
       }
     } catch {
       activateDemoState();
@@ -220,6 +226,21 @@ export function AgentRouterPage({
   useEffect(() => {
     void loadRouterState();
   }, [loadRouterState]);
+
+  useEffect(() => {
+    if (isOfflineDemo) return;
+    const timer = window.setInterval(() => {
+      api
+        .listGrabTickets(true)
+        .then((res) => {
+          if (res && Array.isArray(res.tickets)) {
+            setGrabTickets(res.tickets);
+          }
+        })
+        .catch(() => {});
+    }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [isOfflineDemo]);
 
   // Policy changes made elsewhere (e.g. Free-First toggle) show up right away
   useEffect(() => {
@@ -564,6 +585,7 @@ export function AgentRouterPage({
         sessions={sessions}
         accounts={accounts}
         traces={traces}
+        grabTickets={grabTickets}
         selectedCallerFilter={callerFilter}
         onSelectCallerFilter={(caller) => {
           setCallerFilter(caller);

@@ -45,6 +45,12 @@ func (s *Server) handleSubmitGrabTicket(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if req.LeaseHolder == "" {
+		req.LeaseHolder = strings.TrimSpace(r.Header.Get("X-ColabHive-Lease-Holder"))
+	}
+	if req.CallerName == "" {
+		req.CallerName = strings.TrimSpace(r.Header.Get("X-ColabHive-Caller"))
+	}
 	if k := s.requestAPIKey(r); k != nil {
 		req.APIKeyID = k.ID
 		req.AllowedGroups = append([]string(nil), k.AllowedGroups...)
@@ -125,6 +131,55 @@ func (s *Server) handleCancelGrabTicket(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ticket": ticket})
+}
+
+type httpGPUGrabUnpinner interface {
+	UnpinGPUGrabTicket(ctx context.Context, ticketID string, apiKeyID string) (*models.GPUGrabTicket, error)
+	UnpinAllColabGrabTickets(ctx context.Context, apiKeyID string) ([]*models.GPUGrabTicket, int)
+}
+
+func (s *Server) handleUnpinGrabTicket(w http.ResponseWriter, r *http.Request) {
+	unpinner, ok := s.runtime.(httpGPUGrabUnpinner)
+	if !ok || unpinner == nil {
+		writeJSONError(w, http.StatusNotImplemented, "GPU grab queue unpin is unavailable on this runtime engine")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	keyID := ""
+	if k := s.requestAPIKey(r); k != nil {
+		keyID = k.ID
+	}
+	ticket, err := unpinner.UnpinGPUGrabTicket(r.Context(), id, keyID)
+	if err != nil {
+		if errors.Is(err, runtime.ErrGrabTicketForbidden) {
+			writeJSONError(w, http.StatusForbidden, "forbidden: GPU grab ticket belongs to another principal")
+			return
+		}
+		if errors.Is(err, runtime.ErrGrabTicketNotFound) {
+			writeJSONError(w, http.StatusNotFound, "GPU grab ticket not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ticket": ticket})
+}
+
+func (s *Server) handleUnpinAllGrabTickets(w http.ResponseWriter, r *http.Request) {
+	unpinner, ok := s.runtime.(httpGPUGrabUnpinner)
+	if !ok || unpinner == nil {
+		writeJSONError(w, http.StatusNotImplemented, "GPU grab queue unpin is unavailable on this runtime engine")
+		return
+	}
+	keyID := ""
+	if k := s.requestAPIKey(r); k != nil {
+		keyID = k.ID
+	}
+	tickets, count := unpinner.UnpinAllColabGrabTickets(r.Context(), keyID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tickets":        tickets,
+		"unpinned_count": count,
+	})
 }
 
 type httpLeaseManager interface {

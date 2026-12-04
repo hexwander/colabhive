@@ -27,8 +27,11 @@ import type {
   OAuthStartRequest,
   ProviderType,
   ProviderWipeResult,
+  ProxyAutoAssignResponse,
   ProxyConfig,
+  ProxyImportResponse,
   ProxyProbeResult,
+  ProxyTestAllResponse,
   QuotaSummary,
   RemoteFileEntry,
   RouteBinding,
@@ -280,12 +283,40 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(proxy),
     }),
+  importProxies: (payload: {
+    raw_text: string;
+    protocol?: 'http' | 'socks5' | 'https';
+    name_prefix?: string;
+    auto_test?: boolean;
+  }) =>
+    request<ProxyImportResponse>('/api/v1/proxies/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   deleteProxy: (id: string) =>
     request<void>(`/api/v1/proxies/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  testProxy: (url: string) =>
+  deleteUnhealthyProxies: () =>
+    request<{ deleted_count: number; proxies: ProxyConfig[] }>('/api/v1/proxies/unhealthy', {
+      method: 'DELETE',
+    }),
+  testProxy: (urlOrTarget: string | { id?: string; url?: string }) =>
     request<ProxyProbeResult>('/api/v1/proxies/test', {
       method: 'POST',
-      body: JSON.stringify({ url }),
+      body: JSON.stringify(typeof urlOrTarget === 'string' ? { url: urlOrTarget } : urlOrTarget),
+    }),
+  testAllProxies: (ids?: string[]) =>
+    request<ProxyTestAllResponse>('/api/v1/proxies/test-all', {
+      method: 'POST',
+      body: JSON.stringify(ids && ids.length > 0 ? { ids } : {}),
+    }),
+  autoAssignProxies: (payload: {
+    mode?: 'healthy_only' | 'all';
+    overwrite_existing?: boolean;
+    clear_all?: boolean;
+  }) =>
+    request<ProxyAutoAssignResponse>('/api/v1/proxies/auto-assign', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   // Credential Portability (`keyringrc.cfg`, `gcloud` ADC, JSON, `.chvault`)
@@ -330,10 +361,11 @@ export const api = {
       adopted_count: number;
       active_count: number;
     }>('/api/v1/sessions/sync', { method: 'POST' }),
-  createSession: (payload: SessionAllocRequest) =>
+  createSession: (payload: SessionAllocRequest, opts?: { signal?: AbortSignal }) =>
     request<RuntimeSession>('/api/v1/sessions', {
       method: 'POST',
       body: JSON.stringify(payload),
+      signal: opts?.signal,
     }),
   getSession: (id: string) =>
     request<RuntimeSession>(`/api/v1/sessions/${encodeURIComponent(id)}`),
@@ -374,6 +406,16 @@ export const api = {
     request<{ ticket: import('../types').GPUGrabTicket }>(
       `/api/v1/grab-queue/${encodeURIComponent(id)}`,
       { method: 'DELETE' },
+    ),
+  unpinGrabTicket: (id: string) =>
+    request<{ ticket: import('../types').GPUGrabTicket }>(
+      `/api/v1/grab-queue/${encodeURIComponent(id)}/unpin`,
+      { method: 'POST' },
+    ),
+  unpinAllGrabTickets: () =>
+    request<{ tickets: import('../types').GPUGrabTicket[]; unpinned_count: number }>(
+      '/api/v1/grab-queue/unpin-all',
+      { method: 'POST' },
     ),
   restartKernel: (id: string) =>
     request<{ restarted: boolean }>(

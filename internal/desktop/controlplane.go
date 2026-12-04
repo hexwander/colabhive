@@ -503,7 +503,7 @@ func EnsureControlPlane(ctx context.Context, cfg Config, bridge server.DesktopBr
 		cfg.Mode = "local"
 	}
 	if strings.TrimSpace(cfg.Version) == "" {
-		cfg.Version = "1.2.0"
+		cfg.Version = "1.3.0"
 	}
 	if cfg.KeepaliveSec <= 0 {
 		cfg.KeepaliveSec = 8

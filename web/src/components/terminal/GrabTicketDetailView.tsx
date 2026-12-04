@@ -32,6 +32,7 @@ import {
   ShieldCheck,
   Sparkles,
   Terminal as TerminalIcon,
+  Unlock,
   X,
 } from 'lucide-react';
 import type { Account, GPUGrabTicket, RuntimeSession } from '../../types';
@@ -510,8 +511,11 @@ export function GrabTicketDetailView({
     },
     {
       label: isZh ? '调用方 / 租约归属' : 'Caller / Lease Holder',
-      value:
-        ticket.lease_holder || ticket.caller_group || ticket.caller_name
+      value: ticket.shared_pool
+        ? isZh
+          ? '🔓 共享给所有 Agent（不锁卡 · 公共热池）'
+          : 'Shared with all Agents (unlocked public pool)'
+        : ticket.lease_holder || ticket.caller_group || ticket.caller_name
           ? [ticket.caller_group, ticket.lease_holder].filter(Boolean).join(' · ')
           : isZh
             ? '工作台手动提交'
@@ -524,9 +528,13 @@ export function GrabTicketDetailView({
     {
       label: isZh ? '抢卡成功后热池保活' : 'Post-Grab Warm Shield',
       value: ticket.hold_warm_min
-        ? isZh
-          ? `自动热池锁定 ${ticket.hold_warm_min} 分钟（防止未接管被回收）`
-          : `Auto warm-pool lock for ${ticket.hold_warm_min}m`
+        ? ticket.shared_pool
+          ? isZh
+            ? `公共热池保活 ${ticket.hold_warm_min} 分钟（不锁卡，任意 Agent 0ms 领用）`
+            : `Public warm pool for ${ticket.hold_warm_min}m (unlocked for any Agent)`
+          : isZh
+            ? `自动热池锁定 ${ticket.hold_warm_min} 分钟（防止未接管被回收）`
+            : `Auto warm-pool lock for ${ticket.hold_warm_min}m`
         : isZh
           ? '默认保护'
           : 'Default protection',
@@ -602,6 +610,12 @@ export function GrabTicketDetailView({
             {ticket.caller_group && ticket.caller_group !== 'default' && (
               <StatusPill tone="sky" icon={<Bot />} mono>
                 {ticket.caller_group}
+              </StatusPill>
+            )}
+
+            {ticket.shared_pool && (
+              <StatusPill tone="emerald" icon={<Unlock />}>
+                {isZh ? '共享给所有 Agent' : 'Shared Pool'}
               </StatusPill>
             )}
 
@@ -716,15 +730,35 @@ export function GrabTicketDetailView({
         />
         <PipelineStepCard
           stepNum={3}
-          title={isReady ? (isZh ? '抢卡成功已就绪' : 'GPU Acquired') : (isZh ? '热池锁定接力' : 'Warm-Pool Lock')}
+          title={
+            isReady
+              ? isZh
+                ? '抢卡成功已就绪'
+                : 'GPU Acquired'
+              : ticket.shared_pool
+                ? isZh
+                  ? '公共热池共享'
+                  : 'Shared Warm Pool'
+                : isZh
+                  ? '热池锁定接力'
+                  : 'Warm-Pool Lock'
+          }
           desc={
             isReady && ticket.session_id
-              ? isZh
-                ? `实例 ${ticket.session_id} 已锁定`
-                : `Session ${ticket.session_id} locked`
-              : isZh
-                ? `抢到后自动保活 ${ticket.hold_warm_min || 20}m 防回收`
-                : `Auto-held ${ticket.hold_warm_min || 20}m once grabbed`
+              ? ticket.shared_pool
+                ? isZh
+                  ? `实例 ${ticket.session_id} 已开放给所有 Agent`
+                  : `Session ${ticket.session_id} open to all Agents`
+                : isZh
+                  ? `实例 ${ticket.session_id} 已锁定`
+                  : `Session ${ticket.session_id} locked`
+              : ticket.shared_pool
+                ? isZh
+                  ? `抢到后进公共热池保活 ${ticket.hold_warm_min || 20}m（不锁卡）`
+                  : `Public warm pool ${ticket.hold_warm_min || 20}m (unlocked)`
+                : isZh
+                  ? `抢到后自动保活 ${ticket.hold_warm_min || 20}m 防回收`
+                  : `Auto-held ${ticket.hold_warm_min || 20}m once grabbed`
           }
           state={step3State}
         />

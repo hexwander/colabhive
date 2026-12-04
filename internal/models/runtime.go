@@ -85,6 +85,8 @@ type GPUGrabRequest struct {
 	AutoFallback          bool            `json:"auto_fallback,omitempty"`
 	Strategy              RoutingStrategy `json:"strategy,omitempty"`
 	AccountSelector       string          `json:"account_selector,omitempty"`
+	PreferredAccount      string          `json:"preferred_account,omitempty"` // Soft Colab account preference (tried #1 when ready, auto-spills over to pool)
+	StrictAccount         bool            `json:"strict_account,omitempty"`    // Hard-pin to AccountSelector without pool spillover
 	AllowedGroups         []string        `json:"allowed_groups,omitempty"`
 	Provider              ProviderType    `json:"provider,omitempty"`
 	GPUCount              int             `json:"gpu_count,omitempty"`
@@ -98,6 +100,7 @@ type GPUGrabRequest struct {
 	LeaseHolder           string          `json:"lease_holder,omitempty"`
 	LeaseTask             string          `json:"lease_task,omitempty"`
 	LeaseTTLMin           int             `json:"lease_ttl_min,omitempty"`
+	SharedPool            bool            `json:"shared_pool,omitempty"` // Grab into public unlocked warm pool so any Agent can claim in 0ms
 	StickyKey             string          `json:"sticky_key,omitempty"`
 	APIKeyID              string          `json:"api_key_id,omitempty"`
 	CallerName            string          `json:"caller_name,omitempty"`
@@ -112,6 +115,8 @@ type GPUGrabTicket struct {
 	Provider                ProviderType     `json:"provider,omitempty"`
 	Strategy                RoutingStrategy  `json:"strategy,omitempty"`
 	AccountSelector         string           `json:"account_selector,omitempty"`
+	PreferredAccount        string           `json:"preferred_account,omitempty"`
+	StrictAccount           bool             `json:"strict_account,omitempty"`
 	AllowExternalFallback   bool             `json:"allow_external_fallback,omitempty"`
 	MaxPriceUSDHr           float64          `json:"max_price_usd_hr,omitempty"`
 	StrictGPU               bool             `json:"strict_gpu,omitempty"`
@@ -120,6 +125,7 @@ type GPUGrabTicket struct {
 	CallerGroup             string           `json:"caller_group,omitempty"`
 	LeaseHolder             string           `json:"lease_holder,omitempty"`
 	LeaseTask               string           `json:"lease_task,omitempty"`
+	SharedPool              bool             `json:"shared_pool,omitempty"`
 	Status                  GrabTicketStatus `json:"status"`
 	StatusMessage           string           `json:"status_message,omitempty"`
 	LastError               string           `json:"last_error,omitempty"`
@@ -255,6 +261,7 @@ type KernelExecRequest struct {
 	AutoProvisionGPU        AcceleratorType    `json:"auto_provision_gpu,omitempty"`
 	StickyKey               string             `json:"sticky_key,omitempty"`
 	CallerName              string             `json:"caller_name,omitempty"`
+	LeaseHolder             string             `json:"lease_holder,omitempty"`
 	APIKeyID                string             `json:"api_key_id,omitempty"`
 	Strategy                RoutingStrategy    `json:"strategy,omitempty"`
 	AccountSelector         string             `json:"account_selector,omitempty"`
@@ -396,7 +403,8 @@ type SessionAllocRequest struct {
 	LeaseTask             string `json:"lease_task,omitempty"`
 	LeaseTTLMin           int    `json:"lease_ttl_min,omitempty"`
 	FromGrabQueue         bool   `json:"-"`
-	MaxSlowAttempts       int    `json:"-"` // When >0 (used by grab_queue), stop after N slow (503/timeout) account probes instead of serially stalling across all accounts.
+	SkipWarmPool          bool   `json:"-"` // Used by SharedPool producer grabs so they always acquire a fresh GPU instead of re-claiming an existing warm-pool card
+	MaxSlowAttempts       int    `json:"max_slow_attempts,omitempty"` // When >0, stop after N slow (503/timeout) account probes instead of serially stalling across all accounts.
 }
 
 // SessionFilter filters active/historical RuntimeSessions.

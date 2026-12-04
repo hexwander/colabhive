@@ -376,3 +376,81 @@ func handleSOCKS5Conn(c net.Conn, wantUser, wantPass string) {
 	go func() { _, _ = io.Copy(c, upstream); done <- struct{}{} }()
 	<-done
 }
+
+func TestParseProxyLineWebshareAndAllFormats(t *testing.T) {
+	cases := []struct {
+		name     string
+		line     string
+		proto    string
+		wantURL  string
+		wantKey  string
+		wantFail bool
+	}{
+		{
+			name:    "webshare host:port:user:pass",
+			line:    "198.51.100.10:5681:alice:secret123",
+			proto:   "http",
+			wantURL: "http://alice:secret123@198.51.100.10:5681",
+			wantKey: "198.51.100.10:5681",
+		},
+		{
+			name:    "webshare socks5 mode",
+			line:    "\uFEFF203.0.113.20:7517:bob:p@ss:word",
+			proto:   "socks5",
+			wantURL: "socks5://bob:p%40ss%3Aword@203.0.113.20:7517",
+			wantKey: "203.0.113.20:7517",
+		},
+		{
+			name:    "user:pass@host:port",
+			line:    "usr:pwd@198.51.100.30:8080",
+			proto:   "http",
+			wantURL: "http://usr:pwd@198.51.100.30:8080",
+			wantKey: "198.51.100.30:8080",
+		},
+		{
+			name:    "full url preserved",
+			line:    "socks5://u:p@198.51.100.40:1080",
+			proto:   "http",
+			wantURL: "socks5://u:p@198.51.100.40:1080",
+			wantKey: "198.51.100.40:1080",
+		},
+		{
+			name:    "open host:port",
+			line:    "198.51.100.50:3128",
+			proto:   "http",
+			wantURL: "http://198.51.100.50:3128",
+			wantKey: "198.51.100.50:3128",
+		},
+		{
+			name:    "blank and comment skipped",
+			line:    "   # comment line",
+			proto:   "http",
+			wantURL: "",
+			wantKey: "",
+		},
+		{
+			name:     "invalid garbage",
+			line:     "not_a_proxy_at_all",
+			proto:    "http",
+			wantFail: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			u, key, err := ParseProxyLine(tc.line, tc.proto)
+			if tc.wantFail {
+				if err == nil {
+					t.Fatalf("expected error for %q, got url=%q", tc.line, u)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error for %q: %v", tc.line, err)
+			}
+			if u != tc.wantURL || key != tc.wantKey {
+				t.Fatalf("ParseProxyLine(%q) = (%q, %q), want (%q, %q)", tc.line, u, key, tc.wantURL, tc.wantKey)
+			}
+		})
+	}
+}

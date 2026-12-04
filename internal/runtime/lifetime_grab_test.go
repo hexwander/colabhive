@@ -899,13 +899,16 @@ func TestGrabQueueParallelMultiAccountProbingAndFast503Recovery(t *testing.T) {
 	origIntervals := grabBaseIntervals
 	origJitter := grabJitterFactor
 	origLimit := grabWorkerLimit
+	origHedge := grabHedgeWidth
 	grabBaseIntervals = []time.Duration{50 * time.Millisecond}
 	grabJitterFactor = 0
 	grabWorkerLimit = 3
+	grabHedgeWidth = 1
 	defer func() {
 		grabBaseIntervals = origIntervals
 		grabJitterFactor = origJitter
 		grabWorkerLimit = origLimit
+		grabHedgeWidth = origHedge
 	}()
 
 	ctx := context.Background()

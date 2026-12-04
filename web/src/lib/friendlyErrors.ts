@@ -50,13 +50,45 @@ export function formatFriendlyAppError(rawInput: unknown, zh: boolean): Friendly
   const gpu = extractGpuTier(raw);
   const gpuLabel = gpu || (zh ? '目标' : 'target');
 
-  // 1. User cancelled launch
+  // 1. User cancelled launch (never promise "0 CU" without a backend cleanup receipt)
   if (low.includes('context canceled') || low.includes('launch canceled') || low.includes('已取消')) {
     return {
       title: zh ? '已取消启动' : 'Launch Canceled',
       summary: zh
-        ? '本次启动已安全中止，没有占用云端显卡，也没有消耗任何 CU 额度。'
-        : 'Startup was canceled cleanly with zero GPU allocation or CU usage.',
+        ? '已中止本次部署；显卡保留或释放状态以卡片回执为准。'
+        : 'Deployment was canceled; check the card receipt for GPU retain/release status.',
+      canQueueRetry: false,
+      gpu,
+      raw,
+    };
+  }
+
+  // 1a. Model VRAM incompatibility (distinct from capacity shortage — never suggest waitlist or undersized T4!)
+  if (low.includes('model_vram_incompatible') || low.includes('below model minimum')) {
+    return {
+      title: zh ? '所选显卡显存低于模型最低要求' : 'Selected GPU VRAM Below Model Requirement',
+      summary: zh
+        ? '当前选择的显卡显存不足以运行该模型权重，为防止下载完成后 OOM 崩溃已拦截提交。'
+        : 'The selected GPU does not have enough VRAM for this model; launch was blocked to prevent OOM.',
+      suggestion: zh
+        ? '请换选更大显存的显卡（如 L4 24GB / A100 / G4 96GB），或在确认知晓风险后手动勾选忽略显存校验。'
+        : 'Pick a larger GPU (L4 24GB / A100 / G4 96GB) or explicitly confirm the VRAM override.',
+      canQueueRetry: false,
+      gpu,
+      raw,
+    };
+  }
+
+  // 1a2. Reused or ask-policy session lost mid-run
+  if (low.includes('session_lost_awaiting_decision')) {
+    return {
+      title: zh ? '云端显卡已断开，等待你决定' : 'Cloud GPU Session Disconnected',
+      summary: zh
+        ? '已按你的策略停止续跑，没有自动为你新开付费显卡。'
+        : 'Stopped as configured without allocating a new paid GPU automatically.',
+      suggestion: zh
+        ? '可点击「重启」另开新卡恢复，或点击「停止」清理此卡片。'
+        : 'Click Restart to resume on a fresh GPU, or Stop to clear this card.',
       canQueueRetry: false,
       gpu,
       raw,
@@ -98,11 +130,11 @@ export function formatFriendlyAppError(rawInput: unknown, zh: boolean): Friendly
         ? `候补抢卡超时：Google Colab 仍未放出 ${gpuLabel} 显卡`
         : `GPU Waitlist Timed Out for ${gpuLabel}`,
       summary: zh
-        ? '在设定的等待时间内，Google Colab 当前机房持续缺卡，已自动停止排队（0 消耗）。'
-        : 'Google Colab remained out of capacity through the configured wait window. Queue stopped cleanly with 0 CU burned.',
+        ? '在设定的等待时间内，Google Colab 当前机房持续缺卡，已停止排队（尚未分配显卡）。'
+        : 'Google Colab remained out of capacity through the wait window. Queue stopped before any GPU was allocated.',
       suggestion: zh
-        ? `建议改选 ${alternativeGpuHint(gpu, true)} 启动，或稍过几分钟后再次开启候补抢卡。`
-        : `Try switching to ${alternativeGpuHint(gpu, false)}, or retry waitlist in a few minutes.`,
+        ? `建议改选满足模型显存要求的其他档位（如 ${alternativeGpuHint(gpu, true)}），或稍后重新排队。`
+        : `Switch to another compatible GPU tier (${alternativeGpuHint(gpu, false)}) or retry waitlist later.`,
       canQueueRetry: true,
       gpu,
       raw,

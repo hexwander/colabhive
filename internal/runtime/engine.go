@@ -51,18 +51,21 @@ type Options struct {
 	DemoMode               bool
 	TunnelBaseURL          string
 	PublicAPIBaseURL       string
-	KeepaliveInterval      time.Duration
-	TunnelPingInterval     time.Duration
-	ResourcePollInterval   time.Duration
+	KeepaliveInterval       time.Duration
+	TunnelPingInterval      time.Duration
+	KernelKeepaliveInterval time.Duration
+	ResourcePollInterval    time.Duration
 	RemoteSyncInterval     time.Duration
 	PostAssignWarmup       time.Duration
 	AssignTimeout          time.Duration
 	FallbackAssignTimeout  time.Duration
+	GrabAssignTimeout      time.Duration
 	WSPreAcceptRetryDelay  time.Duration
 	WSProbeTimeout         time.Duration
 	DataDir                string
 	ArtifactsDir           string
 	DisableBackgroundLoops bool
+	StartupReapGrace       time.Duration
 	HTTPClientFactory      func(proxyURL string) (*http.Client, *websocket.Dialer, error)
 	BlockPrivateLANSSH     bool
 }
@@ -76,12 +79,21 @@ type sessionMemState struct {
 	installedPkgs  []string
 	workerCmd      string
 	workerLog      strings.Builder
-	lastLogFile    string
-	lastLogByteLen int
-	activeExecs    int
+	lastLogFile             string
+	lastLogByteLen          int
+	activeExecs             int
+	lastKernelKeepaliveAt   time.Time
+	kernelKeepaliveInFlight bool
 }
 
 // Engine implements models.RuntimeEngine depending solely on models interfaces.
+type pendingUnassignEntry struct {
+	accountID string
+	endpoint  string
+	addedAt   time.Time
+	attempts  int
+}
+
 type Engine struct {
 	st   models.Store
 	pool models.AccountPoolService
@@ -103,10 +115,12 @@ type Engine struct {
 	drainOwners      map[string]drainOwner
 	inFlightMu       sync.Mutex
 	inFlightEps      map[string]map[string]bool
+	pendingUnassign  map[string]pendingUnassignEntry
 	inFlightProv     map[string]int
 	drainingAccs     map[string]int
 	expMu            sync.Mutex
 	syncMu           sync.Mutex
+	syncCursor       int
 	syncAsyncMu      sync.Mutex
 	syncAsyncRunning bool
 	syncAsyncPending bool
@@ -117,12 +131,16 @@ type Engine struct {
 	grabMu           sync.Mutex
 	grabPersistMu    sync.Mutex
 	grabQueue        *gpuGrabQueue
+	rateLimitHits    int
+	rateLimitUntil   time.Time
 
-	bgMu     sync.Mutex
-	bgClosed bool
-	bgCtx    context.Context
-	bgCancel context.CancelFunc
-	bgWg     sync.WaitGroup
+	bgMu             sync.Mutex
+	bgClosed         bool
+	bgCtx            context.Context
+	bgCancel         context.CancelFunc
+	bgWg             sync.WaitGroup
+	bootedAt         time.Time
+	startupReapGrace time.Duration
 }
 
 // NewEngine constructs a RuntimeEngine and starts background keepalive/telemetry watchdogs unless disabled.
@@ -158,6 +176,9 @@ func NewConcreteEngine(
 	if opts.TunnelPingInterval <= 0 {
 		opts.TunnelPingInterval = 60 * time.Second
 	}
+	if opts.KernelKeepaliveInterval <= 0 {
+		opts.KernelKeepaliveInterval = 3 * time.Minute
+	}
 	if opts.ResourcePollInterval <= 0 {
 		opts.ResourcePollInterval = 10 * time.Second
 	}
@@ -168,7 +189,10 @@ func NewConcreteEngine(
 		opts.AssignTimeout = 90 * time.Second
 	}
 	if opts.FallbackAssignTimeout <= 0 {
-		opts.FallbackAssignTimeout = 28 * time.Second
+		opts.FallbackAssignTimeout = 20 * time.Second
+	}
+	if opts.GrabAssignTimeout <= 0 {
+		opts.GrabAssignTimeout = 25 * time.Second
 	}
 	if opts.WSPreAcceptRetryDelay <= 0 {
 		opts.WSPreAcceptRetryDelay = 1200 * time.Millisecond
@@ -181,24 +205,31 @@ func NewConcreteEngine(
 	}
 	_ = os.MkdirAll(opts.ArtifactsDir, 0o755)
 
+	startupGrace := opts.StartupReapGrace
+	if startupGrace == 0 && !opts.DisableBackgroundLoops {
+		startupGrace = 2 * time.Minute
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	eng := &Engine{
-		st:            st,
-		pool:          pool,
-		rtr:           rtr,
-		hub:           hub,
-		opts:          opts,
-		memState:      make(map[string]*sessionMemState),
-		sshClients:    make(map[string]*sshtunnel.Client),
-		sshHostKeyFPs: make(map[string]string),
-		sshHostPool:   sshtunnel.NewHostConnManager(),
-		sshAccLocks:   make(map[string]*sync.Mutex),
-		sessLocks:     make(map[string]*sync.Mutex),
-		inFlightEps:   make(map[string]map[string]bool),
-		inFlightProv:  make(map[string]int),
-		drainingAccs:  make(map[string]int),
-		bgCtx:         ctx,
-		bgCancel:      cancel,
+		st:               st,
+		pool:             pool,
+		rtr:              rtr,
+		hub:              hub,
+		opts:             opts,
+		memState:         make(map[string]*sessionMemState),
+		sshClients:       make(map[string]*sshtunnel.Client),
+		sshHostKeyFPs:    make(map[string]string),
+		sshHostPool:      sshtunnel.NewHostConnManager(),
+		sshAccLocks:      make(map[string]*sync.Mutex),
+		sessLocks:        make(map[string]*sync.Mutex),
+		inFlightEps:      make(map[string]map[string]bool),
+		inFlightProv:     make(map[string]int),
+		drainingAccs:     make(map[string]int),
+		bgCtx:            ctx,
+		bgCancel:         cancel,
+		bootedAt:         warmPoolNow(),
+		startupReapGrace: startupGrace,
 	}
 
 	if drainerSetter, ok := pool.(interface {
@@ -215,16 +246,36 @@ func NewConcreteEngine(
 	return eng
 }
 
+func (e *Engine) isShuttingDown() bool {
+	e.bgMu.Lock()
+	closed := e.bgClosed
+	e.bgMu.Unlock()
+	return closed
+}
+
+func (e *Engine) inStartupReapGrace(now time.Time) bool {
+	if e.startupReapGrace <= 0 || e.bootedAt.IsZero() {
+		return false
+	}
+	return now.Before(e.bootedAt.Add(e.startupReapGrace))
+}
+
 // Close gracefully terminates background keepalive and resource-polling goroutines.
 func (e *Engine) Close() error {
+	// Freeze and persist the grab queue BEFORE cancelling bgCtx so in-flight workers know
+	// shutdown is underway (never marking interrupted probes as failed or discarding a just-won GPU).
+	e.freezeGrabQueueForShutdown()
+
 	e.bgMu.Lock()
 	e.bgClosed = true
 	if e.bgCancel != nil {
 		e.bgCancel()
 	}
 	e.bgMu.Unlock()
-	e.closeGrabQueue()
+
 	e.bgWg.Wait()
+	// Final durable flush after all grab workers exit so any just-won READY ticket is saved.
+	e.flushGrabQueueOnShutdown()
 	e.closeAllSSHClients()
 	if e.sshHostPool != nil {
 		e.sshHostPool.CloseAll()
@@ -540,6 +591,15 @@ func (e *Engine) clearEndpointInFlight(accountID string, endpoint string) {
 	e.inFlightMu.Unlock()
 }
 
+func (e *Engine) hasInFlightProvision(accountID string) bool {
+	if accountID == "" {
+		return false
+	}
+	e.inFlightMu.Lock()
+	defer e.inFlightMu.Unlock()
+	return e.inFlightProv != nil && e.inFlightProv[accountID] > 0
+}
+
 func (e *Engine) isEndpointInFlight(accountID string, endpoint string) bool {
 	if endpoint == "" {
 		return false
@@ -577,6 +637,30 @@ func (e *Engine) isDemoSession(acc *models.Account, sess *models.RuntimeSession)
 	return false
 }
 
+// IsProxyGrabOnly reports whether the active RouterPolicy routes ONLY control-plane / GPU-grab
+// traffic (`OAuth`, `/tun/m/assign`, `assignments`, `unassign`) through per-account proxies while
+// connecting directly to `*.prod.r.colab.dev` for fast, zero-proxy-bandwidth runtime data traffic.
+func (e *Engine) IsProxyGrabOnly(ctx context.Context) bool {
+	if e == nil || e.rtr == nil {
+		return false
+	}
+	pol, err := e.rtr.GetPolicy(ctx)
+	if err != nil || pol == nil {
+		return false
+	}
+	return pol.ProxyGrabOnly
+}
+
+func (e *Engine) resolveDataPlaneProxyURL(ctx context.Context, controlProxyURL string) string {
+	if strings.TrimSpace(controlProxyURL) == "" {
+		return ""
+	}
+	if e.IsProxyGrabOnly(ctx) {
+		return ""
+	}
+	return controlProxyURL
+}
+
 // buildClientAndDialer creates an HTTP client and WebSocket dialer strictly pinned to proxyURL.
 func (e *Engine) buildClientAndDialer(proxyURL string) (*http.Client, *websocket.Dialer, error) {
 	if e.opts.HTTPClientFactory != nil {
@@ -584,7 +668,7 @@ func (e *Engine) buildClientAndDialer(proxyURL string) (*http.Client, *websocket
 	}
 
 	transport := &http.Transport{
-		Proxy:                 nil, // Never inherit ambient HTTP_PROXY when account is direct or pinned!
+		Proxy:                 nil, // Overridden below: pinned account proxy when set, ProxyFromEnvironment when direct.
 		DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          32,
@@ -597,7 +681,10 @@ func (e *Engine) buildClientAndDialer(proxyURL string) (*http.Client, *websocket
 	}
 
 	trimmed := strings.TrimSpace(proxyURL)
-	if trimmed != "" && !strings.EqualFold(trimmed, "direct") && !strings.HasPrefix(trimmed, "demo://") {
+	if trimmed == "" || strings.EqualFold(trimmed, "direct") {
+		transport.Proxy = http.ProxyFromEnvironment
+		wsDialer.Proxy = http.ProxyFromEnvironment
+	} else if !strings.HasPrefix(trimmed, "demo://") {
 		parsed, err := url.Parse(trimmed)
 		if err != nil {
 			return nil, nil, fmt.Errorf("invalid proxy URL %q: %w", trimmed, err)
@@ -923,6 +1010,7 @@ func (e *Engine) CreateSession(ctx context.Context, req models.SessionAllocReque
 
 	var lastErr error
 	triedPairs := make(map[string]bool)
+	retriedProxySwitch := make(map[string]bool)
 	slowAttempts := 0
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
@@ -1011,7 +1099,12 @@ func (e *Engine) CreateSession(ctx context.Context, req models.SessionAllocReque
 				return
 			}
 			lastErr = provErr
-			e.classifyAndRecordProvisionFailure(ctx, acc, assignedTier, pairKey, provErr, &req)
+			proxySwitched := e.classifyAndRecordProvisionFailure(ctx, acc, assignedTier, pairKey, provErr, &req)
+			if proxySwitched && !retriedProxySwitch[pairKey] {
+				retriedProxySwitch[pairKey] = true
+				delete(triedPairs, pairKey)
+				return
+			}
 			if req.MaxSlowAttempts > 0 && isSlowCapacityProbeFailure(provErr, provDur) {
 				slowAttempts++
 				if slowAttempts >= req.MaxSlowAttempts {
@@ -1045,15 +1138,15 @@ func (e *Engine) classifyAndRecordProvisionFailure(
 	pairKey string,
 	provErr error,
 	req *models.SessionAllocRequest,
-) {
+) (proxySwitched bool) {
 	if acc == nil || req == nil || provErr == nil {
-		return
+		return false
 	}
 	if acc.EffectiveProvider() != models.ProviderColab {
 		// Legacy non-Colab account rows cannot run Colab tunnel `/tun/m/assign`:
 		// gracefully skip to the next Colab candidate WITHOUT poisoning the row.
 		req.ExcludedAccountIDs = appendUniqueStr(req.ExcludedAccountIDs, acc.ID)
-		return
+		return false
 	}
 
 	// 1. Jupyter kernel bootstrap failure after /tun/m/assign succeeded -> 2m tier cooldown + exclude acc:tier.
@@ -1061,16 +1154,17 @@ func (e *Engine) classifyAndRecordProvisionFailure(
 	if errors.As(provErr, &kbErr) {
 		e.markGPUEntitlementSafe(ctx, acc.ID, assignedTier, models.EntitlementCooldown, provErr.Error(), 2*time.Minute)
 		req.ExcludedAccountTiers = appendUniqueStr(req.ExcludedAccountTiers, pairKey)
-		return
+		return false
 	}
 
 	// 1b. Out-of-stock / capacity probe timeout on POST /tun/m/assign after Step 1 GET succeeded ->
-	// cool down ONLY acc:tier (2m) so the healthy account immediately falls back to the next GPU tier!
+	// cool down ONLY acc:tier using adaptive stockout cooldown (12s normally; widens automatically
+	// to 30s/45s only if the pool actually observes HTTP 429 rate limits).
 	var capTimeoutErr *assignCapacityTimeoutError
 	if errors.As(provErr, &capTimeoutErr) {
-		e.markGPUEntitlementSafe(ctx, acc.ID, assignedTier, models.EntitlementCooldown, provErr.Error(), 2*time.Minute)
+		e.markGPUEntitlementSafe(ctx, acc.ID, assignedTier, models.EntitlementCooldown, provErr.Error(), e.effectiveStockoutCooldown(time.Now().UTC()))
 		req.ExcludedAccountTiers = appendUniqueStr(req.ExcludedAccountTiers, pairKey)
-		return
+		return false
 	}
 
 	// 2. Explicit HTTP status errors from Colab backend.
@@ -1080,43 +1174,49 @@ func (e *Engine) classifyAndRecordProvisionFailure(
 		case stErr.StatusCode == http.StatusUnauthorized || stErr.StatusCode == http.StatusForbidden:
 			e.markAccountHealthSafe(ctx, acc.ID, models.HealthAuthExpired, fmt.Sprintf("HTTP %d auth rejected", stErr.StatusCode), 30*time.Minute)
 			req.ExcludedAccountIDs = appendUniqueStr(req.ExcludedAccountIDs, acc.ID)
-			return
+			return false
 
 		case stErr.StatusCode == http.StatusTooManyRequests:
+			e.recordGrabRateLimitHit(time.Now().UTC())
 			e.markAccountHealthSafe(ctx, acc.ID, models.HealthCooldownRateLimit, fmt.Sprintf("HTTP 429 rate limited: %s", sanitizeHTTPStatusBody(stErr.StatusCode, stErr.Body)), 5*time.Minute)
 			req.ExcludedAccountIDs = appendUniqueStr(req.ExcludedAccountIDs, acc.ID)
-			return
+			return false
 
 		case stErr.StatusCode == http.StatusPreconditionFailed:
 			e.markAccountHealthSafe(ctx, acc.ID, models.HealthMaxConcurrency, "HTTP 412 TooManyAssignments", 10*time.Minute)
 			req.ExcludedAccountIDs = appendUniqueStr(req.ExcludedAccountIDs, acc.ID)
-			return
+			return false
 
 		case stErr.StatusCode == http.StatusBadRequest:
 			e.markGPUEntitlementSafe(ctx, acc.ID, assignedTier, models.EntitlementTierRestricted, "HTTP 400 accelerator entitlement rejected", 30*time.Minute)
 			req.ExcludedAccountTiers = appendUniqueStr(req.ExcludedAccountTiers, pairKey)
-			return
+			return false
 
 		case stErr.StatusCode == http.StatusServiceUnavailable:
-			// Colab A100/G4/H100 503 stockouts flicker open & closed within seconds; a 45s per-account
-			// cooldown prevents hammering any single account while recovering 2x faster than a 90s lockout.
-			e.markGPUEntitlementSafe(ctx, acc.ID, assignedTier, models.EntitlementCooldown, fmt.Sprintf("HTTP %d transient capacity/backend error", stErr.StatusCode), 45*time.Second)
+			// HTTP 503 means zone stockout (NOT rate limiting): use adaptive short cooldown (12s normal,
+			// auto-widening to 30s/45s only when real HTTP 429s occur) so brief GPU openings are caught!
+			e.markGPUEntitlementSafe(ctx, acc.ID, assignedTier, models.EntitlementCooldown, fmt.Sprintf("HTTP %d transient capacity/backend error", stErr.StatusCode), e.effectiveStockoutCooldown(time.Now().UTC()))
 			req.ExcludedAccountTiers = appendUniqueStr(req.ExcludedAccountTiers, pairKey)
-			return
+			return false
 
 		default: // 500, 502, 504, 404, 409, etc.
-			e.markGPUEntitlementSafe(ctx, acc.ID, assignedTier, models.EntitlementCooldown, fmt.Sprintf("HTTP %d transient capacity/backend error", stErr.StatusCode), 2*time.Minute)
+			transientCool := 25 * time.Second
+			if e.isRateLimitThrottled(time.Now().UTC()) {
+				transientCool = 45 * time.Second
+			}
+			e.markGPUEntitlementSafe(ctx, acc.ID, assignedTier, models.EntitlementCooldown, fmt.Sprintf("HTTP %d transient capacity/backend error", stErr.StatusCode), transientCool)
 			req.ExcludedAccountTiers = appendUniqueStr(req.ExcludedAccountTiers, pairKey)
-			return
+			return false
 		}
 	}
 
 	// 3. OAuth invalid_grant / missing refresh token / HTTP 429 on token endpoint.
 	lower := strings.ToLower(provErr.Error())
 	if strings.Contains(lower, "token refresh http 429") {
+		e.recordGrabRateLimitHit(time.Now().UTC())
 		e.markAccountHealthSafe(ctx, acc.ID, models.HealthCooldownRateLimit, provErr.Error(), 5*time.Minute)
 		req.ExcludedAccountIDs = appendUniqueStr(req.ExcludedAccountIDs, acc.ID)
-		return
+		return false
 	}
 	if isAuthFailureErr(provErr) {
 		fresh := e.lookupAccountBestEffort(ctx, acc.ID)
@@ -1124,19 +1224,234 @@ func (e *Engine) classifyAndRecordProvisionFailure(
 			e.markAccountHealthSafe(ctx, acc.ID, models.HealthAuthExpired, provErr.Error(), 30*time.Minute)
 		}
 		req.ExcludedAccountIDs = appendUniqueStr(req.ExcludedAccountIDs, acc.ID)
-		return
+		return false
 	}
 
 	// 4. Proxy / SOCKS5 / TLS / net.Error transport failures.
 	if isProxyOrNetworkFailure(provErr) {
+		if strings.TrimSpace(acc.ProxyID) != "" {
+			var alreadyRep interface{ ProxyFailureAlreadyReported() bool }
+			if errors.As(provErr, &alreadyRep) && alreadyRep.ProxyFailureAlreadyReported() {
+				// AcquireAccessToken already incremented the proxy's failure streak — NEVER double-count
+				// a single OAuth transport blip into an instant 2-strike disable!
+				e.markAccountHealthSafe(ctx, acc.ID, models.HealthProxyError, provErr.Error(), 20*time.Second)
+				req.ExcludedAccountIDs = appendUniqueStr(req.ExcludedAccountIDs, acc.ID)
+				return false
+			}
+			if ev := e.reportProxyFailure(ctx, acc, provErr.Error()); ev != nil {
+				// Auto-failover already switched account to a healthy backup proxy (or marked
+				// HealthProxyError + alerted UI if no healthy backup proxy remained).
+				if ev.Switched {
+					return true
+				}
+				req.ExcludedAccountIDs = appendUniqueStr(req.ExcludedAccountIDs, acc.ID)
+				return false
+			}
+			// First transient proxy blip: short 20s cooldown so the next probe confirms quickly
+			// whether the proxy is truly dead and triggers automatic backup switch.
+			e.markAccountHealthSafe(ctx, acc.ID, models.HealthProxyError, provErr.Error(), 20*time.Second)
+			req.ExcludedAccountIDs = appendUniqueStr(req.ExcludedAccountIDs, acc.ID)
+			return false
+		}
 		e.markAccountHealthSafe(ctx, acc.ID, models.HealthProxyError, provErr.Error(), 5*time.Minute)
 		req.ExcludedAccountIDs = appendUniqueStr(req.ExcludedAccountIDs, acc.ID)
-		return
+		return false
 	}
 
 	// 5. Fallback for malformed wire payloads / missing XSRF token -> 2m tier cooldown + exclude acc:tier.
 	e.markGPUEntitlementSafe(ctx, acc.ID, assignedTier, models.EntitlementCooldown, provErr.Error(), 2*time.Minute)
 	req.ExcludedAccountTiers = appendUniqueStr(req.ExcludedAccountTiers, pairKey)
+	return false
+}
+
+type proxyFailoverReporter interface {
+	ReportProxySuccess(proxyID string)
+	ReportProxyFailure(ctx context.Context, accountID string, failedProxyID string, reason string) *models.ProxyFailoverEvent
+}
+
+func (e *Engine) reportProxySuccess(proxyID string) {
+	if strings.TrimSpace(proxyID) == "" || e.pool == nil {
+		return
+	}
+	if rep, ok := e.pool.(proxyFailoverReporter); ok && rep != nil {
+		rep.ReportProxySuccess(proxyID)
+	}
+}
+
+func (e *Engine) reportProxyFailure(ctx context.Context, acc *models.Account, reason string) *models.ProxyFailoverEvent {
+	if acc == nil || strings.TrimSpace(acc.ProxyID) == "" || e.pool == nil {
+		return nil
+	}
+	if rep, ok := e.pool.(proxyFailoverReporter); ok && rep != nil {
+		return rep.ReportProxyFailure(ctx, acc.ID, acc.ProxyID, reason)
+	}
+	return nil
+}
+
+func (e *Engine) recordGrabRateLimitHit(now time.Time) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	e.grabMu.Lock()
+	if !e.rateLimitUntil.IsZero() && now.Before(e.rateLimitUntil) {
+		e.rateLimitHits++
+	} else {
+		e.rateLimitHits = 1
+	}
+	e.rateLimitUntil = now.Add(10 * time.Minute)
+	e.grabMu.Unlock()
+}
+
+func (e *Engine) isRateLimitThrottled(now time.Time) bool {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	e.grabMu.Lock()
+	throttled := !e.rateLimitUntil.IsZero() && now.Before(e.rateLimitUntil)
+	e.grabMu.Unlock()
+	return throttled
+}
+
+func (e *Engine) effectiveStockoutCooldown(now time.Time) time.Duration {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	e.grabMu.Lock()
+	hits := 0
+	if !e.rateLimitUntil.IsZero() && now.Before(e.rateLimitUntil) {
+		hits = e.rateLimitHits
+	}
+	e.grabMu.Unlock()
+	switch {
+	case hits >= 2:
+		return 45 * time.Second
+	case hits == 1:
+		return 30 * time.Second
+	default:
+		return 12 * time.Second
+	}
+}
+
+func (e *Engine) recordPendingUnassign(accountID, endpoint string) {
+	accID := strings.TrimSpace(accountID)
+	ep := strings.TrimSpace(endpoint)
+	if accID == "" || ep == "" {
+		return
+	}
+	e.markEndpointInFlight(accID, ep)
+	key := accID + "|" + ep
+	e.inFlightMu.Lock()
+	if e.pendingUnassign == nil {
+		e.pendingUnassign = make(map[string]pendingUnassignEntry)
+	}
+	if _, exists := e.pendingUnassign[key]; !exists {
+		e.pendingUnassign[key] = pendingUnassignEntry{
+			accountID: accID,
+			endpoint:  ep,
+			addedAt:   time.Now().UTC(),
+		}
+	}
+	e.inFlightMu.Unlock()
+}
+
+// sweepPendingUnassignEndpoints retries remote `/tun/m/unassign` for any endpoints whose initial
+// rollback or timed-out grab boundary cleanup failed transiently, preventing immortal orphan VMs.
+func (e *Engine) sweepPendingUnassignEndpoints(ctx context.Context) {
+	e.inFlightMu.Lock()
+	if len(e.pendingUnassign) == 0 {
+		e.inFlightMu.Unlock()
+		return
+	}
+	items := make([]pendingUnassignEntry, 0, len(e.pendingUnassign))
+	for _, it := range e.pendingUnassign {
+		items = append(items, it)
+	}
+	e.inFlightMu.Unlock()
+
+	for _, it := range items {
+		if ctx.Err() != nil {
+			return
+		}
+		key := it.accountID + "|" + it.endpoint
+		// Never unassign an endpoint if a committed live managed session now owns it.
+		if e.st != nil {
+			if sessions, lErr := e.st.ListSessions(ctx); lErr == nil {
+				owned := false
+				for _, s := range sessions {
+					if s != nil && s.AccountID == it.accountID && s.Endpoint == it.endpoint &&
+						!s.AdoptedExternal && s.Status != models.SessionStopped && s.Status != models.SessionLost {
+						owned = true
+						break
+					}
+				}
+				if owned {
+					e.inFlightMu.Lock()
+					delete(e.pendingUnassign, key)
+					e.inFlightMu.Unlock()
+					e.clearEndpointInFlight(it.accountID, it.endpoint)
+					continue
+				}
+			}
+		}
+		acc := e.lookupAccountBestEffort(ctx, it.accountID)
+		if acc == nil {
+			acc = &models.Account{ID: it.accountID}
+		}
+		uCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		tok, proxyURL, tErr := e.acquireCredentialsForTeardown(uCtx, acc)
+		if tErr == nil && tok != "" {
+			if hc, _, cErr := e.buildClientAndDialer(proxyURL); cErr == nil && hc != nil {
+				if uErr := e.unassignEndpoint(uCtx, hc, tok, it.endpoint); uErr == nil {
+					cancel()
+					e.inFlightMu.Lock()
+					delete(e.pendingUnassign, key)
+					e.inFlightMu.Unlock()
+					e.clearEndpointInFlight(it.accountID, it.endpoint)
+					continue
+				}
+			}
+		}
+		cancel()
+		e.inFlightMu.Lock()
+		if cur, ok := e.pendingUnassign[key]; ok {
+			cur.attempts++
+			if cur.attempts >= 30 || time.Since(cur.addedAt) > 2*time.Hour {
+				delete(e.pendingUnassign, key)
+				e.inFlightMu.Unlock()
+				e.clearEndpointInFlight(it.accountID, it.endpoint)
+				continue
+			}
+			e.pendingUnassign[key] = cur
+		}
+		e.inFlightMu.Unlock()
+	}
+}
+
+func (e *Engine) reconcileTimedOutGrabAsync(accountID, assignURL, accessToken string, hc *http.Client) {
+	e.bgMu.Lock()
+	if e.bgClosed || e.bgCtx == nil || e.bgCtx.Err() != nil {
+		e.bgMu.Unlock()
+		return
+	}
+	baseCtx := e.bgCtx
+	e.bgWg.Add(1)
+	e.bgMu.Unlock()
+
+	go func() {
+		defer e.bgWg.Done()
+		recCtx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
+		defer cancel()
+		recon, rErr := e.doColabAssignStep(recCtx, hc, http.MethodGet, assignURL, accessToken, "")
+		if rErr == nil && recon != nil && strings.TrimSpace(recon.Endpoint) != "" {
+			ep := strings.TrimSpace(recon.Endpoint)
+			unCtx, unCancel := context.WithTimeout(baseCtx, 12*time.Second)
+			uErr := e.unassignEndpoint(unCtx, hc, accessToken, ep)
+			unCancel()
+			if uErr != nil {
+				e.recordPendingUnassign(accountID, ep)
+			}
+		}
+	}()
 }
 
 func isSlowCapacityProbeFailure(err error, dur time.Duration) bool {
@@ -1193,6 +1508,9 @@ func isProxyOrNetworkFailure(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
 	var netErr net.Error
 	if errors.As(err, &netErr) {
 		return true
@@ -1206,6 +1524,9 @@ func isProxyOrNetworkFailure(err error) bool {
 		return true
 	}
 	lower := strings.ToLower(err.Error())
+	if strings.HasSuffix(strings.TrimSpace(lower), ": eof") {
+		return true
+	}
 	for _, pat := range []string{
 		"invalid proxy url",
 		"socks5",
@@ -1386,6 +1707,39 @@ func (e *Engine) selectCandidate(ctx context.Context, req models.SessionAllocReq
 	return nil, "", errors.New("no accounts available in pool")
 }
 
+func effectiveGrabStepTimeouts(fromGrabQueue bool, hasProxy bool, baseAssignTimeout, baseGrabTimeout time.Duration) (step1Timeout, postTimeout time.Duration) {
+	step1Timeout = 20 * time.Second
+	if fromGrabQueue {
+		if hasProxy {
+			step1Timeout = 15 * time.Second
+		} else {
+			step1Timeout = 8 * time.Second
+		}
+	}
+	postTimeout = baseAssignTimeout
+	if postTimeout <= 0 {
+		postTimeout = 90 * time.Second
+	}
+	if fromGrabQueue {
+		grabTimeout := baseGrabTimeout
+		if grabTimeout <= 0 {
+			grabTimeout = 25 * time.Second
+		}
+		if hasProxy && grabTimeout >= 5*time.Second && grabTimeout < 30*time.Second {
+			// High-RTT overseas SOCKS5/HTTP proxies add 2-5s round-trip overhead; give real GPU
+			// commits enough headroom so winning A100 allocations aren't cut off and unassigned.
+			grabTimeout += 5 * time.Second
+			if grabTimeout > 30*time.Second {
+				grabTimeout = 30 * time.Second
+			}
+		}
+		if grabTimeout < postTimeout {
+			postTimeout = grabTimeout
+		}
+	}
+	return step1Timeout, postTimeout
+}
+
 func (e *Engine) provisionOnAccount(
 	ctx context.Context,
 	acc *models.Account,
@@ -1428,8 +1782,11 @@ func (e *Engine) provisionOnAccount(
 
 	assignURL := e.buildAssignURL(nbh, tier, spec, req.HighMem)
 
-	// Step 1: Pre-Flight XSRF GET /tun/m/assign (metadata call; bound to 20s so it never hangs 15m).
-	step1Ctx, cancelStep1 := context.WithTimeout(ctx, 20*time.Second)
+	// Step 1: Pre-Flight XSRF GET /tun/m/assign (metadata call; fast 8s cap for direct grab probes,
+	// 15s for proxied grab probes whose multi-hop SOCKS5/HTTP RTT can be 1.5-3.0s, 20s otherwise).
+	hasProxy := strings.TrimSpace(proxyURL) != ""
+	step1Timeout, basePostTimeout := effectiveGrabStepTimeouts(req.FromGrabQueue, hasProxy, e.opts.AssignTimeout, e.opts.GrabAssignTimeout)
+	step1Ctx, cancelStep1 := context.WithTimeout(ctx, step1Timeout)
 	step1Wire, err := e.doColabAssignStep(step1Ctx, httpClient, http.MethodGet, assignURL, accessToken, "")
 	cancelStep1()
 	if err != nil {
@@ -1437,6 +1794,16 @@ func (e *Engine) provisionOnAccount(
 			return nil, ctx.Err()
 		}
 		return nil, err
+	}
+	if acc.ProxyID != "" {
+		e.reportProxySuccess(acc.ProxyID)
+	}
+	if acc.Health == models.HealthProxyError {
+		nextHealth := models.HealthHealthy
+		if acc.ActiveAssignments > 0 {
+			nextHealth = models.HealthActiveWorking
+		}
+		e.markAccountHealthSafe(ctx, acc.ID, nextHealth, "", 0)
 	}
 
 	var finalWire *assignResponseWire
@@ -1458,19 +1825,19 @@ func (e *Engine) provisionOnAccount(
 		}
 
 		// Step 2: Commit Allocation POST /tun/m/assign with X-Goog-Colab-Token.
-		// When auto_fallback has lower GPU tiers ready behind `tier`, tighten the single-tier
-		// out-of-stock probe timeout to FallbackAssignTimeout (default 28s) so stockout failover
-		// switches 3x-6x faster without waiting for a 90s-180s upstream stall!
-		postTimeout := e.opts.AssignTimeout
-		if postTimeout <= 0 {
-			postTimeout = 90 * time.Second
-		}
+		// - Background Grab Queue probes use GrabAssignTimeout (default 25s direct / 30s proxied) EVEN with strict_gpu=true:
+		//   real Colab A100 allocations normally respond in 6-8s but can take 15-24s during peak congestion,
+		//   while true stockouts hang indefinitely (or return 503).
+		// - Auto-fallback calls with lower tiers behind `tier` use FallbackAssignTimeout (default 20s).
+		postTimeout := basePostTimeout
 		if fastFallbackProbe {
 			fbTimeout := e.opts.FallbackAssignTimeout
 			if fbTimeout <= 0 {
-				fbTimeout = 28 * time.Second
+				fbTimeout = 20 * time.Second
 			}
-			postTimeout = fbTimeout
+			if fbTimeout < postTimeout {
+				postTimeout = fbTimeout
+			}
 		}
 
 		postCtx, cancelPost := context.WithTimeout(ctx, postTimeout)
@@ -1489,26 +1856,42 @@ func (e *Engine) provisionOnAccount(
 					defer cancel()
 					recon, rErr := e.doColabAssignStep(recCtx, hc, http.MethodGet, aURL, aTok, "")
 					if rErr == nil && recon != nil && strings.TrimSpace(recon.Endpoint) != "" {
-						_ = e.unassignEndpoint(recCtx, hc, aTok, strings.TrimSpace(recon.Endpoint))
+						ep := strings.TrimSpace(recon.Endpoint)
+						unCtx, unCancel := context.WithTimeout(context.Background(), 12*time.Second)
+						uErr := e.unassignEndpoint(unCtx, hc, aTok, ep)
+						unCancel()
+						if uErr != nil {
+							e.recordPendingUnassign(accID, ep)
+						}
 					}
 				}(acc.ID, assignURL, accessToken, httpClient)
 				return nil, ctx.Err()
 			}
 			// On network/timeout errors or 502/504 gateway ambiguity, reconcile ONCE with a fast GET using
-			// the exact same `nbh` so a VM that finished committing right at the boundary is adopted
-			// instead of double-billed. Skip on explicit HTTP 503 where Google explicitly rejected assign.
+			// the exact same `nbh` so a VM that finished committing right at the boundary is never leaked.
+			// For background grab-queue timeouts, run boundary reconciliation ASYNCHRONOUSLY so the
+			// sliding-window grabber moves immediately to the next account (0ms stall, zero orphan leak).
 			var stErr *httpStatusError
-			if !errors.As(postErr, &stErr) || stErr.StatusCode == http.StatusBadGateway || stErr.StatusCode == http.StatusGatewayTimeout {
+			if req.FromGrabQueue && postTimedOut {
+				e.reconcileTimedOutGrabAsync(acc.ID, assignURL, accessToken, httpClient)
+			} else if !errors.As(postErr, &stErr) || stErr.StatusCode == http.StatusBadGateway || stErr.StatusCode == http.StatusGatewayTimeout {
 				reconTimeout := 8 * time.Second
-				if !fastFallbackProbe {
+				if req.FromGrabQueue {
+					reconTimeout = 5 * time.Second
+				} else if !fastFallbackProbe {
 					reconTimeout = 12 * time.Second
 				}
 				reconCtx, cancelRecon := context.WithTimeout(ctx, reconTimeout)
 				recon, rErr := e.doColabAssignStep(reconCtx, httpClient, http.MethodGet, assignURL, accessToken, "")
 				cancelRecon()
-				if rErr == nil && recon.Endpoint != "" && recon.RuntimeProxyInfo != nil {
-					step2Wire = recon
-					postErr = nil
+				if rErr == nil && recon != nil && recon.Endpoint != "" {
+					if recon.RuntimeProxyInfo != nil {
+						step2Wire = recon
+						postErr = nil
+					} else {
+						// Endpoint committed without runtimeProxyInfo: clean up so no orphan VM leaks!
+						e.recordPendingUnassign(acc.ID, strings.TrimSpace(recon.Endpoint))
+					}
 				}
 			}
 			if postErr != nil {
@@ -1526,6 +1909,14 @@ func (e *Engine) provisionOnAccount(
 	}
 
 	if finalWire == nil || finalWire.Endpoint == "" || finalWire.RuntimeProxyInfo == nil {
+		if finalWire != nil && strings.TrimSpace(finalWire.Endpoint) != "" {
+			ep := strings.TrimSpace(finalWire.Endpoint)
+			cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			if uErr := e.unassignEndpoint(cleanCtx, httpClient, accessToken, ep); uErr != nil {
+				e.recordPendingUnassign(acc.ID, ep)
+			}
+			cleanCancel()
+		}
 		return nil, errors.New("colab /tun/m/assign returned incomplete runtimeProxyInfo")
 	}
 
@@ -1543,10 +1934,12 @@ func (e *Engine) provisionOnAccount(
 		}
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
-		// Keep endpoint tracked in `inFlightEps` if rollback unassign fails so `StopManagedSessionsForAccount`
-		// can retry unassigning it before account revocation/deletion completes!
+		// If rollback unassign fails transiently, enqueue in `pendingUnassign` so the watchdog
+		// automatically retries unassigning it on subsequent ticks instead of leaking an orphan VM!
 		if uErr := e.unassignEndpoint(cleanupCtx, httpClient, accessToken, finalWire.Endpoint); uErr == nil {
 			e.clearEndpointInFlight(acc.ID, finalWire.Endpoint)
+		} else {
+			e.recordPendingUnassign(acc.ID, finalWire.Endpoint)
 		}
 	}()
 
@@ -1572,8 +1965,18 @@ func (e *Engine) provisionOnAccount(
 	proxyBaseURL := strings.TrimRight(finalWire.RuntimeProxyInfo.URL, "/")
 	proxyTok := finalWire.RuntimeProxyInfo.Token
 
-	// Bootstrap persistent Jupyter notebook session & kernel on the VM proxy.
-	kernelID, jupSessID, kErr := e.bootstrapJupyterKernel(ctx, httpClient, proxyBaseURL, proxyTok)
+	dataHTTPClient, dataWSDialer := httpClient, wsDialer
+	if dataProxyURL := e.resolveDataPlaneProxyURL(ctx, proxyURL); dataProxyURL != proxyURL {
+		if dh, dw, dErr := e.buildClientAndDialer(dataProxyURL); dErr == nil {
+			dataHTTPClient, dataWSDialer = dh, dw
+		}
+	}
+
+	// Bootstrap persistent Jupyter notebook session & kernel on the VM proxy with a bounded 30s
+	// timeout so a stalled proxy/kernel startup can never pin a grab worker for 15 minutes.
+	bootCtx, bootCancel := context.WithTimeout(ctx, 30*time.Second)
+	kernelID, jupSessID, kErr := e.bootstrapJupyterKernel(bootCtx, dataHTTPClient, proxyBaseURL, proxyTok)
+	bootCancel()
 	if kErr != nil {
 		return nil, &kernelBootstrapError{Endpoint: finalWire.Endpoint, Err: kErr}
 	}
@@ -1632,10 +2035,10 @@ func (e *Engine) provisionOnAccount(
 	createdSessID = sess.ID
 	mem := e.getOrCreateMemState(sess.ID, proxyTok)
 	// Run idempotent /content working-directory prelude silently.
-	_ = e.runSilentPrelude(ctx, wsDialer, acc, sess, mem)
+	_ = e.runSilentPrelude(ctx, dataWSDialer, acc, sess, mem)
 
 	// Sample initial out-of-band /api/colab/resources telemetry best-effort.
-	if res, rErr := e.fetchVMResources(ctx, httpClient, proxyBaseURL, proxyTok); rErr == nil && res != nil {
+	if res, rErr := e.fetchVMResources(ctx, dataHTTPClient, proxyBaseURL, proxyTok); rErr == nil && res != nil {
 		sess.Resources = res
 	}
 
@@ -2082,6 +2485,46 @@ func (e *Engine) StopManagedSessionsForAccount(ctx context.Context, accountID st
 	return firstErr
 }
 
+// HasWaitingConsumerForSession reports whether a scarce Colab GPU session has sufficient
+// remaining lifetime and at least one compatible active (non-SharedPool) consumer Agent waiting
+// in the grab queue right now (used by MCP to intercept destructive force_destroy calls and
+// hand off the scarce GPU in 0ms instead of destroying it).
+func (e *Engine) HasWaitingConsumerForSession(ctx context.Context, sess *models.RuntimeSession) bool {
+	if e == nil || sess == nil || sess.AdoptedExternal {
+		return false
+	}
+	if sess.Status == models.SessionStopped || sess.Status == models.SessionLost || sess.Status == models.SessionZombieAlert {
+		return false
+	}
+	acc := e.lookupAccountBestEffort(ctx, sess.AccountID)
+	if !isScarceColabWarmPoolEligible(sess, acc) || !hasSufficientWarmPoolLifetime(sess, acc, warmPoolNow()) {
+		return false
+	}
+	return e.hasCompatibleActiveGrabTicketForSession(sess, acc)
+}
+
+// IsScarceColabGPUProtectedFromMCPDestroy reports whether a live scarce Google Colab flagship GPU
+// (G4 / H100 / A100) should be shielded from destructive MCP `force_destroy=true` and duplicate
+// stop calls (e.g. an agent script hitting a local bug and running `finally: force_destroy=true`).
+// When WarmPoolScarceGPUs is enabled and the session is healthy with >= 2h remaining lifetime,
+// MCP stop calls sanitize VRAM and park/hand off in Warm Pool instead of permanently destroying
+// the VM. Desktop UI (`DELETE /api/v1/sessions/{id}?force=true`) and CLI `colab stop --force`
+// bypass MCP and retain full unconditional admin force-destroy control.
+func (e *Engine) IsScarceColabGPUProtectedFromMCPDestroy(ctx context.Context, sess *models.RuntimeSession) bool {
+	if e == nil || sess == nil || sess.AdoptedExternal {
+		return false
+	}
+	if sess.Status == models.SessionStopped || sess.Status == models.SessionLost || sess.Status == models.SessionZombieAlert {
+		return false
+	}
+	acc := e.lookupAccountBestEffort(ctx, sess.AccountID)
+	if !isScarceColabWarmPoolEligible(sess, acc) || !hasSufficientWarmPoolLifetime(sess, acc, warmPoolNow()) {
+		return false
+	}
+	enabled, _ := e.warmPoolPolicy(ctx)
+	return enabled
+}
+
 // StopSession stops a runtime session. By default it tears down immediately via ForceDestroySession.
 // When RouterPolicy.WarmPoolScarceGPUs is enabled and the session is a scarce Google Colab flagship GPU
 // (G4, H100, A100) not already parked in the warm pool, StopSession parks it in the warm pool via
@@ -2101,13 +2544,32 @@ func (e *Engine) StopSession(ctx context.Context, idOrName string) error {
 		e.deleteMemState(sess.ID)
 		return nil
 	}
+	if sess.AdoptedExternal && target != sess.ID && target != sess.Name && target != sess.Endpoint {
+		return fmt.Errorf("refusing to stop external Colab runtime %q (%s) without exact session ID, name, or endpoint", sess.Name, sess.ID)
+	}
 	acc := e.lookupAccountBestEffort(ctx, sess.AccountID)
 	if e.shouldParkInWarmPoolOnStop(ctx, sess, acc) {
 		if _, wErr := e.ReleaseToWarmPool(ctx, sess.ID, 0); wErr == nil {
 			return nil
 		}
 	}
-	return e.ForceDestroySession(ctx, idOrName)
+	// If StopSession chose direct teardown only because the session was ALREADY in WarmPoolHeld,
+	// fence the drain with a CAS check so a concurrent claim by a new Agent is never destroyed!
+	if sess.WarmPoolHeld {
+		snapLeaseID := sess.LeaseID
+		opID, dErr := e.beginSessionDrain(ctx, sess, snapLeaseID, false, models.TerminationUserStopped, func(cur *models.RuntimeSession) (bool, error) {
+			if !cur.WarmPoolHeld {
+				return false, models.ErrSessionLeaseMismatch
+			}
+			return true, nil
+		})
+		if dErr != nil || opID == "" {
+			return dErr
+		}
+		defer e.endSessionDrain(sess.ID, opID)
+		return e.destroyDrainingSession(ctx, sess, models.TerminationUserStopped, "", nil)
+	}
+	return e.ForceDestroySession(ctx, sess.ID)
 }
 
 func (e *Engine) StopSessionIfLease(ctx context.Context, idOrName, expectedLeaseID string) error {

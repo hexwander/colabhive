@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -15,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/colabhive/colabhive/internal/models"
@@ -152,25 +156,49 @@ func (e *Engine) fetchVMResourcesWithTimeout(
 	}, nil
 }
 
+var tunnelKeepaliveTimeout = 4 * time.Second
+
 func (e *Engine) pingTunnelKeepalive(ctx context.Context, client *http.Client, accessToken string, endpoint string) error {
 	if endpoint == "" {
 		return nil
 	}
-	ctxShort, cancel := context.WithTimeout(ctx, 10*time.Second)
+	timeout := tunnelKeepaliveTimeout
+	if timeout <= 0 {
+		timeout = 4 * time.Second
+	}
+	ctxShort, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	u := fmt.Sprintf("%s/tun/m/%s/keep-alive/?authuser=0", e.opts.TunnelBaseURL, url.PathEscape(endpoint))
-	req, err := http.NewRequestWithContext(ctxShort, http.MethodGet, u, nil)
+	// Match official googlecolab/colab-vscode & google-colab-cli TFE keep-alive path
+	// (`GET /tun/m/<endpoint>/keep-alive/` without `?authuser=0` + `X-Colab-Tunnel: Google`).
+	// TFE records LastActiveTime before forwarding to the VM; the VM often does not send a
+	// response body on this route, so a post-write read timeout is treated as TFE-accepted
+	// (while dial/TLS/proxy failures and HTTP 4xx/5xx still surface as errors).
+	var wroteReq atomic.Bool
+	traceCtx := httptrace.WithClientTrace(ctxShort, &httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				wroteReq.Store(true)
+			}
+		},
+	})
+	u := fmt.Sprintf("%s/tun/m/%s/keep-alive/", e.opts.TunnelBaseURL, url.PathEscape(endpoint))
+	req, err := http.NewRequestWithContext(traceCtx, http.MethodGet, u, nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("X-Colab-Tunnel", "Google")
 	req.Header.Set("X-Colab-Client-Agent", "colab-cli")
-	req.Header.Set("Accept", "application/json")
 
 	resp, err := client.Do(req)
 	if err != nil {
+		if wroteReq.Load() && ctx.Err() == nil {
+			var netErr net.Error
+			if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+				return nil
+			}
+		}
 		return err
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
@@ -179,6 +207,117 @@ func (e *Engine) pingTunnelKeepalive(ctx context.Context, client *http.Client, a
 		return nil
 	}
 	return fmt.Errorf("keep-alive HTTP %d", resp.StatusCode)
+}
+
+// maybeSendSilentKernelKeepalive sends a zero-GPU, zero-output silent `execute_request("pass")`
+// over the Jupyter WebSocket every KernelKeepaliveInterval (default 3m) when a live Colab VM
+// has no foreground execution (e.g. a background `nohup` training process burning 87% GPU or a
+// Warm Pool standby GPU). This refreshes Google Colab's Jupyter kernel `last_activity` and edge
+// proxy timer so Google's ~20-minute disconnected-kernel reaper does NOT kill active background
+// jobs or warm-pool GPUs — WITHOUT updating `LastExecutionAt` (preserving ColabHive's own idle
+// reclaim policies).
+func (e *Engine) maybeSendSilentKernelKeepalive(
+	ctx context.Context,
+	acc *models.Account,
+	sess *models.RuntimeSession,
+	now time.Time,
+) bool {
+	if sess == nil || sess.Endpoint == "" || sess.ProxyURL == "" || sess.KernelID == "" {
+		return false
+	}
+	// Allow BOTH SessionIdle AND SessionBusy: sync.go marks background `nohup` GPU training jobs
+	// as SessionBusy when gpuUtilPct > 5%, even though Jupyter's kernel itself is idle with zero
+	// foreground WS executions. Skip only non-live states or active foreground executions.
+	if (sess.Status != models.SessionIdle && sess.Status != models.SessionBusy) || e.sessionHasActiveExecutions(sess.ID) {
+		return false
+	}
+	interval := e.opts.KernelKeepaliveInterval
+	if interval <= 0 {
+		interval = 3 * time.Minute
+	}
+	mem := e.getOrCreateMemState(sess.ID, sess.ProxyToken)
+	mem.mu.Lock()
+	if mem.activeExecs > 0 || mem.kernelKeepaliveInFlight {
+		mem.mu.Unlock()
+		return false
+	}
+	lastAct := sess.CreatedAt
+	if sess.LastExecutionAt != nil && sess.LastExecutionAt.After(lastAct) {
+		lastAct = *sess.LastExecutionAt
+	}
+	if mem.lastKernelKeepaliveAt.After(lastAct) {
+		lastAct = mem.lastKernelKeepaliveAt
+	}
+	if !lastAct.IsZero() && now.Sub(lastAct) < interval {
+		mem.mu.Unlock()
+		return false
+	}
+	mem.kernelKeepaliveInFlight = true
+	mem.mu.Unlock()
+
+	defer func() {
+		mem.mu.Lock()
+		mem.kernelKeepaliveInFlight = false
+		mem.mu.Unlock()
+	}()
+
+	kaCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	proxyTok, _, wsDialer, pErr := e.prepareSessionProxyClient(kaCtx, acc, sess, mem)
+	if pErr != nil || proxyTok == "" || wsDialer == nil {
+		return false
+	}
+	kaReq := models.KernelExecRequest{
+		SessionID:               sess.ID,
+		Code:                    "pass",
+		Silent:                  true,
+		StoreHistory:            false,
+		IdleTimeoutSec:          8,
+		SuppressOutputBroadcast: true,
+	}
+	kaRes, err := e.executeOverJupyterWS(kaCtx, wsDialer, acc, sess, proxyTok, kaReq, false)
+	var proxyAuthErr *jupyterProxyAuthError
+	if err != nil && (errors.As(err, &proxyAuthErr) || isAuthFailureErr(err)) {
+		if refreshedTok, refreshedWS, rErr := e.forceRefreshSessionProxyToken(kaCtx, acc, sess, mem); rErr == nil && refreshedTok != "" && refreshedWS != nil {
+			kaRes, err = e.executeOverJupyterWS(kaCtx, refreshedWS, acc, sess, refreshedTok, kaReq, false)
+		}
+	}
+	if err != nil || kaRes == nil || kaRes.Status != "ok" {
+		return false
+	}
+	mem.mu.Lock()
+	mem.lastKernelKeepaliveAt = warmPoolNow()
+	mem.mu.Unlock()
+	return true
+}
+
+// hasRecentSilentKernelKeepalive reports whether a foreground Jupyter execution is currently
+// streaming or a silent Jupyter kernel `pass` heartbeat succeeded within the current interval
+// (+90s grace). Keeps KeepaliveHealthy accurate between 3-minute heartbeats when TFE /keep-alive/
+// returns non-2xx, without masking failures on sessions that have never completed a kernel heartbeat.
+func (e *Engine) hasRecentSilentKernelKeepalive(sessID string, now time.Time) bool {
+	if e == nil || strings.TrimSpace(sessID) == "" {
+		return false
+	}
+	e.mu.Lock()
+	mem := e.memState[sessID]
+	e.mu.Unlock()
+	if mem == nil {
+		return false
+	}
+	interval := e.opts.KernelKeepaliveInterval
+	if interval <= 0 {
+		interval = 3 * time.Minute
+	}
+	mem.mu.Lock()
+	active := mem.activeExecs > 0
+	lastKA := mem.lastKernelKeepaliveAt
+	mem.mu.Unlock()
+	if active {
+		return true
+	}
+	return !lastKA.IsZero() && now.Sub(lastKA) <= interval+90*time.Second
 }
 
 func (e *Engine) startBackgroundLoops() {
@@ -275,7 +414,11 @@ func (e *Engine) SweepKeepaliveAndZombiesOnce(ctx context.Context, includeTunnel
 		}
 	}
 
+	// Retry any failed rollback or timed-out grab boundary unassigns so orphan billing VMs never leak.
+	e.sweepPendingUnassignEndpoints(ctx)
+
 	now := warmPoolNow()
+	inStartupGrace := e.inStartupReapGrace(now)
 	for _, sess := range sessions {
 		if sess == nil || sess.Status == models.SessionStopped || sess.Status == models.SessionLost || sess.Status == models.SessionZombieAlert {
 			continue
@@ -286,20 +429,25 @@ func (e *Engine) SweepKeepaliveAndZombiesOnce(ctx context.Context, includeTunnel
 		}
 
 		// Retry teardown for any session stuck in SessionDraining (e.g., after a transient
-		// UnassignRuntime failure during warm-pool TTL reaping or ForceDestroySession) and
-		// NEVER send tunnel keepalives to draining sessions.
+		// UnassignRuntime failure during warm-pool TTL reaping or ForceDestroySession) with a
+		// bounded per-session timeout so one stalled unassign never blocks unrelated TTL reaps.
 		if sess.Status == models.SessionDraining {
-			_ = e.ForceDestroyIfDraining(ctx, sess.ID)
+			tdCtx, tdCancel := context.WithTimeout(ctx, 25*time.Second)
+			_ = e.ForceDestroyIfDraining(tdCtx, sess.ID)
+			tdCancel()
 			continue
 		}
 
 		// Scarce GPU Warm Pool TTL reaper: if an abandoned grab-queue reservation expired while
 		// other agents are waiting for the same GPU, rescue & hand it off in 0ms instead of destroying!
 		// Otherwise atomically claim & ForceDestroySession so warm-pool GPUs NEVER leak CU indefinitely.
-		if sess.WarmPoolHeld {
+		// During the startup grace window right after a ColabHive restart, defer destructive reaping
+		// so reconnecting Agents have time to claim READY grab tickets and renew leases.
+		if sess.WarmPoolHeld && !inStartupGrace {
 			if sess.WarmPoolUntil == nil || !now.Before(*sess.WarmPoolUntil) {
-				if strings.TrimSpace(sess.LeaseHolder) != "" && e.hasWaitingGrabTicketForGPU(sess.Accelerator, sess.APIKeyID) {
-					accWarm := e.lookupAccountBestEffort(ctx, sess.AccountID)
+				accWarm := e.lookupAccountBestEffort(ctx, sess.AccountID)
+				extendedForQueue := false
+				if e.hasCompatibleActiveGrabTicketForSession(sess, accWarm) {
 					if isScarceColabWarmPoolEligible(sess, accWarm) && hasSufficientWarmPoolLifetime(sess, accWarm, now) {
 						extUntil := now.Add(5 * time.Minute)
 						expectedLeaseID := sess.LeaseID
@@ -320,14 +468,33 @@ func (e *Engine) SweepKeepaliveAndZombiesOnce(ctx context.Context, includeTunnel
 						})
 						e.warmPoolMu.Unlock()
 						if unreserved != nil {
+							e.publishEvent(models.WSEventSessionUpdated, unreserved)
 							if _, _, handed := e.handoffWarmSessionToGrabQueue(ctx, unreserved); handed {
 								continue
 							}
+							// Compatible ticket may currently be mid-PROBING (not QUEUED yet): keep
+							// the extended warm card alive, nudge the queue, and still run keepalive!
+							e.notifyGrabQueueWarmPoolReady()
+							sess = unreserved
+							extendedForQueue = true
 						}
 					}
 				}
-				e.reapExpiredWarmPoolSession(ctx, sess.ID, now)
-				continue
+				if !extendedForQueue {
+					e.reapExpiredWarmPoolSession(ctx, sess.ID, now)
+					continue
+				}
+			} else if sess.Status == models.SessionIdle && strings.TrimSpace(sess.LeaseHolder) == "" && strings.TrimSpace(sess.LeaseID) == "" {
+				// Active 8s Warm-Pool Handoff: if an unlocked Warm Pool GPU is sitting idle while a
+				// compatible consumer grab ticket is waiting (e.g. missed release handoff while the
+				// ticket was mid-PROBING, or a pinned ticket was just unlocked), hand it off in <=8s!
+				accWarm := e.lookupAccountBestEffort(ctx, sess.AccountID)
+				if e.hasCompatibleActiveGrabTicketForSession(sess, accWarm) {
+					if _, _, handed := e.handoffWarmSessionToGrabQueue(ctx, sess); handed {
+						continue
+					}
+					e.notifyGrabQueueWarmPoolReady()
+				}
 			}
 		}
 
@@ -362,12 +529,12 @@ func (e *Engine) SweepKeepaliveAndZombiesOnce(ctx context.Context, includeTunnel
 					}); extErr == nil && extended != nil {
 						e.publishEvent(models.WSEventSessionUpdated, extended)
 					}
-				} else if sess.Status == models.SessionIdle {
+				} else if !inStartupGrace && sess.Status == models.SessionIdle {
 					if _, reclaimed, relErr := e.ReclaimIdleOrExpiredLeaseConditional(ctx, sess.ID, snapLeaseID, true, 0); reclaimed && relErr == nil {
 						continue
 					}
 				}
-			} else if idleLeaseReclaimDur > 0 &&
+			} else if !inStartupGrace && idleLeaseReclaimDur > 0 &&
 				sess.ExperimentID == "" &&
 				isSessionGPUConfirmedIdle(sess, now) &&
 				e.hasWaitingGrabTicketForGPU(sess.Accelerator, sess.APIKeyID) {
@@ -380,12 +547,42 @@ func (e *Engine) SweepKeepaliveAndZombiesOnce(ctx context.Context, includeTunnel
 		}
 
 		// Enforce AgentAPIKey.IdleAutoKillMin and unbound sticky idle reaper on idle non-warm-pool sessions.
-		if !sess.WarmPoolHeld && e.shouldAutoReapIdleSession(ctx, sess, boundSessionIDs, stickyIdleTTL, now) {
-			_ = e.ForceDestroySessionWithReason(ctx, sess.ID, models.TerminationIdleAutoKill, "Idle auto-kill timeout reached")
-			continue
+		// Re-verify IDLE status, lease generation, and active executions inside the drain CAS so a
+		// session that just entered BUSY after our list snapshot can NEVER be destroyed!
+		if !inStartupGrace && !sess.WarmPoolHeld && e.shouldAutoReapIdleSession(ctx, sess, boundSessionIDs, stickyIdleTTL, now) {
+			snapLeaseID := sess.LeaseID
+			opID, dErr := e.beginSessionDrain(ctx, sess, snapLeaseID, false, models.TerminationIdleAutoKill, func(cur *models.RuntimeSession) (bool, error) {
+				if cur.WarmPoolHeld || cur.Status != models.SessionIdle || e.sessionHasActiveExecutions(cur.ID) {
+					return false, nil
+				}
+				return e.shouldAutoReapIdleSession(ctx, cur, boundSessionIDs, stickyIdleTTL, warmPoolNow()), nil
+			})
+			if dErr == nil && opID != "" {
+				tdCtx, tdCancel := context.WithTimeout(ctx, 25*time.Second)
+				accIdle := e.lookupAccountBestEffort(tdCtx, sess.AccountID)
+				if isScarceColabWarmPoolEligible(sess, accIdle) &&
+					hasSufficientWarmPoolLifetime(sess, accIdle, now) &&
+					e.hasWaitingGrabTicketForGPU(sess.Accelerator, sess.APIKeyID) {
+					_, _ = e.releaseDrainingSession(tdCtx, sess, opID, 0)
+				} else {
+					_ = e.destroyDrainingSession(tdCtx, sess, models.TerminationIdleAutoKill, "Idle auto-kill timeout reached", nil)
+				}
+				tdCancel()
+				e.endSessionDrain(sess.ID, opID)
+				continue
+			}
 		}
 
-		isOrphanedSticky := sess.StickyKey != "" && !boundSessionIDs[sess.ID]
+		// Never stop /keep-alive/ pings for sessions that are actively executing, computing on GPU,
+		// held in the Warm Pool, or protected by an active exclusive lease — even if their initial
+		// 20-minute router sticky binding aged out because callers targeted session_id directly.
+		isOrphanedSticky := sess.StickyKey != "" &&
+			!boundSessionIDs[sess.ID] &&
+			!sess.WarmPoolHeld &&
+			sess.Status != models.SessionBusy &&
+			!e.sessionHasActiveExecutions(sess.ID) &&
+			!hasActiveExclusiveLease(sess, now) &&
+			!isSessionGPUActivelyComputing(sess, now)
 
 		acc := e.lookupAccountBestEffort(ctx, sess.AccountID)
 		if e.isDemoSession(acc, sess) {
@@ -423,12 +620,30 @@ func (e *Engine) SweepKeepaliveAndZombiesOnce(ctx context.Context, includeTunnel
 		if dErr != nil {
 			continue
 		}
+		if dataProxyURL := e.resolveDataPlaneProxyURL(ctx, proxyURL); dataProxyURL != proxyURL {
+			if _, dw, dwErr := e.buildClientAndDialer(dataProxyURL); dwErr == nil {
+				wsDialer = dw
+			}
+		}
 
+		keepaliveAttempted := false
 		keepaliveOK := false
-		// Stop pinging /tun/m/{endpoint}/keep-alive/ if the sticky session was unbound or expired!
+		keepaliveFresh := false
+		// Stop pinging /tun/m/{endpoint}/keep-alive/ and Jupyter kernel keepalive if the sticky session was unbound & unleased!
 		if includeTunnelPing && sess.Endpoint != "" && !isOrphanedSticky {
+			keepaliveAttempted = true
 			if pErr := e.pingTunnelKeepalive(ctx, httpClient, accessTok, sess.Endpoint); pErr == nil {
 				keepaliveOK = true
+			}
+			// Periodically send a silent zero-GPU Jupyter kernel heartbeat (every ~3m when no foreground
+			// cell is streaming — including SessionBusy background `nohup` GPU jobs and Warm Pool GPUs)
+			// so Google Colab's ~20-minute disconnected-kernel reaper does NOT kill active GPUs!
+			if sess.WarmPoolHeld || hasActiveExclusiveLease(sess, now) || isSessionGPUActivelyComputing(sess, now) || boundSessionIDs[sess.ID] {
+				if e.maybeSendSilentKernelKeepalive(ctx, acc, sess, now) {
+					keepaliveOK = true
+				} else if !keepaliveOK && e.hasRecentSilentKernelKeepalive(sess.ID, now) {
+					keepaliveFresh = true
+				}
 			}
 		}
 
@@ -509,8 +724,6 @@ func (e *Engine) SweepKeepaliveAndZombiesOnce(ctx context.Context, includeTunnel
 				workerUpdate = &workerCopy
 				keepaliveOK = true
 			}
-		} else {
-			keepaliveOK = true
 		}
 
 		if isZombie {
@@ -538,6 +751,10 @@ func (e *Engine) SweepKeepaliveAndZombiesOnce(ctx context.Context, includeTunnel
 			if keepaliveOK {
 				cur.KeepaliveHealthy = true
 				cur.LastKeepaliveAt = &now
+			} else if keepaliveFresh {
+				cur.KeepaliveHealthy = true
+			} else if keepaliveAttempted {
+				cur.KeepaliveHealthy = false
 			}
 			cur.UptimeSec = computeUptimeSec(cur)
 			return true
@@ -833,9 +1050,17 @@ func (e *Engine) handleZombieDetected(ctx context.Context, sess *models.RuntimeS
 	wCopy := sess.Worker
 	burnRate := sess.BurnRateCUHr
 	willAutoRelease := autoRelease && !sess.AdoptedExternal
+	snapLeaseID := sess.LeaseID
 	transitioned := false
-	_, _ = e.mutateSessionState(ctx, sess, false, func(cur *models.RuntimeSession) bool {
-		if cur.Status == models.SessionStopped || cur.Status == models.SessionLost {
+	_, mutErr := e.mutateSessionState(ctx, sess, false, func(cur *models.RuntimeSession) bool {
+		transitioned = false
+		if cur.Status == models.SessionStopped || cur.Status == models.SessionLost || cur.WarmPoolHeld {
+			return false
+		}
+		if snapLeaseID != "" && cur.LeaseID != snapLeaseID {
+			return false
+		}
+		if pid > 0 && (cur.Worker == nil || cur.Worker.PID != pid) {
 			return false
 		}
 		if wCopy != nil {
@@ -853,7 +1078,10 @@ func (e *Engine) handleZombieDetected(ctx context.Context, sess *models.RuntimeS
 		transitioned = true
 		return true
 	})
-	if transitioned && e.st != nil {
+	if mutErr != nil || !transitioned {
+		return
+	}
+	if e.st != nil {
 		if sess.ExperimentID != "" {
 			e.expMu.Lock()
 			if exp, gErr := e.st.GetExperiment(ctx, sess.ExperimentID); gErr == nil && exp != nil {
@@ -884,7 +1112,7 @@ func (e *Engine) handleZombieDetected(ctx context.Context, sess *models.RuntimeS
 		"auto_release": autoRelease,
 	})
 	if willAutoRelease {
-		if dErr := e.ForceDestroySession(ctx, sess.ID); dErr == nil && transitioned && e.st != nil && burnRate > 0 {
+		if dErr := e.ForceDestroyIfDraining(ctx, sess.ID); dErr == nil && e.st != nil && burnRate > 0 {
 			// Book saved zombie CU waste ONLY after remote teardown is confirmed (R04).
 			_ = e.st.AddSavedWaste(ctx, burnRate, true)
 		}
@@ -953,7 +1181,7 @@ func (e *Engine) shouldAutoReapIdleSession(
 			idleLimit = time.Duration(apiKey.IdleAutoKillMin) * time.Minute
 		}
 	}
-	if sess.StickyKey != "" && e.rtr != nil && !boundSessionIDs[sess.ID] && stickyIdleTTL > 0 {
+	if sess.StickyKey != "" && e.rtr != nil && !boundSessionIDs[sess.ID] && stickyIdleTTL > 0 && !hasActiveExclusiveLease(sess, now) {
 		if idleLimit == 0 || stickyIdleTTL < idleLimit {
 			idleLimit = stickyIdleTTL
 		}

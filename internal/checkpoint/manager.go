@@ -645,11 +645,15 @@ func (m *Manager) ResumeFromCheckpoint(
 		strategy = models.StrategyFreeFirst
 	}
 
+	autoFallback := true
+	if req.AutoFallback != nil {
+		autoFallback = *req.AutoFallback
+	}
 	baseAlloc := models.SessionAllocRequest{
 		Name:         fmt.Sprintf("resume-%s", sanitizeSafeDirSegment(recSnap.JobID)),
 		Accelerator:  targetGPU,
 		Strategy:     strategy,
-		AutoFallback: true,
+		AutoFallback: autoFallback,
 		CallerName:   "checkpoint-relay",
 	}
 

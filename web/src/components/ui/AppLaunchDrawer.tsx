@@ -325,21 +325,24 @@ function formatModelVramBadge(opt: AppModelOption, zh: boolean): string {
     return zh ? `0 GB 空白 · 需 ${opt.min_vram_gb}GB 显存` : `0 GB blank · ${opt.min_vram_gb}GB VRAM`;
   }
   if (opt.min_vram_gb <= 0) {
-    return zh ? '0 GB 空白' : '0 GB preload';
+    return zh ? '0 GB 预载' : '0 GB preload';
   }
-  if (idLower === 'z-image-turbo') {
-    return zh ? `千万下载 · 需 ${opt.min_vram_gb}GB 显存` : `10M+ DL · ${opt.min_vram_gb}GB VRAM`;
-  }
-  if (idLower === 'qwen-image-fp8') {
-    return zh ? `280万下载 · 需 ${opt.min_vram_gb}GB 显存` : `2.8M+ DL · ${opt.min_vram_gb}GB VRAM`;
-  }
-  if (idLower === 'flux2-dev-fp8') {
-    return zh ? `92万下载 · 需 ${opt.min_vram_gb}GB 显存` : `920K+ DL · ${opt.min_vram_gb}GB VRAM`;
+  const dlPart =
+    opt.est_download_gb && opt.est_download_gb > 0
+      ? zh
+        ? `约 ${opt.est_download_gb.toFixed(0)} GB`
+        : `~${opt.est_download_gb.toFixed(0)} GB`
+      : '';
+  const wfPart = opt.has_verified_workflow ? (zh ? ' · 自带工作流' : ' · Workflow ready') : '';
+  if (dlPart) {
+    return zh
+      ? `${dlPart} · 需 ${opt.min_vram_gb}GB 显存${wfPart}`
+      : `${dlPart} · ${opt.min_vram_gb}GB VRAM${wfPart}`;
   }
   if (idLower === 'minimax-h3' || idLower === 'ltx-2.5' || idLower === 'wan-2.2' || idLower === 'image-pack') {
     return zh ? `界面按需拉取 · 需 ${opt.min_vram_gb}GB 显存` : `On-demand in UI · ${opt.min_vram_gb}GB VRAM`;
   }
-  return zh ? `需 ~${opt.min_vram_gb} GB 显存` : `~${opt.min_vram_gb} GB VRAM`;
+  return zh ? `需 ${opt.min_vram_gb} GB 显存` : `${opt.min_vram_gb} GB VRAM`;
 }
 
 export interface AppLaunchDrawerProps {
@@ -417,6 +420,9 @@ export function AppLaunchDrawer({
   const [queueRetryEnabled, setQueueRetryEnabled] = useState<boolean>(false);
   const [queueMaxWaitMin, setQueueMaxWaitMin] = useState<number>(10);
   const [autoFallback, setAutoFallback] = useState<boolean>(false);
+  const [onSessionLost, setOnSessionLost] = useState<'ask' | 'stop' | 'auto_resume'>('ask');
+  const [ignoreVramWarning, setIgnoreVramWarning] = useState<boolean>(false);
+  const [showDrawerLogs, setShowDrawerLogs] = useState<boolean>(false);
   const [launchElapsedSec, setLaunchElapsedSec] = useState<number>(0);
   const [copiedLogs, setCopiedLogs] = useState<boolean>(false);
   const logBoxRef = useRef<HTMLDivElement | null>(null);
@@ -537,6 +543,11 @@ export function AppLaunchDrawer({
     setQueueRetryEnabled(false);
     setQueueMaxWaitMin(10);
     setAutoFallback(false);
+    const initGpu = firstOpt?.recommended_gpu ?? template.recommended_gpu ?? 'T4';
+    const isFlagship = initGpu === 'H100' || initGpu === 'G4' || initGpu === 'A100';
+    setOnSessionLost(cleanPin || isFlagship ? 'ask' : defaultAutoResume ? 'auto_resume' : 'stop');
+    setIgnoreVramWarning(false);
+    setShowDrawerLogs(false);
 
     void refreshLiveSessionsAndHealth(true, cleanPin);
   }, [open, templateId, template, initialSessionId, refreshLiveSessionsAndHealth]);
@@ -645,6 +656,7 @@ export function AppLaunchDrawer({
 
   const handleSelectModelOption = (nextKey: string) => {
     setSelectedModelKey(nextKey);
+    setIgnoreVramWarning(false);
     // In reuse mode, never overwrite selectedGpu when switching model presets (AGY-12).
     if (isReuseMode) {
       return;
@@ -699,11 +711,21 @@ export function AppLaunchDrawer({
         ? '默认运行环境'
         : 'Default Runtime';
 
+  const sshManualEmptyBlocked =
+    !isReuseMode &&
+    selectedAccountProvider === 'ssh' &&
+    sshSlotMode === 'manual' &&
+    selectedGpuIndices.length === 0;
+  const vramHardBlocked =
+    selectedVramMatch.status === 'insufficient' && !ignoreVramWarning;
+
   const canSubmit =
     !launching &&
     !isCloudMode &&
     !reuseBlockedByCapability &&
     !reuseBlockedByUnresolvedSession &&
+    !sshManualEmptyBlocked &&
+    !vramHardBlocked &&
     (!isCustomModel || Boolean(customUrlValidation?.ok));
 
   const switchToNewAllocation = () => {
@@ -725,6 +747,8 @@ export function AppLaunchDrawer({
     setSelectedAccountId('');
     setQueueRetryEnabled(false);
     setAutoFallback(false);
+    setOnSessionLost('ask');
+    setIgnoreVramWarning(false);
   };
 
   const handleSelectAccount = (accId: string) => {
@@ -770,7 +794,9 @@ export function AppLaunchDrawer({
         model_download_url: isCustomModel && customUrlValidation?.ok ? customUrlValidation.url : undefined,
         preferred_local_port: template.default_local_port,
         idle_auto_stop_min: idleMinutes,
-        auto_resume_enabled: defaultAutoResume,
+        auto_resume_enabled: onSessionLost === 'auto_resume',
+        on_session_lost: onSessionLost,
+        ignore_vram_warning: ignoreVramWarning || undefined,
         launch_mode: template.media_api_base ? launchMode : undefined,
         auto_fallback: false,
         queue_retry_enabled: false,
@@ -800,7 +826,9 @@ export function AppLaunchDrawer({
       model_download_url: isCustomModel && customUrlValidation?.ok ? customUrlValidation.url : undefined,
       preferred_local_port: template.default_local_port,
       idle_auto_stop_min: idleMinutes,
-      auto_resume_enabled: defaultAutoResume,
+      auto_resume_enabled: onSessionLost === 'auto_resume',
+      on_session_lost: onSessionLost,
+      ignore_vram_warning: ignoreVramWarning || undefined,
       launch_mode: template.media_api_base ? launchMode : undefined,
       auto_fallback: nextFallback,
       queue_retry_enabled: nextQueue,
@@ -828,17 +856,28 @@ export function AppLaunchDrawer({
     void onConfirm(req);
   };
 
-  const unresolvedReuseMessage = isReuseMode && !selectedReusableSession
-    ? sessionsLoading
-      ? zh
-        ? `正在核验锁定显卡会话（${requestedReuseSessionId ?? ''}）状态，核验完成前已锁定提交以防误开新卡…`
-        : `Verifying pinned GPU session (${requestedReuseSessionId ?? ''}); submit locked until confirmed...`
-      : sessionsLoadError
+  const isActiveReuseDeployment = Boolean(
+    isReuseMode &&
+      (launching ||
+        (launchingInstance &&
+          launchingInstance.session_id &&
+          launchingInstance.session_id === requestedReuseSessionId &&
+          launchingInstance.state !== 'stopped' &&
+          launchingInstance.state !== 'error')),
+  );
+
+  const unresolvedReuseMessage =
+    isReuseMode && !selectedReusableSession && !isActiveReuseDeployment
+      ? sessionsLoading
         ? zh
-          ? `暂时无法拉取在线显卡状态（${sessionsLoadError}）。为防止误开新卡，已锁定提交；可重试刷新或手动切换为新申请显卡。`
-          : `Unable to verify live GPU sessions (${sessionsLoadError}). Blocked to prevent allocating a new GPU; retry or switch to new GPU explicitly.`
-        : describeSessionReuseBlockReason(matchedLiveReuseSession, busySessionIdSet, zh)
-    : null;
+          ? `正在核验锁定显卡会话（${requestedReuseSessionId ?? ''}）状态，核验完成前已锁定提交以防误开新卡…`
+          : `Verifying pinned GPU session (${requestedReuseSessionId ?? ''}); submit locked until confirmed...`
+        : sessionsLoadError
+          ? zh
+            ? `暂时无法拉取在线显卡状态（${sessionsLoadError}）。为防止误开新卡，已锁定提交；可重试刷新或手动切换为新申请显卡。`
+            : `Unable to verify live GPU sessions (${sessionsLoadError}). Blocked to prevent allocating a new GPU; retry or switch to new GPU explicitly.`
+          : describeSessionReuseBlockReason(matchedLiveReuseSession, busySessionIdSet, zh)
+      : null;
 
   const canCancelActiveLaunch = Boolean(
     launching &&
@@ -855,12 +894,12 @@ export function AppLaunchDrawer({
       width="2xl"
       icon={<span className="text-[16px] leading-none">{template.icon || '🚀'}</span>}
       title={
-        zh ? `配置并启动 · ${appDisplayName}` : `Configure & Launch · ${appDisplayName}`
+        zh ? `启动 · ${appDisplayName}` : `Launch · ${appDisplayName}`
       }
       subtitle={
         zh
-          ? '3 步透明确认模型权重、目标显卡与执行账号 —— 所选即所得，不偷偷替换配置'
-          : '3-step transparent launch: choose model weights, exact GPU tier, and compute node.'
+          ? '确认要加载的模型、目标显卡与掉线策略，所选即所得，不偷偷替换显卡。'
+          : 'Confirm model preset, target GPU, and disconnect policy — no silent substitutions.'
       }
       className="space-y-5"
       footer={
@@ -911,6 +950,26 @@ export function AppLaunchDrawer({
                         {selectedReusableSession.name}]
                       </span>{' '}
                       in 0s for <span>[{appDisplayName}]</span> ({modelSummaryText})
+                    </>
+                  )
+                ) : isActiveReuseDeployment ? (
+                  zh ? (
+                    <>
+                      正在 <span className="text-[var(--emerald-text)]">⚡ 复用目标实例</span>{' '}
+                      <span className="ch-num text-[var(--emerald-text)]">
+                        [{matchedLiveReuseSession?.accelerator || launchingInstance?.assigned_gpu || selectedGpuMeta.label} ·{' '}
+                        {matchedLiveReuseSession?.name || requestedReuseSessionId || '—'}]
+                      </span>{' '}
+                      部署 <span>[{appDisplayName}]</span>，加载 <span>[{modelSummaryText}]</span>
+                    </>
+                  ) : (
+                    <>
+                      Deploying <span>[{appDisplayName}]</span> onto reused session{' '}
+                      <span className="ch-num text-[var(--emerald-text)]">
+                        [{matchedLiveReuseSession?.accelerator || launchingInstance?.assigned_gpu || selectedGpuMeta.label} ·{' '}
+                        {matchedLiveReuseSession?.name || requestedReuseSessionId || '—'}]
+                      </span>{' '}
+                      ({modelSummaryText})
                     </>
                   )
                 ) : isReuseMode ? (
@@ -1011,26 +1070,87 @@ export function AppLaunchDrawer({
                   </div>
                 </div>
               )}
-              {selectedVramMatch.status === 'insufficient' && !reuseBlockedByUnresolvedSession && (
-                <div className="mt-1 text-[11.5px] text-[var(--amber-text)]">
+              {sshManualEmptyBlocked && (
+                <div className="mt-1.5 text-[11.5px] font-medium text-[var(--amber-text)]">
                   {zh
-                    ? `提醒：当前所选 ${effectiveGpuLabel} 单卡显存低于模型建议值 (${requiredVramGb}GB)，建议切换至 ${recommendedGpu} 或更高显存显卡。`
-                    : `Heads up: ${effectiveGpuLabel} per-GPU VRAM is below the recommended ${requiredVramGb}GB. Consider picking ${recommendedGpu}.`}
+                    ? '当前选择了「SSH 手动指定槽位」，但尚未勾选任何 GPU 编号。请至少勾选 1 张卡，或切回自动分配。'
+                    : 'Manual SSH slot mode requires selecting at least 1 GPU index, or switch back to Auto.'}
                 </div>
               )}
-              {launching && (
+              {selectedVramMatch.status === 'insufficient' && !reuseBlockedByUnresolvedSession && (
+                <div className="mt-1.5 space-y-1.5 text-[11.5px] text-[var(--amber-text)]">
+                  <div>
+                    {zh
+                      ? `显存不兼容：${effectiveGpuLabel} 低于模型最低要求 (${requiredVramGb}GB)，建议换选 ${recommendedGpu} 或更大显存显卡。`
+                      : `VRAM below minimum: ${effectiveGpuLabel} is under ${requiredVramGb}GB required. Pick ${recommendedGpu} or larger.`}
+                  </div>
+                  <label className="inline-flex items-center gap-2 cursor-pointer select-none text-fg">
+                    <input
+                      type="checkbox"
+                      checked={ignoreVramWarning}
+                      disabled={launching}
+                      onChange={(e) => setIgnoreVramWarning(e.target.checked)}
+                      className="rounded border-line"
+                    />
+                    <span>
+                      {zh
+                        ? '我已知晓可能显存不足（OOM），仍然强行启动'
+                        : 'I understand this may OOM; launch anyway'}
+                    </span>
+                  </label>
+                </div>
+              )}
+              {launching && (() => {
+                const prog = launchingInstance?.progress;
+                const stageIdx = prog?.stage_index ?? (
+                  (launchingInstance?.progress_pct ?? 10) >= 90 ? 4
+                  : (launchingInstance?.progress_pct ?? 10) >= 62 ? 3
+                  : (launchingInstance?.progress_pct ?? 10) >= 45 ? 2
+                  : 1
+                );
+                const stages = zh
+                  ? ['① 拿卡', '② 装环境', '③ 下模型', '④ 校验']
+                  : ['1 GPU', '2 Env', '3 Models', '4 Verify'];
+                const assetSuffix =
+                  prog?.asset_total && prog.asset_total > 0
+                    ? ` (${prog.asset_index ?? 1}/${prog.asset_total})`
+                    : '';
+                const pctVal = Math.max(5, Math.min(99, Math.round(prog?.percent ?? launchingInstance?.progress_pct ?? 10)));
+                return (
                 <div className="mt-2 space-y-2">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    {stages.map((label, idx) => {
+                      const num = idx + 1;
+                      const done = num < stageIdx;
+                      const active = num === stageIdx;
+                      return (
+                        <span
+                          key={label}
+                          className={cn(
+                            'px-2 py-0.5 rounded-full border font-medium',
+                            active
+                              ? 'border-[var(--emerald-border)] bg-[var(--emerald-soft)] text-[var(--emerald-text)]'
+                              : done
+                                ? 'border-line-subtle bg-surface-2 text-fg-secondary'
+                                : 'border-line-faint text-fg-muted opacity-70',
+                          )}
+                        >
+                          {label}{active && num === 3 ? assetSuffix : ''}
+                        </span>
+                      );
+                    })}
+                  </div>
                   <div className="flex items-center justify-between gap-2 text-[11.5px] text-fg-secondary">
                     <div className="flex items-center gap-2 min-w-0">
                       <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 text-[var(--emerald)]" />
                       <span className="truncate font-medium text-fg">
                         {zh
-                          ? launchingInstance?.status_step_zh || '正在云端分配显卡、安装应用并加载依赖…'
-                          : launchingInstance?.status_step || 'Allocating cloud GPU & provisioning studio…'}
+                          ? prog?.message_zh || launchingInstance?.status_step_zh || '正在云端准备显卡与应用环境…'
+                          : prog?.message || launchingInstance?.status_step || 'Preparing cloud GPU & app environment…'}
                       </span>
                     </div>
                     <span className="ch-num shrink-0 font-semibold text-fg-muted">
-                      {Math.max(5, Math.min(99, Math.round(launchingInstance?.progress_pct ?? 10)))}% ·{' '}
+                      {pctVal}% ·{' '}
                       {String(Math.floor(launchElapsedSec / 60)).padStart(2, '0')}:
                       {String(launchElapsedSec % 60).padStart(2, '0')}
                     </span>
@@ -1042,26 +1162,33 @@ export function AppLaunchDrawer({
                     <div
                       className="h-full rounded-full transition-[width] duration-500 ease-out"
                       style={{
-                        width: `${Math.max(8, Math.min(99, Math.round(launchingInstance?.progress_pct ?? 10)))}%`,
+                        width: `${Math.max(8, pctVal)}%`,
                         backgroundColor: 'var(--emerald)',
                       }}
                     />
                   </div>
                   <div
                     className="rounded-lg border overflow-hidden"
-                    style={{ borderColor: 'var(--border-subtle)', backgroundColor: '#18181B' }}
+                    style={{ borderColor: 'var(--border-subtle)', backgroundColor: showDrawerLogs ? '#18181B' : 'var(--surface-2)' }}
                   >
                     <div
-                      className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[10.5px] text-zinc-300"
-                      style={{ borderBottom: '1px solid rgba(255,255,255,0.08)' }}
+                      className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]"
+                      style={{
+                        borderBottom: showDrawerLogs ? '1px solid rgba(255,255,255,0.08)' : undefined,
+                        color: showDrawerLogs ? '#D4D4D8' : 'var(--text-secondary)',
+                      }}
                     >
-                      <span className="inline-flex items-center gap-1.5 font-medium">
-                        <Terminal className="w-3 h-3 text-emerald-400" />
-                        {zh ? '实时部署日志' : 'Live Deploy Logs'}
-                        <span className="text-zinc-500 ch-num">
+                      <button
+                        type="button"
+                        onClick={() => setShowDrawerLogs((v) => !v)}
+                        className="inline-flex items-center gap-1.5 font-medium cursor-pointer bg-transparent border-0 text-inherit"
+                      >
+                        <Terminal className="w-3 h-3 text-emerald-500" />
+                        <span>{showDrawerLogs ? (zh ? '收起详细日志' : 'Hide deploy logs') : zh ? '查看详细日志' : 'Show deploy logs'}</span>
+                        <span className="opacity-70 ch-num">
                           ({zh ? `${launchLogs.length} 条` : `${launchLogs.length} lines`})
                         </span>
-                      </span>
+                      </button>
                       {launchLogs.length > 0 && (
                         <button
                           type="button"
@@ -1071,13 +1198,14 @@ export function AppLaunchDrawer({
                               window.setTimeout(() => setCopiedLogs(false), 1600);
                             }).catch(() => undefined);
                           }}
-                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 cursor-pointer"
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-surface-1/20 hover:bg-surface-1/40 text-inherit cursor-pointer border-0"
                         >
                           {copiedLogs ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
                           <span>{copiedLogs ? (zh ? '已复制' : 'Copied') : zh ? '复制' : 'Copy'}</span>
                         </button>
                       )}
                     </div>
+                    {showDrawerLogs && (
                     <div
                       ref={logBoxRef}
                       className="max-h-36 overflow-y-auto px-2.5 py-2 font-mono text-[11px] leading-relaxed space-y-0.5 text-zinc-100"
@@ -1095,7 +1223,7 @@ export function AppLaunchDrawer({
                               color:
                                 ln.includes('失败') || ln.toLowerCase().includes('error')
                                   ? '#FCA5A5'
-                                  : ln.includes('已分配') || ln.includes('就绪') || ln.includes('已自动释放')
+                                  : ln.includes('已分配') || ln.includes('就绪') || ln.includes('已释放')
                                     ? '#6EE7B7'
                                     : '#E4E4E7',
                             }}
@@ -1105,9 +1233,11 @@ export function AppLaunchDrawer({
                         ))
                       )}
                     </div>
+                    )}
                   </div>
                 </div>
-              )}
+                );
+              })()}
             </div>
           </div>
 
@@ -1635,12 +1765,18 @@ export function AppLaunchDrawer({
                     setAllocationMode('new');
                     setRequestedReuseSessionId(null);
                     setSelectedGpu(gpu.accelerator);
+                    setIgnoreVramWarning(false);
+                    if (gpu.accelerator === 'H100' || gpu.accelerator === 'G4' || gpu.accelerator === 'A100') {
+                      setOnSessionLost('ask');
+                    }
                   }}
                   className={cn(
                     'rounded-2xl border p-3 text-left transition-all cursor-pointer flex flex-col justify-between gap-2',
                     selected
                       ? 'bg-surface-2 border-[var(--accent)] shadow-[var(--shadow-control)]'
-                      : 'bg-surface-1/70 border-line-subtle hover:border-line-strong hover:bg-surface-2/60',
+                      : match.status === 'insufficient'
+                        ? 'bg-surface-1/40 border-line-faint opacity-60 hover:opacity-85'
+                        : 'bg-surface-1/70 border-line-subtle hover:border-line-strong hover:bg-surface-2/60',
                   )}
                 >
                   <div className="flex items-start justify-between gap-1.5">
@@ -1906,29 +2042,26 @@ export function AppLaunchDrawer({
           </div>
         )}
 
-        {/* Safe GPU Waitlist & Auto-Fallback Protection (Anti-503/412 Shortage) */}
-        <div className={cn('rounded-2xl border border-line-subtle bg-surface-1/60 px-3.5 py-3 space-y-3', isReuseMode && 'opacity-50')}>
+        {/* Safe GPU Waitlist & Auto-Fallback Protection — hidden completely in Reuse mode */}
+        {!isReuseMode && (
+        <div className="rounded-2xl border border-line-subtle bg-surface-1/60 px-3.5 py-3 space-y-3">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0 space-y-0.5">
               <div className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-semibold text-fg">
-                <span>{zh ? '🎯 缺卡自动候补（安全抢卡模式）' : '🎯 Safe GPU Waitlist (Auto-Retry on Shortage)'}</span>
+                <span>{zh ? '缺卡时：开启候补排队' : 'On Shortage: Safe GPU Waitlist'}</span>
                 <StatusPill size="xs" tone="emerald">
-                  {zh ? '礼貌退避防风控' : 'Anti-Ban Backoff'}
+                  {zh ? '礼貌退避防风控' : 'Polite Backoff'}
                 </StatusPill>
               </div>
               <div className="text-[11.5px] text-fg-muted leading-relaxed">
-                {isReuseMode
-                  ? zh
-                    ? '复用已有显卡模式不会触发新卡排队或顺延。如需排队抢新卡，请先点击上方「改用新卡重新分配」。'
-                    : 'Waitlist & fallback are disabled in GPU reuse mode. Switch to new GPU above to use waitlist.'
-                  : zh
-                    ? '遇到 Google Colab 503/412 无卡或账号并发满时，按 15–45 秒安全间隔自动候补重试（绝不高频狂刷），抢到卡立即自动启动，随时可取消（0 消耗）。'
-                    : 'On Colab 503/412 capacity shortage or full concurrency, retries politely every 15–45s with jitter and auto-boots as soon as a GPU opens (cancel anytime, 0 CU burned).'}
+                {zh
+                  ? '遇到机房缺卡或并发满时，按 15–45 秒间隔自动候补重试（若同时开启替代档位或 SSH 兜底，每轮先试替代再等待）。'
+                  : 'Retries politely every 15–45s on capacity shortage (if fallback/SSH is enabled, alternatives are tried first before waiting).'}
               </div>
             </div>
             <Switch
-              checked={!isReuseMode && queueRetryEnabled}
-              disabled={launching || isReuseMode}
+              checked={queueRetryEnabled}
+              disabled={launching}
               onChange={(next) => setQueueRetryEnabled(next)}
               aria-label={zh ? '开启安全候补抢卡模式' : 'Enable safe GPU waitlist'}
             />
@@ -1970,7 +2103,7 @@ export function AppLaunchDrawer({
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0 space-y-0.5">
                 <div className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-semibold text-fg">
-                  <span>{zh ? '🖥️ SSH 显卡缺卡兜底 (SSH GPU Fallback)' : '🖥️ SSH GPU Fallback (Burst to SSH)'}</span>
+                  <span>{zh ? 'SSH 显卡缺卡兜底' : 'SSH GPU Fallback'}</span>
                   <StatusPill size="xs" tone={externalReadyCount > 0 ? 'sky' : 'neutral'}>
                     {zh
                       ? externalReadyCount > 0
@@ -1983,8 +2116,8 @@ export function AppLaunchDrawer({
                 </div>
                 <div className="text-[11.5px] text-fg-muted leading-relaxed">
                   {zh
-                    ? '当 Google Colab 触发 503/412 缺卡或并发满时，自动平滑溢流到已接入的 SSH 显卡机器（受每小时参考单价上限保护）。'
-                    : 'When Colab hits 503/412 shortage or concurrency limit, automatically burst to connected SSH GPU machines within your Max $/hr cap.'}
+                    ? '当 Google Colab 缺卡或并发满时，自动溢流到已接入的 SSH 显卡机器（受每小时参考单价上限保护）。'
+                    : 'When Colab is out of stock, burst to connected SSH GPU machines within your Max $/hr cap.'}
                 </div>
               </div>
               <Switch
@@ -2039,12 +2172,12 @@ export function AppLaunchDrawer({
           <div className="flex items-start justify-between gap-3 pt-2 border-t border-line-faint">
             <div className="min-w-0 space-y-0.5">
               <div className="text-[12.5px] font-semibold text-fg">
-                {zh ? '🔀 缺卡自动顺延其他档位显卡' : '🔀 Auto-Fallback to Next Available GPU'}
+                {zh ? '缺卡自动顺延其他档位显卡' : 'Auto-Fallback to Next Available GPU'}
               </div>
               <div className="text-[11.5px] text-fg-muted leading-relaxed">
                 {zh
-                  ? '若所选显卡（如 G4 / A100）全池无货，允许自动顺延尝试下一档可用卡（H100→G4→A100→L4→T4）。'
-                  : 'If your chosen GPU is out of stock pool-wide, automatically try the next tier in the fallback chain.'}
+                  ? '若所选显卡全池无货，允许顺延尝试满足显存要求的下一档可用卡（A100→G4→H100→L4→T4）。'
+                  : 'If your chosen GPU is out of stock pool-wide, try the next compatible tier.'}
               </div>
             </div>
             <Switch
@@ -2053,6 +2186,50 @@ export function AppLaunchDrawer({
               onChange={(next) => setAutoFallback(next)}
               aria-label={zh ? '允许缺卡自动顺延显卡' : 'Allow GPU auto-fallback'}
             />
+          </div>
+        </div>
+        )}
+
+        {/* Explicit Disconnect Policy (`掉线时：先问我 / 直接停止 / 自动同档续跑`) */}
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-line-subtle bg-surface-1/60 px-3.5 py-2.5">
+          <div className="min-w-0">
+            <div className="text-[12.5px] font-medium text-fg">
+              {zh ? '运行掉线时' : 'If GPU Disconnects'}
+            </div>
+            <div className="text-[11px] text-fg-muted">
+              {zh
+                ? '复用卡和旗舰卡默认「先问我」，绝不未经确认偷偷另开新卡计费。'
+                : 'Reused & flagship GPUs default to "Ask me" — never silently allocate a new paid card.'}
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5" role="radiogroup" aria-label={zh ? '运行掉线策略' : 'Disconnect policy'}>
+            {(
+              [
+                { id: 'ask', zhLabel: '先问我（推荐）', enLabel: 'Ask me' },
+                { id: 'stop', zhLabel: '直接停止', enLabel: 'Stop' },
+                { id: 'auto_resume', zhLabel: '自动换同档卡', enLabel: 'Auto-resume' },
+              ] as const
+            ).map((opt) => {
+              const active = onSessionLost === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  disabled={launching}
+                  onClick={() => setOnSessionLost(opt.id)}
+                  className={cn(
+                    'px-2.5 py-1 rounded-full text-[11.5px] font-semibold border transition-all cursor-pointer',
+                    active
+                      ? 'bg-[var(--accent)] text-[var(--accent-fg)] border-[var(--accent)]'
+                      : 'bg-surface-2 text-fg-secondary border-line-subtle hover:border-line-strong hover:text-fg',
+                  )}
+                >
+                  {zh ? opt.zhLabel : opt.enLabel}
+                </button>
+              );
+            })}
           </div>
         </div>
 

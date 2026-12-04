@@ -11,6 +11,7 @@ import { Activity, Bot, GitBranch, Lock, Network, Pin, Terminal, X, Zap } from '
 import {
   DEFAULT_HARDWARE_CATALOG,
   type Account,
+  type GPUGrabTicket,
   type RouteBinding,
   type RouterPolicy,
   type RuntimeSession,
@@ -29,6 +30,7 @@ export interface RouterTopologyGraphProps {
   sessions: RuntimeSession[];
   accounts: Account[];
   traces: ToolTraceEvent[];
+  grabTickets?: GPUGrabTicket[];
   selectedCallerFilter?: string | null;
   onSelectCallerFilter?: (caller: string | null) => void;
   /** Position in the page entrance cascade (forwarded to `LayeredCard`). */
@@ -42,6 +44,7 @@ interface CallerNode {
   keyPrefix?: string;
   activeCalls: number;
   boundSessionIds: string[];
+  queuedGpus: string[];
   hasFallback: boolean;
 }
 
@@ -110,6 +113,45 @@ function sessionStatusLabel(status: RuntimeSession['status'], isZh: boolean): st
     default:
       return isZh ? '已停止' : 'Stopped';
   }
+}
+
+function normalizeAgentCallerKey(raw?: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  const colonIdx = trimmed.lastIndexOf(':');
+  if (colonIdx > 0) {
+    const suffix = trimmed.slice(colonIdx + 1).trim();
+    // Strip auto-appended 8-hex sticky suffix (`explorer-w45-biosci:fec4e94d` -> `explorer-w45-biosci`)
+    // while keeping intentional worker/service tags (`antigravity:w1`, `appstore:wan2`).
+    if (/^[0-9a-f]{8}$/i.test(suffix)) {
+      return trimmed.slice(0, colonIdx).trim();
+    }
+  }
+  return trimmed;
+}
+
+const NON_SCHEDULABLE_ACCOUNT_HEALTH = new Set<Account['health']>([
+  'PAUSED_MANUAL',
+  'PAUSED_CAP_REACHED',
+  'PAUSED_SCHEDULE_WINDOW',
+  'AUTH_EXPIRED',
+  'REVOKED_BY_USER',
+  'QUARANTINED_DENYLIST',
+]);
+
+function isAccountSchedulableInRouter(acc: Account): boolean {
+  if (!acc.enabled) return false;
+  if (acc.guardrails?.paused) return false;
+  if (NON_SCHEDULABLE_ACCOUNT_HEALTH.has(acc.health)) return false;
+  return true;
+}
+
+function inferTransportFromStickyKey(stickyKey?: string): string {
+  const sk = (stickyKey || '').trim().toLowerCase();
+  if (sk.startsWith('sdk:')) return 'Python SDK';
+  if (sk.startsWith('cli:')) return 'CLI';
+  if (sk.startsWith('mcp-stdio-')) return 'MCP STDIO';
+  return 'MCP HTTP';
 }
 
 function formatLeaseHolderShort(holder?: string): string {
@@ -228,6 +270,7 @@ export function RouterTopologyGraph({
   sessions,
   accounts,
   traces,
+  grabTickets = [],
   selectedCallerFilter,
   onSelectCallerFilter,
   staggerIndex,
@@ -241,6 +284,7 @@ export function RouterTopologyGraph({
 
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [edges, setEdges] = useState<ComputedEdge[]>([]);
+  const [showStandbyAccounts, setShowStandbyAccounts] = useState(false);
 
   const setPortRef = useCallback((portKey: string, el: HTMLElement | null) => {
     if (el) {
@@ -250,112 +294,19 @@ export function RouterTopologyGraph({
     }
   }, []);
 
-  // Stage 1: caller nodes from bindings + traces + canonical MCP clients
-  const callerNodes = useMemo<CallerNode[]>(() => {
-    const map = new Map<string, CallerNode>();
-
-    bindings.forEach((b) => {
-      const key = b.client_name || 'MCP Agent';
-      const existing = map.get(key);
-      if (existing) {
-        existing.activeCalls += b.active_calls;
-        if (!existing.boundSessionIds.includes(b.session_id)) {
-          existing.boundSessionIds.push(b.session_id);
-        }
-      } else {
-        map.set(key, {
-          id: `caller:${key}`,
-          name: key,
-          transport: b.sticky_key.startsWith('sdk:')
-            ? 'Python SDK'
-            : b.sticky_key.startsWith('cli:')
-              ? 'CLI'
-              : 'MCP HTTP',
-          keyPrefix: b.api_key_prefix,
-          activeCalls: Math.max(1, b.active_calls),
-          boundSessionIds: [b.session_id],
-          hasFallback: false,
-        });
-      }
-    });
-
-    const liveSessions = sessions.filter((s) => s.status !== 'STOPPED' && s.status !== 'LOST');
-    const resolveTraceSessionIds = (tr: ToolTraceEvent): string[] => {
-      if (tr.session_id) return [tr.session_id];
-      if ((tr.account_id || tr.cu_delta > 0) && tr.request_preview) {
-        const match = /"experiment_id"\s*:\s*"([^"]+)"/.exec(tr.request_preview);
-        if (match) {
-          const expId = match[1];
-          const expSessionIds = liveSessions
-            .filter((s) => s.experiment_id === expId)
-            .map((s) => s.id);
-          if (expSessionIds.length > 0) return expSessionIds;
-        }
-      }
-      return [];
-    };
-
-    traces.slice(0, 20).forEach((tr) => {
-      const key = tr.caller || 'Agent';
-      const matchedIds = resolveTraceSessionIds(tr);
-      const existing = map.get(key);
-      if (existing) {
-        matchedIds.forEach((sid) => {
-          if (!existing.boundSessionIds.includes(sid)) {
-            existing.boundSessionIds.push(sid);
-          }
-        });
-        if (!existing.keyPrefix && tr.api_key_prefix) {
-          existing.keyPrefix = tr.api_key_prefix;
-        }
-        if (tr.status === 'fallback') existing.hasFallback = true;
-      } else {
-        map.set(key, {
-          id: `caller:${key}`,
-          name: key,
-          transport: tr.transport.toUpperCase(),
-          keyPrefix: tr.api_key_prefix,
-          activeCalls: 0,
-          boundSessionIds: matchedIds,
-          hasFallback: tr.status === 'fallback',
-        });
-      }
-    });
-
-    // Ensure flagship agent clients appear even on a fresh idle cluster
-    const defaults: Array<{ name: string; transport: string }> = [
-      { name: 'Antigravity IDE', transport: 'MCP HTTP' },
-      { name: 'Claude Code CLI', transport: 'MCP HTTP' },
-      { name: 'Codex CLI', transport: 'MCP STDIO' },
-      { name: 'Python HivePool SDK', transport: 'SDK' },
-      { name: 'colabhive CLI', transport: 'CLI' },
-    ];
-    for (const def of defaults) {
-      if (map.size >= 5) break;
-      if (!map.has(def.name)) {
-        map.set(def.name, {
-          id: `caller:${def.name}`,
-          name: def.name,
-          transport: def.transport,
-          activeCalls: 0,
-          boundSessionIds: [],
-          hasFallback: false,
-        });
-      }
-    }
-
-    return Array.from(map.values());
-  }, [bindings, traces, sessions]);
-
-  // Stage 3: cloud GPU instances (ALL live active sessions + binding stubs — never silently capped at 5)
+  // Stage 3: cloud GPU instances (ALL live active sessions + live binding stubs)
   const topologySessions = useMemo(() => {
     const byId = new Map<string, RuntimeSession>();
     sessions
       .filter((s) => s.status !== 'STOPPED' && s.status !== 'LOST')
       .forEach((s) => byId.set(s.id, s));
 
+    const stoppedSessionIds = new Set(
+      sessions.filter((s) => s.status === 'STOPPED' || s.status === 'LOST').map((s) => s.id),
+    );
+
     bindings.forEach((b) => {
-      if (!byId.has(b.session_id)) {
+      if (!byId.has(b.session_id) && !stoppedSessionIds.has(b.session_id)) {
         byId.set(b.session_id, {
           id: b.session_id,
           name: b.session_name,
@@ -388,24 +339,211 @@ export function RouterTopologyGraph({
     });
 
     return Array.from(byId.values()).sort((a, b) => {
-      const aBusy = a.status === 'BUSY' ? 0 : 1;
-      const bBusy = b.status === 'BUSY' ? 0 : 1;
+      const aBusy = describeSessionTopologyStatus(a, isZh).isComputing ? 0 : 1;
+      const bBusy = describeSessionTopologyStatus(b, isZh).isComputing ? 0 : 1;
       if (aBusy !== bBusy) return aBusy - bBusy;
       if (a.burn_rate_cu_hr !== b.burn_rate_cu_hr) return b.burn_rate_cu_hr - a.burn_rate_cu_hr;
       return (a.name || a.id).localeCompare(b.name || b.id);
     });
-  }, [sessions, bindings]);
+  }, [sessions, bindings, isZh]);
 
-  // Stage 4: ALL active pooled accounts (never silently capped at 5)
-  const topologyAccounts = useMemo(() => {
-    return accounts.filter((a) => a.health !== 'REVOKED_BY_USER');
-  }, [accounts]);
+  // Stage 1: ONLY genuinely active/scheduling AI agents (live lease holders, live sticky
+  // bindings pointing to running sessions, and active consumer grab-queue tickets).
+  // Never pad with fake hardcoded placeholder clients or idle historical trace callers!
+  const callerNodes = useMemo<CallerNode[]>(() => {
+    const map = new Map<string, CallerNode>();
+    const liveById = new Map<string, RuntimeSession>(topologySessions.map((s) => [s.id, s]));
+    const bindingBySession = new Map<string, RouteBinding>();
+    bindings.forEach((b) => {
+      if (liveById.has(b.session_id)) {
+        bindingBySession.set(b.session_id, b);
+      }
+    });
 
-  // Live header telemetry: calls in flight and the pool's current CU burn
-  const totalActiveCalls = useMemo(
-    () => bindings.reduce((sum, b) => sum + Math.max(0, b.active_calls || 0), 0),
-    [bindings],
-  );
+    const ensureNode = (
+      name: string,
+      transport: string,
+      keyPrefix?: string,
+    ): CallerNode => {
+      const existing = map.get(name);
+      if (existing) {
+        if (!existing.keyPrefix && keyPrefix) existing.keyPrefix = keyPrefix;
+        return existing;
+      }
+      const created: CallerNode = {
+        id: `caller:${name}`,
+        name,
+        transport,
+        keyPrefix,
+        activeCalls: 0,
+        boundSessionIds: [],
+        queuedGpus: [],
+        hasFallback: false,
+      };
+      map.set(name, created);
+      return created;
+    };
+
+    const ownedSessionIds = new Set<string>();
+
+    // 1a. Derive real active agents directly from live sessions' exclusive lease holders
+    topologySessions.forEach((sess) => {
+      const leaseOwner = normalizeAgentCallerKey(sess.lease_holder);
+      const binding = bindingBySession.get(sess.id);
+      const disp = describeSessionTopologyStatus(sess, isZh);
+
+      const resolvedName =
+        leaseOwner ||
+        normalizeAgentCallerKey(binding?.client_name) ||
+        '';
+      if (!resolvedName) return;
+
+      const node = ensureNode(
+        resolvedName,
+        inferTransportFromStickyKey(binding?.sticky_key || sess.sticky_key),
+        binding?.api_key_prefix,
+      );
+      if (!node.boundSessionIds.includes(sess.id)) {
+        node.boundSessionIds.push(sess.id);
+      }
+      ownedSessionIds.add(sess.id);
+      if (sess.fallback_applied) {
+        node.hasFallback = true;
+      }
+      const callWeight = Math.max(
+        binding?.active_calls || 0,
+        disp.isComputing ? 1 : 0,
+      );
+      node.activeCalls += callWeight;
+    });
+
+    // 1b. Active consumer grab-queue tickets (QUEUED / PROBING) — omit generic workbench-ui
+    //     shared-pool pre-warming so Column 1 stays focused on active AI Agents.
+    grabTickets
+      .filter((t) => t.status === 'QUEUED' || t.status === 'PROBING')
+      .forEach((t) => {
+        const rawHolder = normalizeAgentCallerKey(t.lease_holder);
+        const rawCaller = normalizeAgentCallerKey(t.caller_name);
+        if (t.shared_pool && !rawHolder) return;
+        const name = rawHolder || (rawCaller && rawCaller !== 'workbench-ui' ? rawCaller : '');
+        if (!name) return;
+        const node = ensureNode(name, 'MCP HTTP');
+        if (t.accelerator && !node.queuedGpus.includes(t.accelerator)) {
+          node.queuedGpus.push(t.accelerator);
+        }
+      });
+
+    // 1c. Enrich existing active agents from recent traces, and only attach trace callers
+    //     for live sessions that have neither a lease_holder nor a sticky binding.
+    const resolveLiveTraceSessionIds = (tr: ToolTraceEvent): string[] => {
+      if (tr.session_id && liveById.has(tr.session_id)) return [tr.session_id];
+      if ((tr.account_id || tr.cu_delta > 0) && tr.request_preview) {
+        const match = /"experiment_id"\s*:\s*"([^"]+)"/.exec(tr.request_preview);
+        if (match) {
+          const expId = match[1];
+          return topologySessions
+            .filter((s) => s.experiment_id === expId)
+            .map((s) => s.id);
+        }
+      }
+      return [];
+    };
+
+    traces.slice(0, 60).forEach((tr) => {
+      const traceCaller = normalizeAgentCallerKey(tr.caller);
+      const matchedLiveIds = resolveLiveTraceSessionIds(tr);
+      const existing = traceCaller ? map.get(traceCaller) : undefined;
+      if (existing) {
+        if (!existing.keyPrefix && tr.api_key_prefix) {
+          existing.keyPrefix = tr.api_key_prefix;
+        }
+        if (tr.transport) {
+          existing.transport = tr.transport.toUpperCase();
+        }
+        if (tr.status === 'fallback') existing.hasFallback = true;
+        return;
+      }
+      // Only create a caller node from traces if it owns a live unleased session
+      const unownedLiveIds = matchedLiveIds.filter((sid) => !ownedSessionIds.has(sid));
+      if (traceCaller && unownedLiveIds.length > 0) {
+        const node = ensureNode(
+          traceCaller,
+          (tr.transport || 'MCP HTTP').toUpperCase(),
+          tr.api_key_prefix,
+        );
+        unownedLiveIds.forEach((sid) => {
+          if (!node.boundSessionIds.includes(sid)) {
+            node.boundSessionIds.push(sid);
+          }
+          ownedSessionIds.add(sid);
+          const sess = liveById.get(sid);
+          if (sess && describeSessionTopologyStatus(sess, isZh).isComputing) {
+            node.activeCalls += 1;
+          }
+        });
+        if (tr.status === 'fallback') node.hasFallback = true;
+      }
+    });
+
+    return Array.from(map.values()).sort((a, b) => {
+      if (a.activeCalls !== b.activeCalls) return b.activeCalls - a.activeCalls;
+      if (a.boundSessionIds.length !== b.boundSessionIds.length) {
+        return b.boundSessionIds.length - a.boundSessionIds.length;
+      }
+      if (a.queuedGpus.length !== b.queuedGpus.length) {
+        return b.queuedGpus.length - a.queuedGpus.length;
+      }
+      return a.name.localeCompare(b.name);
+    });
+  }, [bindings, traces, topologySessions, grabTickets, isZh]);
+
+  // Stage 4: ONLY accounts participating in live routing — hide disabled/paused/auth-expired/revoked
+  // accounts completely, and keep standby enabled accounts collapsed behind a 1-click pill when
+  // active GPU-hosting accounts exist so every visible account card has real routing lines.
+  const { topologyAccounts, standbyAccountCount } = useMemo(() => {
+    const activeAccIds = new Set(topologySessions.map((s) => s.account_id));
+    const activeAccounts: Account[] = [];
+    const standbyAccounts: Account[] = [];
+
+    accounts.forEach((acc) => {
+      if (activeAccIds.has(acc.id)) {
+        activeAccounts.push(acc);
+      } else if (isAccountSchedulableInRouter(acc)) {
+        standbyAccounts.push(acc);
+      }
+    });
+
+    activeAccounts.sort((a, b) => {
+      if (a.live_burn_rate_cu_hr !== b.live_burn_rate_cu_hr) {
+        return b.live_burn_rate_cu_hr - a.live_burn_rate_cu_hr;
+      }
+      return b.schedulable_cu - a.schedulable_cu;
+    });
+    standbyAccounts.sort((a, b) => b.schedulable_cu - a.schedulable_cu);
+
+    const visible =
+      activeAccounts.length === 0
+        ? standbyAccounts
+        : showStandbyAccounts
+          ? [...activeAccounts, ...standbyAccounts]
+          : activeAccounts;
+
+    return {
+      topologyAccounts: visible,
+      standbyAccountCount: activeAccounts.length > 0 ? standbyAccounts.length : 0,
+    };
+  }, [accounts, topologySessions, showStandbyAccounts]);
+
+  // Live header telemetry: genuinely active calls/computing GPUs and pool-wide CU burn
+  const totalActiveCalls = useMemo(() => {
+    const bindingCalls = bindings
+      .filter((b) => topologySessions.some((s) => s.id === b.session_id))
+      .reduce((sum, b) => sum + Math.max(0, b.active_calls || 0), 0);
+    const computingSessions = topologySessions.filter(
+      (s) => describeSessionTopologyStatus(s, isZh).isComputing,
+    ).length;
+    return Math.max(bindingCalls, computingSessions);
+  }, [bindings, topologySessions, isZh]);
   const totalLiveBurnCuHr = useMemo(
     () => topologySessions.reduce((sum, s) => sum + Math.max(0, s.burn_rate_cu_hr || 0), 0),
     [topologySessions],
@@ -526,7 +664,13 @@ export function RouterTopologyGraph({
       window.cancelAnimationFrame(raf);
       observer.disconnect();
     };
-  }, [recomputeEdges, topologyAccounts.length]);
+  }, [
+    recomputeEdges,
+    callerNodes.length,
+    topologySessions.length,
+    topologyAccounts.length,
+    showStandbyAccounts,
+  ]);
 
   // --------------------------------------------------------------------------
   // Focus model: hovering (or selecting) a node lights up its end-to-end chain
@@ -830,123 +974,149 @@ export function RouterTopologyGraph({
         </svg>
 
         <div className="relative z-10 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5 lg:gap-9 items-center">
-          {/* COLUMN 1 — AI tools */}
+          {/* COLUMN 1 — Active scheduling AI agents */}
           <div className="space-y-2 min-w-0 ui-stagger">
             <ColumnCaption
-              label={isZh ? '已接入的 AI 工具' : 'AI Tools'}
+              label={isZh ? '调度中的 AI 工具' : 'Active AI Agents'}
               count={callerNodes.length}
             />
 
-            {callerNodes.map((caller) => {
-              const selected = selectedCallerFilter === caller.name;
-              const hasAffinity = caller.boundSessionIds.length > 0;
-              const isConnected = caller.activeCalls > 0 || hasAffinity;
-              const callerTone: NodeTone = caller.hasFallback
-                ? 'coral'
-                : isConnected
-                  ? 'emerald'
-                  : 'sky';
-              const callerIconColor = selected
-                ? callerTone === 'coral'
-                  ? 'text-coral-text'
-                  : callerTone === 'emerald'
-                    ? 'text-emerald-text'
-                    : 'text-sky-text'
-                : 'text-fg-muted';
-              const usesShell =
-                caller.transport.includes('CLI') || caller.transport.includes('SDK');
-              return (
-                <button
-                  key={caller.id}
-                  type="button"
-                  aria-pressed={selected}
-                  title={
-                    isZh
-                      ? `点击只看 ${caller.name} 的调用记录`
-                      : `Click to show only ${caller.name}'s calls`
-                  }
-                  onClick={() => onSelectCallerFilter?.(selected ? null : caller.name)}
-                  {...hoverHandlers(caller.id)}
-                  className={nodeClass(caller.id, 'cursor-pointer')}
-                  style={nodeStyle(caller.id, callerTone, selected)}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      {usesShell ? (
-                        <Terminal className={cn('w-3.5 h-3.5 shrink-0', callerIconColor)} />
-                      ) : (
-                        <Bot className={cn('w-3.5 h-3.5 shrink-0', callerIconColor)} />
-                      )}
-                      <span className="truncate text-[12.5px] font-medium text-fg">
-                        {caller.name}
+            {callerNodes.length === 0 ? (
+              <ColumnNote>
+                {isZh
+                  ? '暂无正在调度的 AI Agent，有任务占用或排队抢卡时会自动显示。'
+                  : 'No active AI agents scheduling right now.'}
+              </ColumnNote>
+            ) : (
+              callerNodes.map((caller) => {
+                const selected = selectedCallerFilter === caller.name;
+                const hasAffinity = caller.boundSessionIds.length > 0;
+                const isQueuing = caller.queuedGpus.length > 0;
+                const isConnected = caller.activeCalls > 0 || hasAffinity;
+                const callerTone: NodeTone = caller.hasFallback
+                  ? 'coral'
+                  : isConnected
+                    ? 'emerald'
+                    : 'sky';
+                const callerIconColor = selected
+                  ? callerTone === 'coral'
+                    ? 'text-coral-text'
+                    : callerTone === 'emerald'
+                      ? 'text-emerald-text'
+                      : 'text-sky-text'
+                  : 'text-fg-muted';
+                const usesShell =
+                  caller.transport.includes('CLI') || caller.transport.includes('SDK');
+                const subLeft = caller.keyPrefix
+                  ? displaySecret(caller.keyPrefix)
+                  : hasAffinity
+                    ? isZh
+                      ? `占用 ${caller.boundSessionIds.length} 张卡`
+                      : `${caller.boundSessionIds.length} GPU${caller.boundSessionIds.length > 1 ? 's' : ''}`
+                    : isZh
+                      ? '后台抢卡排队'
+                      : 'Grab queue';
+                return (
+                  <button
+                    key={caller.id}
+                    type="button"
+                    aria-pressed={selected}
+                    title={
+                      isZh
+                        ? `点击只看 ${caller.name} 的调用记录`
+                        : `Click to show only ${caller.name}'s calls`
+                    }
+                    onClick={() => onSelectCallerFilter?.(selected ? null : caller.name)}
+                    {...hoverHandlers(caller.id)}
+                    className={nodeClass(caller.id, 'cursor-pointer')}
+                    style={nodeStyle(caller.id, callerTone, selected)}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        {usesShell ? (
+                          <Terminal className={cn('w-3.5 h-3.5 shrink-0', callerIconColor)} />
+                        ) : (
+                          <Bot className={cn('w-3.5 h-3.5 shrink-0', callerIconColor)} />
+                        )}
+                        <span className="truncate text-[12.5px] font-medium text-fg">
+                          {caller.name}
+                        </span>
+                      </div>
+                      <StatusPill
+                        size="xs"
+                        mono
+                        tone={selected ? callerTone : 'neutral'}
+                        className="shrink-0"
+                      >
+                        {caller.transport}
+                      </StatusPill>
+                    </div>
+
+                    <div className="ch-num mt-1.5 flex items-center justify-between gap-2 text-[11px] text-fg-muted">
+                      <span className="truncate">{subLeft}</span>
+                      <span
+                        className="shrink-0"
+                        style={
+                          caller.activeCalls > 0
+                            ? { color: 'var(--emerald-text)' }
+                            : caller.hasFallback
+                              ? { color: 'var(--coral-text)' }
+                              : hasAffinity
+                                ? { color: 'var(--emerald-text)' }
+                                : isQueuing
+                                  ? { color: 'var(--sky-text)' }
+                                  : undefined
+                        }
+                      >
+                        {caller.activeCalls > 0 ? (
+                          <>
+                            <AnimatedNumber value={caller.activeCalls} />{' '}
+                            {isZh ? '正在调用' : 'calling'}
+                          </>
+                        ) : caller.hasFallback ? (
+                          isZh ? (
+                            '缺卡已切'
+                          ) : (
+                            'Switched'
+                          )
+                        ) : hasAffinity ? (
+                          isZh ? (
+                            '独占使用中'
+                          ) : (
+                            'Holding GPU'
+                          )
+                        ) : isQueuing ? (
+                          isZh ? (
+                            `排队抢 ${caller.queuedGpus.join('/')}`
+                          ) : (
+                            `Queuing ${caller.queuedGpus.join('/')}`
+                          )
+                        ) : isZh ? (
+                          '调度中'
+                        ) : (
+                          'Active'
+                        )}
                       </span>
                     </div>
-                    <StatusPill
-                      size="xs"
-                      mono
-                      tone={selected ? callerTone : 'neutral'}
-                      className="shrink-0"
-                    >
-                      {caller.transport}
-                    </StatusPill>
-                  </div>
 
-                  <div className="ch-num mt-1.5 flex items-center justify-between gap-2 text-[11px] text-fg-muted">
-                    <span className="truncate">
-                      {caller.keyPrefix ? displaySecret(caller.keyPrefix) : 'ch_sk_live_***'}
-                    </span>
                     <span
-                      className="shrink-0"
-                      style={
-                        caller.activeCalls > 0
-                          ? { color: 'var(--emerald-text)' }
-                          : caller.hasFallback
-                            ? { color: 'var(--coral-text)' }
-                            : hasAffinity
-                              ? { color: 'var(--emerald-text)' }
-                              : undefined
-                      }
-                    >
-                      {caller.activeCalls > 0 ? (
-                        <>
-                          <AnimatedNumber value={caller.activeCalls} />{' '}
-                          {isZh ? '正在调用' : 'calling'}
-                        </>
-                      ) : caller.hasFallback ? (
-                        isZh ? (
-                          '缺卡已切'
-                        ) : (
-                          'Switched'
-                        )
-                      ) : hasAffinity ? (
-                        isZh ? (
-                          '环境保持中'
-                        ) : (
-                          'Kept warm'
-                        )
-                      ) : isZh ? (
-                        '待命中'
-                      ) : (
-                        'Standby'
+                      ref={(el) => setPortRef(`out:${caller.id}`, el)}
+                      className={cn(PORT_BASE, '-right-1')}
+                      style={portStyle(
+                        caller.id,
+                        caller.hasFallback
+                          ? 'var(--coral)'
+                          : isConnected
+                            ? 'var(--emerald)'
+                            : isQueuing
+                              ? 'var(--sky)'
+                              : null,
                       )}
-                    </span>
-                  </div>
-
-                  <span
-                    ref={(el) => setPortRef(`out:${caller.id}`, el)}
-                    className={cn(PORT_BASE, '-right-1')}
-                    style={portStyle(
-                      caller.id,
-                      caller.hasFallback
-                        ? 'var(--coral)'
-                        : isConnected
-                          ? 'var(--emerald)'
-                          : null,
-                    )}
-                  />
-                </button>
-              );
-            })}
+                    />
+                  </button>
+                );
+              })
+            )}
           </div>
 
           {/* COLUMN 2 — Smart router */}
@@ -1190,13 +1360,37 @@ export function RouterTopologyGraph({
           {/* COLUMN 4 — Colab account pool */}
           <div className="space-y-2 min-w-0 ui-stagger">
             <ColumnCaption
-              label={isZh ? 'Colab 账号池' : 'Account Pool'}
+              label={isZh ? '调度中账号' : 'Active Accounts'}
               count={topologyAccounts.length}
+              action={
+                standbyAccountCount > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowStandbyAccounts((v) => !v)}
+                    className="rounded-full border border-line bg-surface-2 px-2 py-0.5 text-[10.5px] font-medium text-fg-secondary hover:text-fg hover:border-line-strong transition-colors cursor-pointer"
+                    title={
+                      isZh
+                        ? '切换显示已启用但暂无运行中实例的待命账号（已暂停/过期账号始终隐藏）'
+                        : 'Toggle enabled standby accounts with no live GPUs (disabled/paused accounts stay hidden)'
+                    }
+                  >
+                    {showStandbyAccounts
+                      ? isZh
+                        ? '收起待命'
+                        : 'Hide idle'
+                      : isZh
+                        ? `+${standbyAccountCount} 待命`
+                        : `+${standbyAccountCount} idle`}
+                  </button>
+                ) : undefined
+              }
             />
 
             {topologyAccounts.length === 0 ? (
               <ColumnNote>
-                {isZh ? '账号池还是空的，请先添加一个 Colab 账号。' : 'No pooled accounts yet.'}
+                {isZh
+                  ? '暂无可调度的启用账号，请在「账号与算力池」启用至少一个账号。'
+                  : 'No enabled schedulable accounts.'}
               </ColumnNote>
             ) : (
               topologyAccounts.map((acc) => {
@@ -1312,11 +1506,22 @@ export function RouterTopologyGraph({
   );
 }
 
-function ColumnCaption({ label, count }: { label: string; count?: number }) {
+function ColumnCaption({
+  label,
+  count,
+  action,
+}: {
+  label: string;
+  count?: number;
+  action?: ReactNode;
+}) {
   return (
-    <div className="text-[11.5px] font-medium text-fg-muted flex items-center justify-between px-1">
-      <span>{label}</span>
-      {count !== undefined && <span className="ch-num">{count}</span>}
+    <div className="text-[11.5px] font-medium text-fg-muted flex items-center justify-between gap-2 px-1">
+      <span className="truncate">{label}</span>
+      <span className="inline-flex items-center gap-1.5 shrink-0">
+        {action}
+        {count !== undefined && <span className="ch-num">{count}</span>}
+      </span>
     </div>
   );
 }

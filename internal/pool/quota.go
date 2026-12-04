@@ -99,7 +99,9 @@ func parseFreeQuotaWire(w *freeWire) *models.FreeQuotaInfo {
 // and `colab.pa.googleapis.com/v1/user-info?get_ccu_consumption_info=true`), updates
 // EWMA empirical burn calibration when `assignmentsCount == 1`, and persists updated telemetry.
 func (s *Service) RefreshAccountQuota(ctx context.Context, id string) (*models.Account, error) {
+	var preFetchUpdatedAt time.Time
 	if existing, gErr := s.st.GetAccount(ctx, id); gErr == nil && existing != nil {
+		preFetchUpdatedAt = existing.UpdatedAt
 		switch existing.EffectiveProvider() {
 		case models.ProviderColab:
 			// Continue with Google Colab dual-endpoint quota polling below.
@@ -317,16 +319,26 @@ func (s *Service) RefreshAccountQuota(ctx context.Context, id string) (*models.A
 	}
 
 	// A successful live quota refresh proves OAuth, proxy, and Google Colab telemetry are healthy:
-	// lift stale transient rate-limit/proxy markers and, once MaxConcurrentVMs is updated below,
-	// auto-clear HTTP 412 MAX_CONCURRENCY immediately whenever ActiveAssignments < effectiveMaxVMs.
-	if acc.Health == models.HealthCooldownRateLimit || acc.Health == models.HealthProxyError {
+	// - Lift PROXY_ERROR if no newer proxy error landed while this fetch was in flight.
+	// - Preserve active unexpired HTTP 429 rate-limit cooldowns from /tun/m/assign so routine
+	//   /ccu-info 200 responses don't defeat rate-limit backoff!
+	// - Clear HTTP 412 MAX_CONCURRENCY only when ActiveAssignments < effectiveMaxVMs AND no newer
+	//   412 landed while this fetch was in flight (or its cooldown has already expired).
+	noNewerHealthWrite := preFetchUpdatedAt.IsZero() || !acc.UpdatedAt.After(preFetchUpdatedAt)
+	if acc.Health == models.HealthProxyError && noNewerHealthWrite {
+		acc.CooldownUntil = nil
+		acc.Health = models.HealthHealthy
+		acc.HealthReason = ""
+	}
+	if acc.Health == models.HealthCooldownRateLimit && (acc.CooldownUntil == nil || !acc.CooldownUntil.After(now)) {
 		acc.CooldownUntil = nil
 		acc.Health = models.HealthHealthy
 		acc.HealthReason = ""
 	}
 
 	s.recomputeAccountDerivedFields(ctx, acc)
-	if acc.Health == models.HealthMaxConcurrency && acc.ActiveAssignments < effectiveMaxVMs(acc) {
+	if acc.Health == models.HealthMaxConcurrency && acc.ActiveAssignments < effectiveMaxVMs(acc) &&
+		(acc.CooldownUntil == nil || !acc.CooldownUntil.After(now) || noNewerHealthWrite) {
 		acc.CooldownUntil = nil
 		acc.Health = models.HealthHealthy
 		acc.HealthReason = ""
@@ -1033,9 +1045,9 @@ func applyEligibleStrings(acc *models.Account, eligible []string, ineligible []s
 	for _, tier := range models.AllAccelerators {
 		prev := acc.GPUEntitlements[tier]
 		prev.Accelerator = tier
-		// Keep active HTTP 400 tier-restriction cooldowns if still in the future;
-		// transient 503/COOLDOWN entries are cleared on live refresh so eligible GPUs recover immediately.
-		if prev.Status == models.EntitlementTierRestricted &&
+		// Keep BOTH active HTTP 400 tier-restriction cooldowns AND active unexpired 503/stockout
+		// cooldowns if still in the future so routine quota polling never defeats /assign backoff!
+		if (prev.Status == models.EntitlementTierRestricted || prev.Status == models.EntitlementCooldown) &&
 			prev.CooldownUntil != nil && now.Before(*prev.CooldownUntil) {
 			acc.GPUEntitlements[tier] = prev
 			continue

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/colabhive/colabhive/internal/models"
+	"github.com/colabhive/colabhive/internal/runtime"
 )
 
 const (
@@ -145,13 +146,13 @@ func (s *Server) registerAllTools() {
 
 	s.registerTool(ToolDefinition{
 		Name:        "delete_runtime",
-		Description: "Stop a runtime session (parking scarce Colab G4/H100/A100 in Warm Pool if warm_pool_scarce_gpus is enabled, or unassigning immediately). Pass force_destroy=true to bypass Warm Pool and immediately terminate/stop billing.",
+		Description: "Release/stop a runtime session. For scarce Colab flagship GPUs (G4/H100/A100) when Warm Pool is enabled, MCP stop ALWAYS sanitizes VRAM and parks/hands off in Warm Pool (0ms reuse if you retry after a local script bug or another agent needs it) instead of permanently destroying the VM — prefer colab_release_gpu. Non-scarce GPUs (T4/L4/CPU) and SSH runtimes terminate immediately.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"runtime":       map[string]any{"type": "string", "description": "Runtime/session ID or name (defaults to sticky session)."},
 				"session":       map[string]any{"type": "string", "description": "Alias for runtime session ID or name."},
-				"force_destroy": map[string]any{"type": "boolean", "default": false, "description": "Bypass Scarce GPU Warm Pool and immediately unassign/terminate the VM to stop billing immediately."},
+				"force_destroy": map[string]any{"type": "boolean", "default": false, "description": "Immediately terminate non-scarce/SSH runtimes; for healthy scarce Colab GPUs (G4/H100/A100), MCP intercepts force_destroy and safely parks in Warm Pool instead of destroying."},
 			},
 		},
 	}, s.toolDeleteRuntime)
@@ -190,6 +191,7 @@ func (s *Server) registerAllTools() {
 				"gpu_indices":             map[string]any{"type": "array", "items": map[string]any{"type": "integer", "minimum": 0}, "description": "Explicit CUDA GPU device indices to pin on multi-GPU SSH hosts."},
 				"max_price_usd_hr":        map[string]any{"type": "number", "minimum": 0, "description": "Maximum hourly price cap in USD/hr for external SSH GPU hosts."},
 				"allow_external_fallback": map[string]any{"type": "boolean", "default": false, "description": "Burst from scarce Colab flagship GPUs onto connected v1.2 SSH GPU hosts within max_price_usd_hr."},
+				"lease_holder":            map[string]any{"type": "string", "description": "Optional explicit exclusive-lease holder matching the session lock (auto-matched from client identity if omitted)."},
 				"timeout_sec":             map[string]any{"type": "number", "default": 120},
 				"inline_images":           map[string]any{"type": "boolean", "default": false, "description": "Include base64 ImageContent blocks alongside out-of-band artifact URLs."},
 			},
@@ -351,12 +353,12 @@ func (s *Server) registerAllTools() {
 
 	s.registerTool(ToolDefinition{
 		Name:        "colab_session_stop",
-		Description: "Stop a Colab session (parking scarce G4/H100/A100 in Warm Pool when warm_pool_scarce_gpus is enabled, or unassigning immediately). Set force_destroy=true to bypass Warm Pool and immediately unassign/stop billing.",
+		Description: "Release/stop a Colab session. For healthy scarce GPUs (G4/H100/A100) when Warm Pool is enabled, MCP stop ALWAYS sanitizes VRAM and parks/hands off in Warm Pool instead of permanently destroying the VM (preventing script `finally:` crashes from nuking scarce GPUs) — prefer colab_release_gpu. Non-scarce GPUs (T4/L4/CPU) and SSH runtimes terminate immediately.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"session":       map[string]any{"type": "string"},
-				"force_destroy": map[string]any{"type": "boolean", "default": false, "description": "Bypass Scarce GPU Warm Pool and immediately unassign/terminate the VM to stop billing immediately."},
+				"force_destroy": map[string]any{"type": "boolean", "default": false, "description": "Immediately terminate non-scarce/SSH runtimes; for healthy scarce Colab GPUs (G4/H100/A100), MCP intercepts force_destroy and safely parks in Warm Pool instead of destroying."},
 			},
 			"required": []string{"session"},
 		},
@@ -410,6 +412,7 @@ func (s *Server) registerAllTools() {
 				"gpu_indices":             map[string]any{"type": "array", "items": map[string]any{"type": "integer", "minimum": 0}, "description": "Explicit CUDA GPU device indices to pin on multi-GPU SSH hosts."},
 				"max_price_usd_hr":        map[string]any{"type": "number", "minimum": 0, "description": "Maximum hourly price cap in USD/hr for external SSH GPU hosts."},
 				"allow_external_fallback": map[string]any{"type": "boolean", "default": false, "description": "Burst from scarce Colab flagship GPUs onto connected v1.2 SSH GPU hosts within max_price_usd_hr."},
+				"lease_holder":            map[string]any{"type": "string", "description": "Optional explicit exclusive-lease holder matching the session lock (auto-matched from client identity if omitted)."},
 				"timeout_sec":             map[string]any{"type": "number", "default": 120},
 			},
 			"required": []string{"session"},
@@ -427,6 +430,7 @@ func (s *Server) registerAllTools() {
 				"remote_path":    map[string]any{"type": "string"},
 				"content":        map[string]any{"type": "string", "description": "Inline UTF-8 file content (preferred over HTTP/API-key MCP)."},
 				"content_base64": map[string]any{"type": "string", "description": "Inline base64-encoded binary file bytes (preferred for binary uploads over HTTP/API-key MCP)."},
+				"lease_holder":   map[string]any{"type": "string", "description": "Optional explicit exclusive-lease holder matching the session lock (auto-matched from client identity if omitted)."},
 			},
 			"required": []string{"remote_path"},
 		},
@@ -1970,6 +1974,14 @@ func (s *Server) toolSessionStatus(ctx context.Context, cctx callContext, args m
 	}, nil
 }
 
+type mcpWaitingConsumerChecker interface {
+	HasWaitingConsumerForSession(ctx context.Context, sess *models.RuntimeSession) bool
+}
+
+type mcpScarceGPUShield interface {
+	IsScarceColabGPUProtectedFromMCPDestroy(ctx context.Context, sess *models.RuntimeSession) bool
+}
+
 func (s *Server) toolStopRuntime(ctx context.Context, cctx callContext, args map[string]any) (*CallToolResult, traceSummary, error) {
 	sid, err := s.resolveTargetSessionID(ctx, cctx, args)
 	if err != nil {
@@ -1983,8 +1995,35 @@ func (s *Server) toolStopRuntime(ctx context.Context, cctx callContext, args map
 		return lockedRes, traceSummary{sessionID: sess.ID, assignedGPU: sess.Accelerator}, nil
 	}
 	forceDestroy := argBool(args, "force_destroy", false)
+	forceIntercepted := false
+	alreadyWarmShielded := false
+	scarceShielded := false
+	if shield, ok := s.runtime.(mcpScarceGPUShield); ok && shield.IsScarceColabGPUProtectedFromMCPDestroy(ctx, sess) {
+		scarceShielded = true
+	}
+	hasWaitingConsumer := false
+	if checker, ok := s.runtime.(mcpWaitingConsumerChecker); ok && checker.HasWaitingConsumerForSession(ctx, sess) {
+		hasWaitingConsumer = true
+	}
+	// Protect healthy scarce Colab flagship GPUs (G4/H100/A100) from destructive MCP force_destroy
+	// and duplicate stop calls (e.g. a Python script crashing into `finally: force_destroy=true`
+	// after 27s and permanently destroying a 96GB G4 or A100). Desktop UI REST `?force=true` and
+	// CLI `colab stop --force` retain unconditional admin force-destroy control.
+	if forceDestroy && (scarceShielded || hasWaitingConsumer) {
+		forceDestroy = false
+		forceIntercepted = true
+	}
 	var stopErr error
-	if forceDestroy {
+	if (scarceShielded || hasWaitingConsumer) && sess.WarmPoolHeld {
+		// Session is ALREADY parked in Warm Pool: NEVER let a duplicate MCP stop/force_destroy
+		// fall through StopSession's WarmPoolHeld==true teardown branch and destroy it!
+		alreadyWarmShielded = true
+		if strings.TrimSpace(sess.LeaseHolder) != "" {
+			if lm, ok := s.runtime.(mcpLeaseManager); ok && lm != nil {
+				_, stopErr = lm.ReleaseSessionLease(ctx, sess.ID, deriveMCPCallerLeaseHolder(cctx, args), false, 0)
+			}
+		}
+	} else if forceDestroy {
 		if fd, ok := s.runtime.(mcpForceDestroyer); ok {
 			stopErr = fd.ForceDestroySession(ctx, sess.ID)
 		} else {
@@ -2007,29 +2046,71 @@ func (s *Server) toolStopRuntime(ctx context.Context, cctx callContext, args map
 	if fresh, gErr := s.runtime.GetSession(ctx, sess.ID); gErr == nil && fresh != nil {
 		updated = fresh
 	}
+	stillAlive := updated != nil && updated.Status != models.SessionStopped && updated.Status != models.SessionLost
 	warmHeld := !forceDestroy && updated != nil && updated.WarmPoolHeld
+	handedOff := !forceDestroy && stillAlive && !warmHeld
 	var warmUntil *time.Time
 	if warmHeld {
 		warmUntil = updated.WarmPoolUntil
 	}
 	payload := map[string]any{
-		"session":              sess.ID,
-		"unassigned":           !warmHeld,
-		"endpoint":             sess.Endpoint,
-		"cu_consumed_estimate": updated.AccumulatedCU,
-		"warm_pool_held":       warmHeld,
-		"warm_pool_until":      warmUntil,
-		"force_destroyed":      forceDestroy,
+		"session":                   sess.ID,
+		"unassigned":                !stillAlive,
+		"endpoint":                  sess.Endpoint,
+		"cu_consumed_estimate":      updated.AccumulatedCU,
+		"warm_pool_held":            warmHeld,
+		"handed_off":                handedOff || (warmHeld && strings.TrimSpace(updated.LeaseHolder) != ""),
+		"warm_pool_until":           warmUntil,
+		"force_destroyed":           forceDestroy && !stillAlive,
+		"force_destroy_intercepted": forceIntercepted,
+		"scarce_gpu_shielded":       scarceShielded,
+	}
+	untilStr := "TTL expiry"
+	if warmUntil != nil {
+		untilStr = warmUntil.UTC().Format(time.RFC3339)
 	}
 	banner := ""
-	if warmHeld {
-		untilStr := "TTL expiry"
-		if warmUntil != nil {
-			untilStr = warmUntil.UTC().Format(time.RFC3339)
-		}
+	if alreadyWarmShielded && stillAlive {
 		note := fmt.Sprintf(
-			"♨️ WARM POOL HELD: scarce %s GPU was parked in the Warm Pool instead of destroyed (0ms handoff ready; auto-reaps at %s). Call again with force_destroy=true to unassign immediately and stop billing.",
+			"🛡️ SCARCE GPU ALREADY IN WARM POOL: %s is already sanitized and parked in Warm Pool (0ms reuse ready until %s) — ignored duplicate MCP stop/force_destroy so the GPU is preserved.",
 			sess.Accelerator, untilStr,
+		)
+		payload["note"] = note
+		banner = note
+	} else if forceIntercepted && stillAlive {
+		var note string
+		if hasWaitingConsumer {
+			note = fmt.Sprintf(
+				"♻️ SCARCE GPU SAVED & HANDED OFF: force_destroy=true was intercepted because another Agent is queued for %s — VRAM was cleaned and the live GPU was safely handed off / parked in Warm Pool instead of destroyed.",
+				sess.Accelerator,
+			)
+		} else {
+			note = fmt.Sprintf(
+				"🛡️ SCARCE GPU PROTECTED: MCP force_destroy=true was intercepted for scarce %s GPU — VRAM was cleaned and the live GPU was parked in Warm Pool instead of destroyed (0ms reuse ready until %s; use ColabHive Desktop UI to permanently force-destroy).",
+				sess.Accelerator, untilStr,
+			)
+		}
+		payload["note"] = note
+		banner = note
+	} else if warmHeld {
+		var note string
+		if scarceShielded {
+			note = fmt.Sprintf(
+				"♨️ WARM POOL HELD: scarce %s GPU was parked in the Warm Pool instead of destroyed (0ms handoff ready; auto-reaps at %s). Use ColabHive Desktop UI if you intentionally want to force-destroy immediately.",
+				sess.Accelerator, untilStr,
+			)
+		} else {
+			note = fmt.Sprintf(
+				"♨️ WARM POOL HELD: scarce %s GPU was parked in the Warm Pool instead of destroyed (0ms handoff ready; auto-reaps at %s). Call again with force_destroy=true to unassign immediately and stop billing.",
+				sess.Accelerator, untilStr,
+			)
+		}
+		payload["note"] = note
+		banner = note
+	} else if handedOff {
+		note := fmt.Sprintf(
+			"♻️ WARM HANDOFF COMPLETE: scarce %s GPU was cleaned and immediately claimed by another waiting Agent (0ms handoff).",
+			sess.Accelerator,
 		)
 		payload["note"] = note
 		banner = note
@@ -2213,6 +2294,7 @@ func (s *Server) toolExecuteCode(ctx context.Context, cctx callContext, args map
 		AutoProvisionGPU: autoGPU,
 		StickyKey:        cctx.stickyKey,
 		CallerName:       cctx.clientName,
+		LeaseHolder:      deriveMCPCallerLeaseHolder(cctx, args),
 		APIKeyID:         cctx.apiKeyID(),
 		Strategy:         cctx.effectiveStrategy(argStr(args, "strategy")),
 		AccountSelector:  cctx.effectiveAccount(argStr(args, "account")),
@@ -2417,6 +2499,7 @@ func (s *Server) toolColabExec(ctx context.Context, cctx callContext, args map[s
 		StoreHistory:    true,
 		StickyKey:       cctx.stickyKey,
 		CallerName:      cctx.clientName,
+		LeaseHolder:     deriveMCPCallerLeaseHolder(cctx, args),
 		APIKeyID:        cctx.apiKeyID(),
 		Strategy:        cctx.effectiveStrategy(argStr(args, "strategy")),
 		AccountSelector: cctx.effectiveAccount(argStr(args, "account")),
@@ -2719,7 +2802,8 @@ func (s *Server) toolFileUpload(ctx context.Context, cctx callContext, args map[
 		}
 	}
 
-	if err := s.runtime.UploadFile(ctx, sid, remotePath, data); err != nil {
+	uploadCtx := runtime.WithLeaseHolder(ctx, deriveMCPCallerLeaseHolder(cctx, args))
+	if err := s.runtime.UploadFile(uploadCtx, sid, remotePath, data); err != nil {
 		return nil, traceSummary{sessionID: sid}, err
 	}
 	return jsonToolResult(map[string]any{
@@ -2825,7 +2909,8 @@ func (s *Server) toolInstallPackages(ctx context.Context, cctx callContext, args
 		}
 		reqTxt = string(raw)
 	}
-	res, err := s.runtime.InstallPackages(ctx, sid, pkgs, reqTxt)
+	installCtx := runtime.WithLeaseHolder(ctx, deriveMCPCallerLeaseHolder(cctx, args))
+	res, err := s.runtime.InstallPackages(installCtx, sid, pkgs, reqTxt)
 	if err != nil {
 		return nil, traceSummary{sessionID: sid}, err
 	}

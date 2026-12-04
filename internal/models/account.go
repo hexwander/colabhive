@@ -157,7 +157,9 @@ type ProxyConfig struct {
 
 // ProxyProbeResult is returned by POST /api/v1/proxies/test.
 type ProxyProbeResult struct {
+	ProxyID    string    `json:"proxy_id,omitempty"`
 	Healthy    bool      `json:"healthy"`
+	ColabOK    bool      `json:"colab_ok,omitempty"`
 	ExitIP     string    `json:"exit_ip,omitempty"`
 	Region     string    `json:"region,omitempty"`
 	LatencyMs  int64     `json:"latency_ms"`

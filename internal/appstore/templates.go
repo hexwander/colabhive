@@ -372,49 +372,75 @@ var builtinTemplates = []models.AppTemplate{
 		ModelOptions: []models.AppModelOption{
 			{
 				ID:             "blank",
-				Name:           "Blank ComfyUI (0 GB preload · drop any .json workflow inside UI)",
-				NameZh:         "空白 ComfyUI（0 GB 预载 · 进界面后拖入社区工作流）",
-				Summary:        "Clean ComfyUI installation with zero preloaded weights for fastest startup",
-				SummaryZh:      "纯净空白原版 ComfyUI，不预载权重，启动最快，进界面后按需加载任意社区工作流与模型",
+				Name:           "Fast Blank ComfyUI (Recommended · 0 GB preload · 1-Click Cloud Model Download Inside UI)",
+				NameZh:         "极速原版 ComfyUI（推荐 · 0 GB 预载 · 进界面自由选 MiniMax H3 等模板，页内一键下到云端）",
+				Summary:        "Boots authentic upstream ComfyUI fast; browse official templates (MiniMax H3, Wan, FLUX) and download missing models straight to your cloud GPU inside ComfyUI",
+				SummaryZh:      "最快进入完整原版 ComfyUI，在官方模板库自由挑选 MiniMax H3 / Wan / FLUX 等任意模板，缺模型在页内一键直下到云端 GPU（绝不存本地电脑）",
 				MinVRAMGB:      8,
 				RecommendedGPU: models.AcceleratorT4,
 				DownloadURL:    "",
 			},
 			{
+				ID:             "minimax-h3-int8",
+				Name:           "MiniMax H3 Omni Video+Audio (INT8 ConvRot + 8-Step Turbo 5-Piece Bundle · ~39 GB)",
+				NameZh:         "MiniMax H3 音视频同出旗舰（INT8 无损量化 + 8步 Turbo 完整 5 件套 · 约 39 GB）",
+				Summary:        "Preloads full official Comfy-Org/MiniMax-H3 5-piece bundle (INT8 ConvRot diffusion + Qwen3-VL 32B encoder + video/audio VAE + 8-step Turbo LoRA)",
+				SummaryZh:      "2026 最火开源音视频同出旗舰：预拉 Comfy-Org/MiniMax-H3 完整 5 件套（无损旋转量化主模型 + Qwen3-VL 32B + 音视频双 VAE + 8步加速 LoRA），适合 80GB A100 / 96GB G4 / H100",
+				MinVRAMGB:      40,
+				RecommendedGPU: models.AcceleratorG4,
+				DownloadURL:    "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+				TargetSubdir:   "models/diffusion_models",
+				Filename:       "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+				EstDownloadGB:  39.14,
+				DiskRequiredGB: 44.0,
+			},
+			{
 				ID:             "z-image-turbo",
-				Name:           "Z-Image Turbo BF16 (Full 3-Piece Bundle: UNet + CLIP + VAE · T4 / L4)",
-				NameZh:         "Z-Image Turbo BF16（完整三件套：主模型 + CLIP + VAE · T4 / L4）",
-				Summary:        "Downloads full Comfy-Org Z-Image Turbo bundle (UNet + qwen_3_4b CLIP + ae VAE) ready for 1-click Run",
-				SummaryZh:      "自动拉齐 Comfy-Org 完整三件套（主模型 + qwen_3_4b 编码器 + ae VAE），进模板直接点运行出图",
+				Name:           "Z-Image Turbo BF16 (UNet + CLIP + VAE · ~11 GB)",
+				NameZh:         "Z-Image Turbo BF16（主模型 + CLIP + VAE · 约 11 GB）",
+				Summary:        "Downloads full Comfy-Org Z-Image Turbo bundle (UNet + qwen_3_4b CLIP + ae VAE)",
+				SummaryZh:      "自动拉齐 Comfy-Org 三件套（主模型 + qwen_3_4b 编码器 + ae VAE），约 11 GB",
 				MinVRAMGB:      12,
 				RecommendedGPU: models.AcceleratorT4,
 				DownloadURL:    "https://huggingface.co/Comfy-Org/z_image_turbo/resolve/main/split_files/diffusion_models/z_image_turbo_bf16.safetensors",
 				TargetSubdir:   "models/diffusion_models",
 				Filename:       "z_image_turbo_bf16.safetensors",
+				EstDownloadGB:  11.2,
+				DiskRequiredGB: 13.0,
 			},
 			{
 				ID:             "qwen-image-fp8",
-				Name:           "Qwen-Image FP8 (Full 3-Piece Bundle · Best CN/EN Text · L4 / A100)",
-				NameZh:         "Qwen-Image FP8（完整三件套 · 中英文字排版王者 · L4 / A100）",
-				Summary:        "Downloads full Comfy-Org Qwen-Image FP8 bundle (UNet + qwen_2.5_vl_7b CLIP + VAE) ready for 1-click Run",
-				SummaryZh:      "自动拉齐 Comfy-Org 完整三件套（主模型 + qwen_2.5_vl_7b 编码器 + VAE），进模板直接点运行出图",
+				Name:           "Qwen-Image FP8 (UNet + CLIP + VAE · ~27 GB)",
+				NameZh:         "Qwen-Image FP8（中英文字排版 · 约 27 GB）",
+				Summary:        "Downloads full Comfy-Org Qwen-Image FP8 bundle (UNet + qwen_2.5_vl_7b CLIP + VAE)",
+				SummaryZh:      "自动拉齐 Comfy-Org 三件套（主模型 + qwen_2.5_vl_7b 编码器 + VAE），约 27 GB",
 				MinVRAMGB:      16,
 				RecommendedGPU: models.AcceleratorL4,
 				DownloadURL:    "https://huggingface.co/Comfy-Org/Qwen-Image/resolve/main/split_files/diffusion_models/qwen_image_2512_fp8_e4m3fn.safetensors",
 				TargetSubdir:   "models/diffusion_models",
 				Filename:       "qwen_image_2512_fp8_e4m3fn.safetensors",
+				EstDownloadGB:  27.4,
+				DiskRequiredGB: 30.0,
 			},
 			{
-				ID:             "flux2-dev-fp8",
-				Name:           "FLUX.2 Dev FP8 (Full 3-Piece Bundle · Studio Photoreal · 96GB G4 / A100)",
-				NameZh:         "FLUX.2 Dev FP8（完整三件套 · 顶级写实画质 · 96GB G4 / A100）",
-				Summary:        "Downloads full Comfy-Org FLUX.2 Dev FP8 bundle (UNet + mistral_3_small CLIP + flux2 VAE) ready for 1-click Run",
-				SummaryZh:      "自动拉齐 Comfy-Org 完整三件套（主模型 + mistral_3_small 编码器 + flux2 VAE），进模板直接点运行出图",
-				MinVRAMGB:      24,
-				RecommendedGPU: models.AcceleratorG4,
-				DownloadURL:    "https://huggingface.co/Comfy-Org/flux2-dev/resolve/main/split_files/diffusion_models/flux2_dev_fp8mixed.safetensors",
-				TargetSubdir:   "models/diffusion_models",
-				Filename:       "flux2_dev_fp8mixed.safetensors",
+				ID:                  "flux2-dev-fp8",
+				Name:                "FLUX.2 Dev FP8 (3-Piece Bundle + Verified Text-to-Image Workflow · ~31 GB)",
+				NameZh:              "FLUX.2 Dev FP8（自带文生图工作流 · 约 31 GB）",
+				Summary:             "Downloads verified FLUX.2 Dev FP8 bundle (UNet + mistral_3_small + VAE) and preloads matching text-to-image canvas",
+				SummaryZh:           "自动拉齐 FLUX.2 三件套并预载配套文生图画布，打开即可直接点击运行出图",
+				MinVRAMGB:           24,
+				RecommendedGPU:      models.AcceleratorG4,
+				DownloadURL:         "https://huggingface.co/Comfy-Org/flux2-dev/resolve/main/split_files/diffusion_models/flux2_dev_fp8mixed.safetensors",
+				TargetSubdir:        "models/diffusion_models",
+				Filename:            "flux2_dev_fp8mixed.safetensors",
+				RecipeID:            "comfy-flux2-dev-fp8",
+				RecipeRevision:      "2026.11.1",
+				WorkflowTitle:       "FLUX.2 Dev Text-to-Image",
+				WorkflowTitleZh:     "FLUX.2 Dev 文生图",
+				EstDownloadGB:       30.8,
+				DiskRequiredGB:      34.0,
+				HasVerifiedWorkflow: true,
+				Assets:              builtinComfyRecipes["flux2-dev-fp8"].Assets,
 			},
 		},
 		PluginIntegrationTipEn: "Open http://127.0.0.1:8188 in your browser or connect Krita AI Diffusion directly with zero public tunnel.",
@@ -551,7 +577,14 @@ func cloneAppTemplate(t models.AppTemplate) models.AppTemplate {
 	cp.Permissions = append([]string(nil), t.Permissions...)
 	cp.UI = clonePluginUIConfig(t.UI)
 	if len(t.ModelOptions) > 0 {
-		cp.ModelOptions = append([]models.AppModelOption(nil), t.ModelOptions...)
+		cp.ModelOptions = make([]models.AppModelOption, len(t.ModelOptions))
+		for i, mo := range t.ModelOptions {
+			cpMo := mo
+			if len(mo.Assets) > 0 {
+				cpMo.Assets = append([]models.RecipeAsset(nil), mo.Assets...)
+			}
+			cp.ModelOptions[i] = cpMo
+		}
 	}
 	return cp
 }
@@ -565,10 +598,13 @@ class _AppBootstrapFailure(Exception):
 def _fail_bootstrap(msg):
     raise _AppBootstrapFailure(msg)
 
-def _emit_step(pct, step, step_zh):
+def _emit_step(pct, step, step_zh, extra=None):
     import json as _ch_json
     try:
-        print("[CH_STEP] " + _ch_json.dumps({"pct": int(pct), "step": str(step), "step_zh": str(step_zh)}, ensure_ascii=False), flush=True)
+        payload = {"pct": int(pct), "step": str(step), "step_zh": str(step_zh)}
+        if isinstance(extra, dict):
+            payload.update(extra)
+        print("[CH_STEP] " + _ch_json.dumps(payload, ensure_ascii=False), flush=True)
     except Exception:
         pass
 
@@ -963,10 +999,10 @@ class _SafeModelRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 _safe_model_opener = urllib.request.build_opener(_SafeModelRedirectHandler())
 
-def _provision_model_weight(url_str, subdir, fname):
+def _provision_model_weight(url_str, subdir, fname, asset_idx=1, asset_total=1):
     parsed = urllib.parse.urlparse(url_str)
     host = (parsed.hostname or "").lower()
-    if parsed.scheme != "https" or host not in ("huggingface.co", "civitai.com"):
+    if parsed.scheme != "https" or host not in ("huggingface.co", "hf.co", "hf-mirror.com", "civitai.com", "modelscope.cn"):
         _fail_bootstrap(f"unsupported model download URL host: {url_str}")
     norm_sub = posixpath.normpath(subdir.replace("\\", "/")).lstrip("/")
     if not norm_sub or norm_sub.startswith("..") or "/../" in f"/{norm_sub}/":
@@ -981,13 +1017,33 @@ def _provision_model_weight(url_str, subdir, fname):
     dest_path = os.path.join(dest_dir, fname)
     tmp_path = dest_path + ".downloading"
 
+    span_start = 62.0 + (float(asset_idx - 1) / max(1, asset_total)) * 26.0
+    span_width = 26.0 / max(1, asset_total)
+
     if os.path.isfile(dest_path) and os.path.getsize(dest_path) > 0:
-        print(f"[colabhive-appstore] model already present: {dest_path} ({os.path.getsize(dest_path)} bytes)")
+        fsize = os.path.getsize(dest_path)
+        done_pct = int(min(88, span_start + span_width))
+        _emit_step(
+            done_pct,
+            f"Verified existing model {asset_idx}/{asset_total}: {fname}",
+            f"已命中云端已有权重 {asset_idx}/{asset_total}：{fname}",
+            {
+                "stage": "download_models",
+                "stage_index": 3,
+                "stage_total": 4,
+                "asset_index": asset_idx,
+                "asset_total": asset_total,
+                "asset_name": fname,
+                "downloaded_bytes": fsize,
+                "total_bytes": fsize,
+            },
+        )
+        print(f"[colabhive-appstore] model already present: {dest_path} ({fsize} bytes)")
         return dest_path
 
-    headers = {"User-Agent": "ColabHive/1.1"}
+    headers = {"User-Agent": "ColabHive/1.2.1"}
     hf_tok = os.environ.get("HF_TOKEN", "").strip()
-    if hf_tok and host == "huggingface.co":
+    if hf_tok and host in ("huggingface.co", "hf.co"):
         headers["Authorization"] = f"Bearer {hf_tok}"
 
     req = urllib.request.Request(url_str, headers=headers)
@@ -1004,7 +1060,21 @@ def _provision_model_weight(url_str, subdir, fname):
                 free_bytes = __import__("shutil").disk_usage(dest_dir).free
                 if free_bytes < expected_len + 1024 * 1024 * 1024:
                     _fail_bootstrap(f"insufficient Colab disk space for {fname}: need {(expected_len/1e9):.1f} GB + 1 GB headroom, only {(free_bytes/1e9):.1f} GB free")
-            _emit_step(68, f"Downloading model weights ({fname})...", f"正在下载模型权重 {fname}...")
+            _emit_step(
+                int(span_start),
+                f"Downloading model {asset_idx}/{asset_total}: {fname}",
+                f"正在下载模型 {asset_idx}/{asset_total}：{fname}",
+                {
+                    "stage": "download_models",
+                    "stage_index": 3,
+                    "stage_total": 4,
+                    "asset_index": asset_idx,
+                    "asset_total": asset_total,
+                    "asset_name": fname,
+                    "downloaded_bytes": 0,
+                    "total_bytes": expected_len or 0,
+                },
+            )
             _dl_t0 = __import__("time").monotonic()
             _dl_last = _dl_t0
             with open(tmp_path, "wb") as out_fh:
@@ -1017,13 +1087,48 @@ def _provision_model_weight(url_str, subdir, fname):
                     _now = __import__("time").monotonic()
                     if _now - _dl_last >= 2.0:
                         _dl_last = _now
-                        _mbps = (total_written / 1048576.0) / max(0.2, _now - _dl_t0)
+                        _elapsed = max(0.2, _now - _dl_t0)
+                        _bps = float(total_written) / _elapsed
+                        _mbps = _bps / 1048576.0
                         if expected_len and expected_len > 0:
-                            _dpct = min(99, int(total_written * 100 / expected_len))
-                            _pct_bar = 68 + int(_dpct * 0.20)
-                            _emit_step(_pct_bar, f"Downloading {fname}: {_dpct}% ({total_written/1e9:.2f}/{expected_len/1e9:.2f} GB · {_mbps:.0f} MB/s)", f"正在下载权重 {fname}：{_dpct}% ({total_written/1e9:.2f}/{expected_len/1e9:.2f} GB · {_mbps:.0f} MB/s)")
+                            _frac = min(0.99, float(total_written) / float(expected_len))
+                            _dpct = min(99, int(_frac * 100))
+                            _pct_bar = int(min(88, span_start + _frac * span_width))
+                            _eta = int(max(0, (expected_len - total_written) / max(1.0, _bps)))
+                            _emit_step(
+                                _pct_bar,
+                                f"Downloading {asset_idx}/{asset_total} {fname}: {_dpct}% ({total_written/1e9:.2f}/{expected_len/1e9:.2f} GB · {_mbps:.0f} MB/s)",
+                                f"正在下载模型 {asset_idx}/{asset_total}（{fname}）：{_dpct}% · {total_written/1e9:.2f}/{expected_len/1e9:.2f} GB · {_mbps:.0f} MB/s",
+                                {
+                                    "stage": "download_models",
+                                    "stage_index": 3,
+                                    "stage_total": 4,
+                                    "asset_index": asset_idx,
+                                    "asset_total": asset_total,
+                                    "asset_name": fname,
+                                    "downloaded_bytes": total_written,
+                                    "total_bytes": expected_len,
+                                    "speed_bps": _bps,
+                                    "eta_seconds": _eta,
+                                },
+                            )
                         else:
-                            _emit_step(76, f"Downloading {fname}: {total_written/1e9:.2f} GB ({_mbps:.0f} MB/s)", f"正在下载权重 {fname}：{total_written/1e9:.2f} GB ({_mbps:.0f} MB/s)")
+                            _emit_step(
+                                int(min(88, span_start + span_width * 0.5)),
+                                f"Downloading {asset_idx}/{asset_total} {fname}: {total_written/1e9:.2f} GB ({_mbps:.0f} MB/s)",
+                                f"正在下载模型 {asset_idx}/{asset_total}（{fname}）：{total_written/1e9:.2f} GB · {_mbps:.0f} MB/s",
+                                {
+                                    "stage": "download_models",
+                                    "stage_index": 3,
+                                    "stage_total": 4,
+                                    "asset_index": asset_idx,
+                                    "asset_total": asset_total,
+                                    "asset_name": fname,
+                                    "downloaded_bytes": total_written,
+                                    "total_bytes": 0,
+                                    "speed_bps": _bps,
+                                },
+                            )
     except _AppBootstrapFailure:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
@@ -1050,10 +1155,32 @@ def _provision_model_weight(url_str, subdir, fname):
     final_size = os.path.getsize(dest_path) if os.path.isfile(dest_path) else 0
     if final_size <= 0:
         _fail_bootstrap(f"model file missing or empty after download at {dest_path}")
+    done_pct = int(min(88, span_start + span_width))
+    _emit_step(
+        done_pct,
+        f"Downloaded {asset_idx}/{asset_total}: {fname}",
+        f"已完成下载 {asset_idx}/{asset_total}：{fname}",
+        {
+            "stage": "download_models",
+            "stage_index": 3,
+            "stage_total": 4,
+            "asset_index": asset_idx,
+            "asset_total": asset_total,
+            "asset_name": fname,
+            "downloaded_bytes": final_size,
+            "total_bytes": final_size,
+        },
+    )
     print(f"[colabhive-appstore] provisioned model {dest_path} ({final_size} bytes)")
     return dest_path
 
 _COMPANION_BUNDLES = {
+    "minimax-h3-int8": [
+        ("https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors", "models/text_encoders", "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"),
+        ("https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_int8_convrot.safetensors", "models/vae", "minimax_h3_video_vae_int8_convrot.safetensors"),
+        ("https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors", "models/vae", "minimax_h3_audio_vae_fp32.safetensors"),
+        ("https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors", "models/loras", "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors"),
+    ],
     "z-image-turbo": [
         ("https://huggingface.co/Comfy-Org/z_image_turbo/resolve/main/split_files/text_encoders/qwen_3_4b.safetensors", "models/text_encoders", "qwen_3_4b.safetensors"),
         ("https://huggingface.co/Comfy-Org/z_image_turbo/resolve/main/split_files/vae/ae.safetensors", "models/vae", "ae.safetensors"),
@@ -1069,15 +1196,52 @@ _COMPANION_BUNDLES = {
 }
 
 provisioned_note = "blank (0 GB preloaded weights)"
+provisioned_paths = []
 if model_url:
-    weight_path = _provision_model_weight(model_url, model_subdir, model_filename)
-    for _comp_url, _comp_sub, _comp_fn in _COMPANION_BUNDLES.get(model_id, []):
-        _provision_model_weight(_comp_url, _comp_sub, _comp_fn)
-    provisioned_note = f"model={model_id} path={weight_path}"
+    _queue = [(model_url, model_subdir, model_filename)] + list(_COMPANION_BUNDLES.get(model_id, []))
+    _total_assets = len(_queue)
+    for _idx, (_u, _sub, _fn) in enumerate(_queue, start=1):
+        _p = _provision_model_weight(_u, _sub, _fn, _idx, _total_assets)
+        provisioned_paths.append(_p)
+    provisioned_note = f"model={model_id} files={len(provisioned_paths)}"
 else:
     print("[colabhive-appstore] comfyui blank mode (0 GB preloaded weights)")
 
-_emit_step(90, f"Starting ComfyUI server on 127.0.0.1:{port}...", f"正在启动 ComfyUI 节点工坊服务（端口 {port}）...")
+# Install non-intrusive ColabHive companion extension + verified workflow recipe (zero admin secrets).
+import base64 as _b64, json as _json
+_bridge_dir = os.path.join(app_dir, "web", "extensions", "colabhive_bridge")
+os.makedirs(_bridge_dir, exist_ok=True)
+_bridge_js_b64 = os.environ.get("COLABHIVE_BRIDGE_JS_B64", "").strip()
+if _bridge_js_b64:
+    with open(os.path.join(_bridge_dir, "index.js"), "wb") as _bfh:
+        _bfh.write(_b64.b64decode(_bridge_js_b64))
+
+_wf_file = os.environ.get("COLABHIVE_RECIPE_WORKFLOW_FILE", "").strip()
+_wf_b64 = os.environ.get("COLABHIVE_RECIPE_WORKFLOW_B64", "").strip()
+_has_workflow = False
+if _wf_file and _wf_b64 and "/" not in _wf_file and ".." not in _wf_file:
+    _wf_bytes = _b64.b64decode(_wf_b64)
+    with open(os.path.join(_bridge_dir, _wf_file), "wb") as _wfh:
+        _wfh.write(_wf_bytes)
+    _user_wf_dir = os.path.join(app_dir, "user", "default", "workflows")
+    os.makedirs(_user_wf_dir, exist_ok=True)
+    with open(os.path.join(_user_wf_dir, _wf_file), "wb") as _uwfh:
+        _uwfh.write(_wf_bytes)
+    _has_workflow = True
+
+_recipe_meta = {
+    "instance_id": os.environ.get("COLABHIVE_INSTANCE_ID", "").strip(),
+    "control_plane_origin": os.environ.get("COLABHIVE_CONTROL_PLANE_ORIGIN", "http://127.0.0.1:7860").strip(),
+    "recipe_id": os.environ.get("COLABHIVE_RECIPE_ID", "").strip(),
+    "recipe_revision": os.environ.get("COLABHIVE_RECIPE_REVISION", "").strip(),
+    "workflow_title_zh": os.environ.get("COLABHIVE_RECIPE_TITLE_ZH", "").strip(),
+    "workflow_file": _wf_file if _has_workflow else "",
+    "has_workflow": _has_workflow,
+}
+with open(os.path.join(_bridge_dir, "colabhive_recipe.json"), "w", encoding="utf-8") as _mfh:
+    _json.dump(_recipe_meta, _mfh, ensure_ascii=False)
+
+_emit_step(90, f"Starting ComfyUI server on 127.0.0.1:{port}...", f"正在启动 ComfyUI 服务（端口 {port}）...", {"stage": "verify", "stage_index": 4, "stage_total": 4})
 with open(log_path, "a", encoding="utf-8") as log_fh:
     proc = subprocess.Popen(
         [sys.executable, main_py, "--listen", "127.0.0.1", "--port", str(port), "--output-directory", ckpt_dir],
@@ -1087,8 +1251,15 @@ with open("/content/comfyui.pid", "w", encoding="utf-8") as pid_fh:
     pid_fh.write(str(proc.pid))
 
 status = _wait_http_ready(proc, port, log_path, health_path="/system_stats", timeout_sec=120)
-_emit_step(98, f"ComfyUI ready (HTTP {status})", f"ComfyUI 服务已就绪（HTTP {status}）")
-print(f"[colabhive-appstore] comfyui ready on 127.0.0.1:{port} ({provisioned_note}; probe HTTP {status})", flush=True)
+_all_present = all(os.path.isfile(p) and os.path.getsize(p) > 0 for p in provisioned_paths)
+_readiness = "recipe_ready" if (_has_workflow and _all_present and len(provisioned_paths) > 0) else "service_ready"
+_emit_step(
+    98,
+    f"ComfyUI ready (HTTP {status} · {_readiness})",
+    "ComfyUI 配套工作流与模型已校验就绪，可以直接出图" if _readiness == "recipe_ready" else f"ComfyUI 编辑器已就绪（HTTP {status}）",
+    {"stage": "ready", "stage_index": 4, "stage_total": 4, "readiness_level": _readiness},
+)
+print(f"[colabhive-appstore] comfyui ready on 127.0.0.1:{port} ({provisioned_note}; readiness={_readiness}; probe HTTP {status})", flush=True)
 `
 
 const jupyterLabBootstrapPy = `import os, secrets, shutil, subprocess, sys

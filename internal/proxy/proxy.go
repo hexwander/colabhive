@@ -29,8 +29,10 @@ const (
 
 	defaultHTTPTimeout      = 30 * time.Second
 	defaultHandshakeTimeout = 20 * time.Second
-	defaultProbeTimeout     = 10 * time.Second
-	defaultProbeTargetURL   = "https://api.ipify.org?format=json"
+	defaultProbeTimeout     = 12 * time.Second
+	defaultProbeTargetURL   = "https://ipwho.is/"
+	fallbackProbeTargetURL  = "https://api.ipify.org?format=json"
+	colabProbeTargetURL     = "https://colab.research.google.com/tun/m/assignments?authuser=0"
 )
 
 var defaultFactory = NewTransportFactory()
@@ -466,45 +468,103 @@ func (f *TransportFactory) ProbeProxyWithTarget(ctx context.Context, rawURL stri
 	if strings.TrimSpace(targetURL) == "" {
 		targetURL = defaultProbeTargetURL
 	}
+	isDefaultProbe := targetURL == defaultProbeTargetURL
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("proxy: create probe request: %w", err)
+	doGet := func(u string) (int, []byte, int64, error) {
+		req, rErr := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if rErr != nil {
+			return 0, nil, 0, fmt.Errorf("proxy: create probe request: %w", rErr)
+		}
+		req.Header.Set("Accept", "application/json")
+		t0 := time.Now()
+		resp, dErr := client.Do(req)
+		rtt := time.Since(t0).Milliseconds()
+		if rtt <= 0 {
+			rtt = 1
+		}
+		if dErr != nil {
+			return 0, nil, rtt, dErr
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		return resp.StatusCode, b, rtt, nil
 	}
-	req.Header.Set("Accept", "application/json")
 
-	start := time.Now()
-	resp, err := client.Do(req)
-	latencyMs := time.Since(start).Milliseconds()
-	if latencyMs <= 0 {
-		latencyMs = 1
+	statusCode, body, latencyMs, err := doGet(targetURL)
+	if isDefaultProbe && (err != nil || statusCode < 200 || statusCode >= 400) {
+		// Fallback to ipify if ipwho.is is temporarily unreachable or rate-limited.
+		fbCode, fbBody, fbRtt, fbErr := doGet(fallbackProbeTargetURL)
+		if fbErr == nil && fbCode >= 200 && fbCode < 400 {
+			statusCode, body, latencyMs, err = fbCode, fbBody, fbRtt, nil
+		}
 	}
 
 	if err != nil {
+		errText := err.Error()
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(rawURL)), "http://") &&
+			(strings.Contains(errText, "EOF") || strings.Contains(strings.ToLower(errText), "reset")) {
+			errText += " (hint: plaintext HTTP CONNECT may be reset on your network — switch protocol to SOCKS5)"
+		}
 		return &models.ProxyProbeResult{
 			Healthy:   false,
 			LatencyMs: latencyMs,
-			Error:     err.Error(),
+			Error:     errText,
 			CheckedAt: time.Now().UTC(),
 		}, nil
 	}
-	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 	exitIP, region := extractProbeIPAndRegion(body)
-
-	healthy := resp.StatusCode >= 200 && resp.StatusCode < 400
+	healthy := statusCode >= 200 && statusCode < 400
+	colabOK := false
 	errMsg := ""
 	if !healthy {
-		errMsg = fmt.Sprintf("probe returned HTTP %d", resp.StatusCode)
+		errMsg = fmt.Sprintf("probe returned HTTP %d", statusCode)
+	} else if isDefaultProbe {
+		// Verify real reachability & RTT against Google Colab's actual control-plane endpoint
+		// (`/tun/m/assignments?authuser=0`). Without an OAuth token Google returns HTTP 401
+		// Unauthorized when the edge is reachable and NOT blocking the IP (unlike `/robots.txt`
+		// which returns 403 even on clean IPs!).
+		cCtx, cCancel := context.WithTimeout(ctx, 8*time.Second)
+		cReq, cReqErr := http.NewRequestWithContext(cCtx, http.MethodGet, colabProbeTargetURL, nil)
+		if cReqErr == nil {
+			tColab := time.Now()
+			cResp, cErr := client.Do(cReq)
+			cRtt := time.Since(tColab).Milliseconds()
+			if cRtt <= 0 {
+				cRtt = 1
+			}
+			if cErr == nil && cResp != nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(cResp.Body, 2048))
+				_ = cResp.Body.Close()
+				if (cResp.StatusCode >= 200 && cResp.StatusCode < 400) || cResp.StatusCode == http.StatusUnauthorized {
+					colabOK = true
+					latencyMs = cRtt
+				} else if cResp.StatusCode == http.StatusTooManyRequests || cResp.StatusCode == http.StatusForbidden {
+					healthy = false
+					errMsg = fmt.Sprintf("Google Colab blocked this IP (HTTP %d)", cResp.StatusCode)
+				} else {
+					healthy = false
+					errMsg = fmt.Sprintf("Google Colab returned HTTP %d", cResp.StatusCode)
+				}
+			} else if cErr != nil {
+				healthy = false
+				errMsg = fmt.Sprintf("cannot reach Google Colab via proxy: %v", cErr)
+				if strings.HasPrefix(strings.ToLower(strings.TrimSpace(rawURL)), "http://") &&
+					(strings.Contains(errMsg, "EOF") || strings.Contains(strings.ToLower(errMsg), "reset")) {
+					errMsg += " (hint: switch protocol to SOCKS5)"
+				}
+			}
+		}
+		cCancel()
 	}
 
 	return &models.ProxyProbeResult{
 		Healthy:    healthy,
+		ColabOK:    colabOK,
 		ExitIP:     exitIP,
 		Region:     region,
 		LatencyMs:  latencyMs,
-		StatusCode: resp.StatusCode,
+		StatusCode: statusCode,
 		Error:      errMsg,
 		CheckedAt:  time.Now().UTC(),
 	}, nil
@@ -517,25 +577,181 @@ func extractProbeIPAndRegion(body []byte) (string, string) {
 	}
 	var obj map[string]any
 	if err := json.Unmarshal([]byte(trimmed), &obj); err == nil {
-		var ip, region string
+		var ip, countryCode, region, city string
 		for _, k := range []string{"ip", "origin", "exit_ip", "query"} {
 			if v, ok := obj[k].(string); ok && v != "" {
 				ip = strings.TrimSpace(strings.Split(v, ",")[0])
 				break
 			}
 		}
-		for _, k := range []string{"region", "country", "country_code", "loc"} {
+		for _, k := range []string{"country_code", "countryCode"} {
+			if v, ok := obj[k].(string); ok && v != "" {
+				countryCode = strings.ToUpper(strings.TrimSpace(v))
+				break
+			}
+		}
+		for _, k := range []string{"region", "regionName", "country"} {
 			if v, ok := obj[k].(string); ok && v != "" {
 				region = strings.TrimSpace(v)
 				break
 			}
 		}
-		return ip, region
+		if v, ok := obj["city"].(string); ok && v != "" {
+			city = strings.TrimSpace(v)
+		}
+		var loc string
+		switch {
+		case countryCode != "" && city != "":
+			loc = countryCode + " · " + city
+		case countryCode != "" && region != "":
+			loc = countryCode + " · " + region
+		case region != "":
+			loc = region
+		case countryCode != "":
+			loc = countryCode
+		default:
+			if v, ok := obj["loc"].(string); ok && v != "" {
+				loc = strings.TrimSpace(v)
+			}
+		}
+		return ip, loc
 	}
 	if parsed := net.ParseIP(trimmed); parsed != nil {
 		return parsed.String(), ""
 	}
 	return "", ""
+}
+
+// ParseProxyLine normalizes a single user-supplied proxy line into a canonical proxy URL and
+// dedup key (`host:port`). Supports:
+//   - Full URL: `http://user:pass@host:port`, `https://...`, `socks5://...`, `socks5h://...`
+//   - Webshare standard: `host:port:user:pass`
+//   - Auth shorthand: `user:pass@host:port`
+//   - Open/IP-whitelisted: `host:port`
+func ParseProxyLine(rawLine string, defaultScheme string) (canonicalURL string, hostPort string, err error) {
+	line := strings.TrimSpace(strings.TrimPrefix(rawLine, "\uFEFF"))
+	if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
+		return "", "", nil
+	}
+	scheme := strings.ToLower(strings.TrimSpace(defaultScheme))
+	switch scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		scheme = "http"
+	}
+
+	if strings.Contains(line, "://") {
+		_, parsed, pErr := ParseProtocol(line)
+		if pErr != nil {
+			return "", "", pErr
+		}
+		if parsed == nil {
+			return "", "", nil
+		}
+		return parsed.String(), strings.ToLower(parsed.Host), nil
+	}
+
+	// `user:pass@host:port` ONLY when the segment after the last `@` is a valid `host:port`
+	// (so `host:port:user:p@ssword` with `@` inside password falls through to the colon parser!).
+	if atIdx := strings.LastIndex(line, "@"); atIdx > 0 {
+		hostPart := strings.TrimSpace(line[atIdx+1:])
+		if h, p, spErr := net.SplitHostPort(hostPart); spErr == nil && h != "" && isNumericPort(p) {
+			credPart := line[:atIdx]
+			u := &url.URL{
+				Scheme: scheme,
+				Host:   net.JoinHostPort(h, p),
+			}
+			if cIdx := strings.IndexByte(credPart, ':'); cIdx >= 0 {
+				u.User = url.UserPassword(credPart[:cIdx], credPart[cIdx+1:])
+			} else if credPart != "" {
+				u.User = url.User(credPart)
+			}
+			if _, parsed, pErr := ParseProtocol(u.String()); pErr == nil && parsed != nil {
+				return parsed.String(), strings.ToLower(parsed.Host), nil
+			}
+		}
+	}
+
+	parts := strings.Split(line, ":")
+	switch len(parts) {
+	case 2:
+		// `host:port`
+		host := strings.TrimSpace(parts[0])
+		port := strings.TrimSpace(parts[1])
+		if host == "" || !isNumericPort(port) {
+			return "", "", fmt.Errorf("invalid host:port entry %q", line)
+		}
+		candidate := fmt.Sprintf("%s://%s:%s", scheme, host, port)
+		_, parsed, pErr := ParseProtocol(candidate)
+		if pErr != nil {
+			return "", "", pErr
+		}
+		return parsed.String(), strings.ToLower(parsed.Host), nil
+
+	case 4:
+		// Webshare standard: `host:port:user:pass`
+		host := strings.TrimSpace(parts[0])
+		port := strings.TrimSpace(parts[1])
+		user := strings.TrimSpace(parts[2])
+		pass := strings.TrimSpace(parts[3])
+		if host == "" || !isNumericPort(port) {
+			return "", "", fmt.Errorf("invalid host:port:user:pass entry")
+		}
+		u := &url.URL{
+			Scheme: scheme,
+			Host:   net.JoinHostPort(host, port),
+		}
+		if user != "" || pass != "" {
+			u.User = url.UserPassword(user, pass)
+		}
+		if _, _, pErr := ParseProtocol(u.String()); pErr != nil {
+			return "", "", pErr
+		}
+		return u.String(), strings.ToLower(u.Host), nil
+
+	default:
+		// Fallback for passwords containing ':' in `host:port:user:pa:ss`
+		if len(parts) > 4 {
+			host := strings.TrimSpace(parts[0])
+			port := strings.TrimSpace(parts[1])
+			user := strings.TrimSpace(parts[2])
+			pass := strings.TrimSpace(strings.Join(parts[3:], ":"))
+			if host != "" && isNumericPort(port) {
+				u := &url.URL{
+					Scheme: scheme,
+					Host:   net.JoinHostPort(host, port),
+					User:   url.UserPassword(user, pass),
+				}
+				if _, _, pErr := ParseProtocol(u.String()); pErr == nil {
+					return u.String(), strings.ToLower(u.Host), nil
+				}
+			}
+		}
+		return "", "", fmt.Errorf("unrecognized proxy format (expected ip:port:user:pass or scheme://user:pass@ip:port)")
+	}
+}
+
+func isNumericPort(s string) bool {
+	if s == "" || len(s) > 5 {
+		return false
+	}
+	v := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+		v = v*10 + int(s[i]-'0')
+	}
+	return v >= 1 && v <= 65535
+}
+
+// HostPortKey extracts a lowercase `host:port` deduplication key from any stored proxy URL.
+func HostPortKey(rawURL string) string {
+	_, parsed, err := ParseProtocol(rawURL)
+	if err != nil || parsed == nil {
+		return strings.ToLower(strings.TrimSpace(rawURL))
+	}
+	return strings.ToLower(parsed.Host)
 }
 
 // DefaultHeadersForWebSocket returns standard HTTP headers including the factory's User-Agent

@@ -616,7 +616,7 @@ func New(
 	cfg Config,
 ) *Server {
 	if cfg.Version == "" {
-		cfg.Version = "1.1.0"
+		cfg.Version = "1.3.0"
 	}
 	if cfg.KeepaliveIntervalSec <= 0 {
 		cfg.KeepaliveIntervalSec = 8
@@ -824,8 +824,12 @@ func (s *Server) registerRoutes() {
 	// 4. Proxy Pool Management
 	s.mux.HandleFunc("GET /api/v1/proxies", s.handleListProxies)
 	s.mux.HandleFunc("POST /api/v1/proxies", s.handleSaveProxy)
-	s.mux.HandleFunc("DELETE /api/v1/proxies/{id}", s.handleDeleteProxy)
+	s.mux.HandleFunc("POST /api/v1/proxies/import", s.handleImportProxies)
 	s.mux.HandleFunc("POST /api/v1/proxies/test", s.handleTestProxy)
+	s.mux.HandleFunc("POST /api/v1/proxies/test-all", s.handleTestAllProxies)
+	s.mux.HandleFunc("POST /api/v1/proxies/auto-assign", s.handleAutoAssignProxies)
+	s.mux.HandleFunc("DELETE /api/v1/proxies/unhealthy", s.handleDeleteUnhealthyProxies)
+	s.mux.HandleFunc("DELETE /api/v1/proxies/{id}", s.handleDeleteProxy)
 
 	// 5. Credential Portability (`keyringrc.cfg`, `gcloud` ADC, JSON, `.chvault`)
 	s.mux.HandleFunc("GET /api/v1/import/scan-local", s.handleScanLocalCredentials)
@@ -844,7 +848,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/unlock", s.handleUnlockSessionLease)
 	s.mux.HandleFunc("GET /api/v1/grab-queue", s.handleListGrabTickets)
 	s.mux.HandleFunc("POST /api/v1/grab-queue", s.handleSubmitGrabTicket)
+	s.mux.HandleFunc("POST /api/v1/grab-queue/unpin-all", s.handleUnpinAllGrabTickets)
 	s.mux.HandleFunc("GET /api/v1/grab-queue/{id}", s.handleGetGrabTicket)
+	s.mux.HandleFunc("POST /api/v1/grab-queue/{id}/unpin", s.handleUnpinGrabTicket)
 	s.mux.HandleFunc("DELETE /api/v1/grab-queue/{id}", s.handleCancelGrabTicket)
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/restart-kernel", s.handleRestartKernel)
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/interrupt", s.handleInterruptKernel)

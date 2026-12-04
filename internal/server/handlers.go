@@ -2070,6 +2070,15 @@ func (s *Server) handleSaveProxy(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if trimmed := strings.TrimSpace(cfg.URL); trimmed != "" && !strings.Contains(trimmed, "://") {
+		defProto := strings.TrimSpace(string(cfg.Protocol))
+		if defProto == "" {
+			defProto = "socks5"
+		}
+		if canon, _, pErr := proxy.ParseProxyLine(trimmed, defProto); pErr == nil && canon != "" {
+			cfg.URL = canon
+		}
+	}
 	if s.pool != nil {
 		saved, err := s.pool.SaveProxy(r.Context(), &cfg)
 		if err != nil {
@@ -2107,14 +2116,47 @@ func (s *Server) handleDeleteProxy(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleTestProxy(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		URL string `json:"url"`
+		ID  string `json:"id,omitempty"`
+		URL string `json:"url,omitempty"`
 	}
 	if err := decodeJSONBody(r, &body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// When testing a saved proxy by ID, load its real stored URL (including credentials), probe it,
+	// and persist real health/latency/region/exit_ip back to SQLite!
+	if pid := strings.TrimSpace(body.ID); pid != "" {
+		var stored *models.ProxyConfig
+		if s.st != nil {
+			stored, _ = s.st.GetProxy(r.Context(), pid)
+		}
+		if stored == nil {
+			if list, err := s.listProxiesInternal(r.Context()); err == nil {
+				for _, item := range list {
+					if item != nil && item.ID == pid {
+						stored = item
+						break
+					}
+				}
+			}
+		}
+		if stored == nil {
+			writeJSONError(w, http.StatusNotFound, "proxy not found")
+			return
+		}
+		res := s.probeAndPersistProxy(r.Context(), stored)
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
+
+	rawURL := strings.TrimSpace(body.URL)
+	if rawURL != "" && !strings.Contains(rawURL, "://") {
+		if canon, _, pErr := proxy.ParseProxyLine(rawURL, "socks5"); pErr == nil && canon != "" {
+			rawURL = canon
+		}
+	}
 	if s.pool != nil {
-		res, err := s.pool.TestProxy(r.Context(), body.URL)
+		res, err := s.pool.TestProxy(r.Context(), rawURL)
 		if err != nil {
 			writeJSONError(w, mapServiceErrorStatus(err), err.Error())
 			return
@@ -2122,12 +2164,12 @@ func (s *Server) handleTestProxy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, res)
 		return
 	}
-	writeJSON(w, http.StatusOK, &models.ProxyProbeResult{
-		Healthy:    true,
-		LatencyMs:  24,
-		StatusCode: 200,
-		CheckedAt:  time.Now().UTC(),
-	})
+	res, err := proxy.ProbeProxy(r.Context(), rawURL)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleScanLocalCredentials(w http.ResponseWriter, r *http.Request) {
@@ -2400,11 +2442,24 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	if req.StickyKey == "" {
 		req.StickyKey = strings.TrimSpace(r.Header.Get("X-ColabHive-Session-Id"))
 	}
+	if req.LeaseHolder == "" {
+		req.LeaseHolder = strings.TrimSpace(r.Header.Get("X-ColabHive-Lease-Holder"))
+	}
+	if req.CallerName == "" {
+		req.CallerName = strings.TrimSpace(r.Header.Get("X-ColabHive-Caller"))
+	}
 	if key := s.requestAPIKey(r); key != nil {
 		req.APIKeyID = key.ID
 		if len(req.AllowedGroups) == 0 && len(key.AllowedGroups) > 0 {
 			req.AllowedGroups = key.AllowedGroups
 		}
+	}
+
+	// Bound interactive REST create requests to at most 2 slow (timeout/503) probes by default
+	// so manual UI launches never hang silently for 2-20 minutes across an out-of-stock pool.
+	// Fast rejections (400/412/429) do NOT count as slow attempts and still skip immediately.
+	if req.MaxSlowAttempts <= 0 && !req.FromGrabQueue {
+		req.MaxSlowAttempts = 2
 	}
 
 	sess, err := s.runtime.CreateSession(r.Context(), req)
@@ -2638,6 +2693,12 @@ func (s *Server) executeCodeCommon(w http.ResponseWriter, r *http.Request, pathS
 	}
 	if req.StickyKey == "" {
 		req.StickyKey = strings.TrimSpace(r.Header.Get("X-ColabHive-Session-Id"))
+	}
+	if req.LeaseHolder == "" {
+		req.LeaseHolder = strings.TrimSpace(r.Header.Get("X-ColabHive-Lease-Holder"))
+	}
+	if req.CallerName == "" {
+		req.CallerName = strings.TrimSpace(r.Header.Get("X-ColabHive-Caller"))
 	}
 	if key := s.requestAPIKey(r); key != nil {
 		req.APIKeyID = key.ID
@@ -2992,6 +3053,7 @@ func (s *Server) handleInstallPackages(w http.ResponseWriter, r *http.Request) {
 		Packages         []string `json:"packages"`
 		RequirementsTxt  string   `json:"requirements_txt"`
 		RequirementsPath string   `json:"requirements_path"`
+		LeaseHolder      string   `json:"lease_holder"`
 	}
 	if err := decodeJSONBody(r, &body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -3011,7 +3073,8 @@ func (s *Server) handleInstallPackages(w http.ResponseWriter, r *http.Request) {
 		}
 		reqSpec = string(raw)
 	}
-	res, err := s.runtime.InstallPackages(r.Context(), sess.ID, body.Packages, reqSpec)
+	installCtx := runtime.WithLeaseHolder(r.Context(), firstVal(body.LeaseHolder, strings.TrimSpace(r.Header.Get("X-ColabHive-Lease-Holder"))))
+	res, err := s.runtime.InstallPackages(installCtx, sess.ID, body.Packages, reqSpec)
 	if err != nil {
 		writeJSONError(w, mapServiceErrorStatus(err), err.Error())
 		return

@@ -1992,7 +1992,18 @@ export function LLMDeployPage({
                 </div>
               )}
 
-              {reuseBlockedByUnresolvedSession && (
+              {reuseBlockedByUnresolvedSession &&
+                !(
+                  isReuseMode &&
+                  requestedReuseSessionId &&
+                  (isDeployingNow ||
+                    (status?.session_id === requestedReuseSessionId &&
+                      (status.running ||
+                        status.state === 'starting' ||
+                        status.state === 'pulling' ||
+                        status.state === 'ready' ||
+                        status.state === 'failover')))
+                ) && (
                 <div
                   className="rounded-lg border px-2.5 py-2 text-[11.5px] leading-relaxed space-y-1.5"
                   style={{
