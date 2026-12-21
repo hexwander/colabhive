@@ -14,6 +14,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
+  ArrowLeftRight,
   ArrowRight,
   Bot,
   Check,
@@ -58,6 +59,7 @@ import {
   getGrabTicketTitle,
   humanizeGrabTicket,
   isGrabTicketActive,
+  isTicketLargeVRAMFallbackUnlockable,
 } from './grabQueueHelpers';
 
 function useDetailSecondTick(active: boolean): number {
@@ -317,9 +319,11 @@ export interface GrabTicketDetailViewProps {
   liveSessions: RuntimeSession[];
   cancelling: boolean;
   requeueing: boolean;
+  unlockingFallback?: boolean;
   isZh: boolean;
   onCancel: () => void;
   onRequeue: () => void;
+  onEnableFallback?: () => void;
   onJumpToSession: (sessionId: string) => void;
   onDeployApp?: (sessionId: string) => void;
   onDeployLLM?: (sessionId: string) => void;
@@ -334,9 +338,11 @@ export function GrabTicketDetailView({
   liveSessions,
   cancelling,
   requeueing,
+  unlockingFallback = false,
   isZh,
   onCancel,
   onRequeue,
+  onEnableFallback,
   onJumpToSession,
   onDeployApp,
   onDeployLLM,
@@ -474,13 +480,17 @@ export function GrabTicketDetailView({
               ? isZh
                 ? '严格锁定不降级'
                 : 'Strict (no downgrade)'
-              : ticket.auto_fallback
+              : ticket.auto_fallback && (ticket.min_vram_gb ?? 0) >= 40
                 ? isZh
-                  ? '缺卡允许降级'
-                  : 'Auto fallback allowed'
-                : isZh
-                  ? '仅目标型号'
-                  : 'Target tier'}
+                  ? '大显存互降级（G4/H100 ↔ A100 ≥40GB，不降 L4/T4）'
+                  : 'Large-VRAM fallback (G4/H100 ↔ A100 ≥40GB, never L4/T4)'
+                : ticket.auto_fallback
+                  ? isZh
+                    ? '缺卡允许降级'
+                    : 'Auto fallback allowed'
+                  : isZh
+                    ? '仅目标型号'
+                    : 'Target tier'}
           </span>
         </span>
       ),
@@ -619,11 +629,15 @@ export function GrabTicketDetailView({
               </StatusPill>
             )}
 
-            {ticket.strict_gpu && (
+            {ticket.strict_gpu ? (
               <StatusPill tone="neutral" icon={<Lock />}>
                 {isZh ? '严格锁卡' : 'Strict GPU'}
               </StatusPill>
-            )}
+            ) : ticket.auto_fallback && (ticket.min_vram_gb ?? 0) >= 40 ? (
+              <StatusPill tone="sky" icon={<ArrowLeftRight />}>
+                {isZh ? '大显存互降级 (≥40G)' : '≥40G Auto-Fallback'}
+              </StatusPill>
+            ) : null}
           </div>
 
           <p className="text-[13px] text-fg-secondary leading-relaxed">
@@ -666,6 +680,23 @@ export function GrabTicketDetailView({
             </>
           ) : active ? (
             <>
+              {isTicketLargeVRAMFallbackUnlockable(ticket) && onEnableFallback && (
+                <ActionButton
+                  variant="secondary"
+                  size="md"
+                  icon={<ArrowLeftRight />}
+                  loading={unlockingFallback}
+                  disabled={unlockingFallback}
+                  onClick={onEnableFallback}
+                  title={
+                    isZh
+                      ? '原地解除单卡锁死，允许在 G4 / H100 / A100 (80G/40G) 间自动互降级（保底 ≥40GB，绝不降到 L4/T4，保留原 ticket_id 与 P0 顺位）'
+                      : 'Unlock strict lock in-place to allow G4 / H100 ↔ A100 (80G/40G) fallback with ≥40GB floor'
+                  }
+                >
+                  {isZh ? '允许大显存互降级 (→A100)' : 'Allow ≥40G Fallback'}
+                </ActionButton>
+              )}
               <ActionButton
                 variant="secondary"
                 size="md"

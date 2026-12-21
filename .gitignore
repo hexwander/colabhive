@@ -56,7 +56,9 @@ sessions.json.lock
 # Frontend (Vite + React + pnpm)
 node_modules/
 web/node_modules/
-web/dist/
+web/dist/*
+!web/dist/.gitkeep
+web/dist-test/
 /web/dist-pages/
 web/dist-pages/
 .pnpm-store/

@@ -1,0 +1,37 @@
+{
+  "manifest_version": 3,
+  "name": "ColabHive Browser Connector",
+  "version": "1.2.0",
+  "description": "Connects a signed-in Google Colab tab to ColabHive so GPU allocation uses the real page-authenticated Colab channel. Cookies never leave the browser.",
+  "permissions": [
+    "storage",
+    "offscreen",
+    "tabs",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://colab.research.google.com/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://colab.research.google.com/*"],
+      "js": ["agent.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://colab.research.google.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_start"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "ColabHive Browser Connector"
+  }
+}

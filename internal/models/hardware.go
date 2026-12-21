@@ -130,8 +130,8 @@ type HardwareSpec struct {
 	MinBurnRateCUHr     float64         `json:"min_burn_rate_cu_hr"`
 	MaxBurnRateCUHr     float64         `json:"max_burn_rate_cu_hr"`
 	FreeTierEligible    bool            `json:"free_tier_eligible"`
-	SupportsHighMemFlag bool            `json:"supports_high_mem_flag"` // False for L4/V5E1/V6E1 (shape=hm must be omitted)
-	AlwaysHighMem       bool            `json:"always_high_mem"`        // True for L4/V5E1/V6E1
+	SupportsHighMemFlag bool            `json:"supports_high_mem_flag"` // False for G4/H100/L4/V5E1/V6E1 (shape=hm must be omitted or Google returns HTTP 400)
+	AlwaysHighMem       bool            `json:"always_high_mem"`        // True for G4/H100/L4/V5E1/V6E1 (single fixed High-RAM VM shape)
 	OptimalWorkload     string          `json:"optimal_workload"`
 	CLIFlag             string          `json:"cli_flag"`
 	FallbackOrder       int             `json:"fallback_order"`
@@ -151,8 +151,8 @@ var HardwareCatalog = []HardwareSpec{
 		MinBurnRateCUHr:     6.70,
 		MaxBurnRateCUHr:     10.00,
 		FreeTierEligible:    false,
-		SupportsHighMemFlag: true,
-		AlwaysHighMem:       false,
+		SupportsHighMemFlag: false, // Omit shape=hm on /tun/m/assign (Google Colab G4 has single High-RAM shape and returns HTTP 400 on shape=hm)
+		AlwaysHighMem:       true,
 		OptimalWorkload:     ">=26B BF16 Models (Qwen-27B / Gemma-26B)",
 		CLIFlag:             "--gpu G4",
 		FallbackOrder:       2,
@@ -169,8 +169,8 @@ var HardwareCatalog = []HardwareSpec{
 		MinBurnRateCUHr:     12.50,
 		MaxBurnRateCUHr:     18.00,
 		FreeTierEligible:    false,
-		SupportsHighMemFlag: true,
-		AlwaysHighMem:       false,
+		SupportsHighMemFlag: false, // Omit shape=hm on /tun/m/assign (Google Colab H100 has single High-RAM shape and returns HTTP 400 on shape=hm)
+		AlwaysHighMem:       true,
 		OptimalWorkload:     "FP8 / FlashAttention-3 / Dense Training",
 		CLIFlag:             "--gpu H100",
 		FallbackOrder:       1,
@@ -548,7 +548,7 @@ func GetHardwareSpec(acc AcceleratorType) (HardwareSpec, bool) {
 }
 
 // ResolveAssignShapeParam returns "hm" if and only if highMem is requested AND the accelerator
-// supports an explicit shape=hm query parameter on /tun/m/assign (omits for L4, V5E1, V6E1).
+// supports an explicit shape=hm query parameter on /tun/m/assign (only A100, T4, CPU; omits for G4, H100, L4, V5E1, V6E1).
 func ResolveAssignShapeParam(acc AcceleratorType, highMem bool) string {
 	if !highMem {
 		return ""

@@ -51,6 +51,66 @@ type parsedRemoteAssignment struct {
 	TokenTTLSecs int
 }
 
+// SyncAccountAssignments performs a fast, targeted `/tun/m/assignments` sync for a single Colab
+// account (used right after OAuth onboarding / credential import so any browser-started GPU on the
+// newly added account appears immediately in the Workbench instead of waiting for a 20s background
+// tick or getting skipped behind an in-flight grab probe).
+func (e *Engine) SyncAccountAssignments(ctx context.Context, accountID string) (int, error) {
+	accID := strings.TrimSpace(accountID)
+	if accID == "" || e.st == nil || e.opts.DemoMode {
+		return 0, nil
+	}
+	e.syncMu.Lock()
+	defer e.syncMu.Unlock()
+
+	acc := e.lookupAccountBestEffort(ctx, accID)
+	if acc == nil || !acc.Enabled || acc.Health == models.HealthRevokedByUser {
+		return 0, nil
+	}
+	if acc.EffectiveProvider() != models.ProviderColab || e.isDemoSession(acc, nil) {
+		return 0, nil
+	}
+	if e.pool == nil && (e.opts.TunnelBaseURL == "" || e.opts.TunnelBaseURL == models.ColabTunnelDomain) {
+		return 0, nil
+	}
+
+	adoptedCount, changed := e.syncSingleColabAccount(ctx, acc)
+	if (changed || adoptedCount > 0) && e.pool != nil {
+		if summary, sErr := e.pool.GetQuotaSummary(ctx); sErr == nil && summary != nil {
+			e.publishEvent(models.WSEventQuotaUpdated, summary)
+		}
+	}
+	return adoptedCount, nil
+}
+
+func (e *Engine) syncSingleColabAccount(ctx context.Context, acc *models.Account) (adoptedCount int, stateChanged bool) {
+	accCtx, accCancel := context.WithTimeout(ctx, 6*time.Second)
+	accessTok, proxyURL, cErr := e.acquireCredentials(accCtx, acc)
+	if cErr != nil || strings.TrimSpace(accessTok) == "" {
+		accCancel()
+		return 0, false
+	}
+	httpClient, _, dErr := e.buildClientAndDialer(proxyURL)
+	if dErr != nil {
+		accCancel()
+		return 0, false
+	}
+	dataClient := httpClient
+	if dataProxyURL := e.resolveDataPlaneProxyURL(accCtx, proxyURL); dataProxyURL != proxyURL {
+		if dc, _, dcErr := e.buildClientAndDialer(dataProxyURL); dcErr == nil && dc != nil {
+			dataClient = dc
+		}
+	}
+
+	syncFetchStartedAt := time.Now().UTC()
+	remoteList, fErr := e.fetchAccountAssignments(accCtx, httpClient, accessTok)
+	accCancel()
+	if fErr != nil {
+		return 0, false
+	}
+	return e.reconcileAccountAssignments(ctx, acc, dataClient, remoteList, syncFetchStartedAt)
+}
+
 // SyncRemoteAssignments polls `GET {tunnelDomain}/tun/m/assignments?authuser=0` across all enabled
 // non-revoked accounts, adopts any externally started Colab runtimes into `RuntimeSession` (`AdoptedExternal: true`),
 // refreshes live Tornado `/api/colab/resources`, `/api/sessions`, and `/content/*.log` tails without touching ZMQ,
@@ -105,33 +165,7 @@ func (e *Engine) SyncRemoteAssignments(ctx context.Context) (*models.SessionSync
 			continue
 		}
 
-		accCtx, accCancel := context.WithTimeout(ctx, 6*time.Second)
-		accessTok, proxyURL, cErr := e.acquireCredentials(accCtx, acc)
-		if cErr != nil || strings.TrimSpace(accessTok) == "" {
-			accCancel()
-			continue
-		}
-		httpClient, _, dErr := e.buildClientAndDialer(proxyURL)
-		if dErr != nil {
-			accCancel()
-			continue
-		}
-		dataClient := httpClient
-		if dataProxyURL := e.resolveDataPlaneProxyURL(accCtx, proxyURL); dataProxyURL != proxyURL {
-			if dc, _, dcErr := e.buildClientAndDialer(dataProxyURL); dcErr == nil && dc != nil {
-				dataClient = dc
-			}
-		}
-
-		syncFetchStartedAt := time.Now().UTC()
-		remoteList, fErr := e.fetchAccountAssignments(accCtx, httpClient, accessTok)
-		accCancel()
-		if fErr != nil {
-			// Do not disturb existing sessions if upstream assignments poll failed transiently.
-			continue
-		}
-
-		adoptedForAcc, changedForAcc := e.reconcileAccountAssignments(ctx, acc, dataClient, remoteList, syncFetchStartedAt)
+		adoptedForAcc, changedForAcc := e.syncSingleColabAccount(ctx, acc)
 		adoptedCount += adoptedForAcc
 		if changedForAcc || adoptedForAcc > 0 {
 			anyStateChanged = true
@@ -349,6 +383,9 @@ func (e *Engine) reconcileAccountAssignments(
 		if !exists && (e.isEndpointInFlight(acc.ID, a.Endpoint) || e.hasInFlightProvision(acc.ID)) {
 			// Skip endpoints currently being allocated or bootstrapped by provisionOnAccount so
 			// SyncRemoteAssignments never creates a ghost AdoptedExternal duplicate of an in-flight VM!
+			// Also arm a 0ms follow-up sync once the in-flight probe completes so any pre-existing
+			// browser VM on the same account is adopted immediately instead of waiting 20 seconds.
+			e.markSyncDeferredForInFlight(acc.ID)
 			continue
 		}
 

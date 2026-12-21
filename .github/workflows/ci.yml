@@ -46,6 +46,9 @@ jobs:
         working-directory: web
         run: pnpm run build
 
+      - name: Run Browser Bridge page-agent unit tests
+        run: node --test internal/browserbridge/assets/colab-page-agent.test.js
+
       - name: Upload web/dist artifact
         uses: actions/upload-artifact@v4
         with:
@@ -193,6 +196,11 @@ jobs:
           STAGE_DIR="dist/colabhive_${GOOS}_${GOARCH}"
           mkdir -p "${STAGE_DIR}"
 
+          if [ "${GOOS}" = "windows" ] && [ -d "./cmd/colabhive-desktop" ]; then
+            GOOS=linux GOARCH=amd64 go run ./cmd/colabhive-desktop --write-win-syso ./cmd/colabhive-desktop
+            GOOS=linux GOARCH=amd64 go run ./cmd/colabhive-desktop --write-win-syso ./cmd/colabhive
+          fi
+
           go build \
             -trimpath \
             -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.buildDate=${BUILD_DATE}" \
@@ -217,6 +225,11 @@ jobs:
               -ldflags="-s -w -H=windowsgui -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.buildDate=${BUILD_DATE}" \
               -o "${STAGE_DIR}/colabhive-desktop.exe" \
               ./cmd/colabhive-desktop
+
+            # Publish standalone single-file Windows desktop executable (embeds web/dist, browser-extension, and HD app icon).
+            SINGLE_WIN="ColabHive_Windows_${GOARCH}.exe"
+            cp "${STAGE_DIR}/colabhive-desktop.exe" "dist/${SINGLE_WIN}"
+            (cd dist && sha256sum "${SINGLE_WIN}" > "${SINGLE_WIN}.sha256")
           elif [ "${GOOS}" = "darwin" ] && [ -d "./cmd/colabhive-desktop" ]; then
             go build \
               -trimpath \
@@ -244,6 +257,7 @@ jobs:
           path: |
             dist/*.tar.gz*
             dist/*.zip*
+            dist/ColabHive_Windows_*.exe*
           retention-days: 14
 
   # ----------------------------------------------------------------------------
@@ -285,11 +299,11 @@ jobs:
         env:
           TARGET_ARCH: ${{ matrix.goarch }}
         run: |
-          VERSION="${GITHUB_REF_NAME:-1.0.0}"
+          VERSION="${GITHUB_REF_NAME:-1.4.0}"
           CLEAN_VER="${VERSION#v}"
           case "${CLEAN_VER}" in
             [0-9]*) ;;
-            *) CLEAN_VER="1.0.0" ;;
+            *) CLEAN_VER="1.4.0" ;;
           esac
           COMMIT="${GITHUB_SHA::8}"
           BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -373,10 +387,16 @@ jobs:
           # 6. Ad-hoc codesign bundle (mandatory for Apple Silicon arm64 execution)
           codesign --force --deep --sign - "${APP_STAGE}"
 
-          # 7. Package `ColabHive_macOS_<arch>.app.zip` & `ColabHive_macOS_<arch>.dmg`
+          # 7. Package standalone single-file macOS binary, `ColabHive_macOS_<arch>.app.zip` & `ColabHive_macOS_<arch>.dmg`
           mkdir -p dist
+          SINGLE_BIN="ColabHive_macOS_${TARGET_ARCH}"
           ZIP_NAME="ColabHive_macOS_${TARGET_ARCH}.app.zip"
           DMG_NAME="ColabHive_macOS_${TARGET_ARCH}.dmg"
+
+          # Standalone single-file native Cocoa + WKWebView + Menu Bar binary (embeds web/dist & browser-extension).
+          cp "${APP_STAGE}/Contents/MacOS/colabhive-desktop" "dist/${SINGLE_BIN}"
+          chmod +x "dist/${SINGLE_BIN}"
+          codesign --force --sign - "dist/${SINGLE_BIN}"
 
           ditto -c -k --sequesterRsrc --keepParent "${APP_STAGE}" "dist/${ZIP_NAME}"
 
@@ -388,16 +408,19 @@ jobs:
             (sleep 3 && hdiutil create -volname "ColabHive" -srcfolder "${DMG_ROOT}" -ov -format UDZO "dist/${DMG_NAME}")
           rm -rf "${DMG_ROOT}"
 
+          (cd dist && shasum -a 256 "${SINGLE_BIN}" > "${SINGLE_BIN}.sha256")
           (cd dist && shasum -a 256 "${ZIP_NAME}" > "${ZIP_NAME}.sha256")
           (cd dist && shasum -a 256 "${DMG_NAME}" > "${DMG_NAME}.sha256")
 
-      - name: Upload macOS `.app.zip` & `.dmg` artifacts
+      - name: Upload macOS standalone binary, `.app.zip` & `.dmg` artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-macos-desktop-${{ matrix.goarch }}
           path: |
             dist/ColabHive_macOS_*.app.zip*
             dist/ColabHive_macOS_*.dmg*
+            dist/ColabHive_macOS_${{ matrix.goarch }}
+            dist/ColabHive_macOS_${{ matrix.goarch }}.sha256
           retention-days: 14
 
   # ----------------------------------------------------------------------------

@@ -93,7 +93,8 @@ func (s *Server) registerGrabQueueTools() {
 			"properties": map[string]any{
 				"gpu":                     map[string]any{"type": "string", "enum": allowedAcceleratorSchemaEnum(), "default": "A100"},
 				"name":                    map[string]any{"type": "string", "description": "Optional friendly session name once acquired (use distinct names/lease_holders to queue multiple parallel GPUs from one session)."},
-				"high_mem":                map[string]any{"type": "boolean", "default": true},
+				"high_mem":                map[string]any{"type": "boolean", "default": true, "description": "Request high-RAM VM shape (default true). On Colab A100: true probes the A100-80GB / 167GB RAM pool (~13.1 CU/h) first; false targets the separate A100-40GB / 83.5GB RAM pool (~9.6 CU/h). When high_mem=true and min_vram_gb<=40, retries after 80GB 503 shortages automatically alternate probing the 40GB pool."},
+				"min_vram_gb":             map[string]any{"type": "integer", "minimum": 0, "maximum": 1024, "description": "Optional minimum GPU VRAM in GB (e.g. 40 or 80). Setting >40 on Colab A100 enforces 80GB-only shape=hm probing and prevents Warm Pool handoff of 40GB STANDARD A100s."},
 				"strict_gpu":              map[string]any{"type": "boolean", "description": "Defaults true for G4/H100/A100 so slower GPUs are never silently substituted."},
 				"auto_fallback":           map[string]any{"type": "boolean", "default": false},
 				"max_wait_min":            map[string]any{"type": "integer", "default": 30, "description": "Maximum minutes to keep probing politely in background (1..180, default 30)."},
@@ -399,6 +400,13 @@ func (s *Server) toolGrabGPU(ctx context.Context, cctx callContext, args map[str
 	}
 
 	autoFallback := argBool(args, "auto_fallback", false)
+	_, hasAutoFallback := argOptionalBool(args, "auto_fallback")
+	_, hasStrictGPU := argOptionalBool(args, "strict_gpu")
+	if !hasAutoFallback && !hasStrictGPU && reqGPU == models.AcceleratorG4 {
+		// Browser parity: requesting G4 automatically falls back to A100 High-RAM
+		// (80GB) when G4 has no backends, instead of staying strict and failing.
+		autoFallback = true
+	}
 	strictDefault := isFlagshipGPU(reqGPU) && !autoFallback
 	strictGPU := argBool(args, "strict_gpu", strictDefault)
 	if strictGPU {
@@ -429,6 +437,17 @@ func (s *Server) toolGrabGPU(ctx context.Context, cctx callContext, args map[str
 	if err != nil {
 		return nil, traceSummary{reqGPU: reqGPU}, err
 	}
+	minVRAMGB, err := argStrictInt(args, "min_vram_gb", 0)
+	if err != nil {
+		return nil, traceSummary{reqGPU: reqGPU}, err
+	}
+	if minVRAMGB < 0 || minVRAMGB > 1024 {
+		return nil, traceSummary{reqGPU: reqGPU}, fmt.Errorf("invalid min_vram_gb %d: must be between 0 and 1024", minVRAMGB)
+	}
+	highMem := argBool(args, "high_mem", true)
+	if reqGPU == models.AcceleratorA100 && minVRAMGB > 40 {
+		highMem = true
+	}
 
 	strictAccount := argBool(args, "strict_account", false)
 	rawAccount := strings.TrimSpace(cctx.effectiveAccount(argStr(args, "account")))
@@ -447,7 +466,8 @@ func (s *Server) toolGrabGPU(ctx context.Context, cctx callContext, args map[str
 	grabReq := models.GPUGrabRequest{
 		Name:                  firstStr(argStr(args, "name"), argStr(args, "session")),
 		Accelerator:           reqGPU,
-		HighMem:               argBool(args, "high_mem", true),
+		HighMem:               highMem,
+		MinVRAMGB:             minVRAMGB,
 		StrictGPU:             strictGPU,
 		AutoFallback:          autoFallback,
 		Strategy:              cctx.effectiveStrategy(argStr(args, "strategy")),

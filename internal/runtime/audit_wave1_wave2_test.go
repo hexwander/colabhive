@@ -1719,3 +1719,1554 @@ func TestWatchdogActivelyHandsOffIdleWarmPoolGPUAndDoesNotReapWhileTicketsWait(t
 		t.Fatalf("expected sync caller to claim open Warm Pool A100 on acc_wp_1 when queued ticket is pinned to acc_wp_2, got ok=%v claimed=%v err=%v", ok, claimed, cErr)
 	}
 }
+
+func TestWarmPoolAndGrabQueueEnforceMinVRAMGBWithoutBlocking40GBCallers(t *testing.T) {
+	ctx := context.Background()
+	st := newWarmPoolTestStore()
+	backend := newMockColabBackend(t)
+
+	acc := &models.Account{
+		ID:               "acc_vram_1",
+		Email:            "vram1@example.com",
+		Provider:         models.ProviderColab,
+		SubscriptionTier: models.TierAIUltra,
+		Enabled:          true,
+		Health:           models.HealthHealthy,
+		PaidCUBalance:    2000,
+		SchedulableCU:    2000,
+	}
+	_ = st.SaveAccount(ctx, acc)
+	pol := models.DefaultRouterPolicy()
+	pol.WarmPoolScarceGPUs = true
+	eng := NewConcreteEngine(st, newMockColabPool(acc), newMockWarmPoolRouter(pol, acc), &testHub{}, Options{
+		DisableBackgroundLoops: true,
+		TunnelBaseURL:          backend.server.URL,
+	})
+	t.Cleanup(func() { _ = eng.Close() })
+
+	// Create two real mock A100s: one 40GB STANDARD (`-s-`) and one 80GB HIGH_RAM (`-hm-`), park both in Warm Pool.
+	s40, err := eng.CreateSession(ctx, models.SessionAllocRequest{
+		Name:        "a100-40-std",
+		Accelerator: models.AcceleratorA100,
+		HighMem:     false,
+	})
+	if err != nil {
+		t.Fatalf("CreateSession(A100 40GB) failed: %v", err)
+	}
+	if _, err := eng.ReleaseToWarmPool(ctx, s40.ID, 15*time.Minute); err != nil {
+		t.Fatalf("ReleaseToWarmPool(40GB) failed: %v", err)
+	}
+	// Ensure Shape=STANDARD + 40GB telemetry on s40.
+	_, _ = eng.mutateSessionState(ctx, s40, false, func(cur *models.RuntimeSession) bool {
+		cur.Shape = models.ShapeStandard
+		cur.Resources = &models.VMResourceTelemetry{
+			SampledAt: warmPoolNow(),
+			GPUs:      []models.VMGPUTelemetry{{Name: "NVIDIA A100-SXM4-40GB", MemoryTotalBytes: 40 * 1024 * 1024 * 1024}},
+		}
+		return true
+	})
+
+	// 1. A caller requiring min_vram_gb=80 MUST NOT claim the 40GB STANDARD warm A100!
+	claimed80, ok80, err80 := eng.tryClaimWarmPoolSession(ctx, models.SessionAllocRequest{
+		Name:        "need-80gb",
+		Accelerator: models.AcceleratorA100,
+		HighMem:     true,
+		MinVRAMGB:   80,
+		LeaseHolder: "need-80gb",
+	}, models.AcceleratorA100, "need-80gb")
+	if err80 != nil || ok80 || claimed80 != nil {
+		t.Fatalf("min_vram_gb=80 caller must NOT claim 40GB STANDARD warm A100, got ok=%v sess=%v err=%v", ok80, claimed80, err80)
+	}
+
+	// 2. When a queued grab ticket requires min_vram_gb=80, handoffWarmSessionToGrabQueue MUST skip it
+	//    for the 40GB card, AND a synchronous create_runtime (min_vram_gb=0) MUST NOT be deadlocked!
+	now := warmPoolNow()
+	q := eng.ensureGrabQueue()
+	q.mu.Lock()
+	q.tickets["grab_need_80"] = &grabTicketEntry{
+		ticket: &models.GPUGrabTicket{
+			ID: "grab_need_80", Name: "worker-80g", Accelerator: models.AcceleratorA100,
+			HighMem: true, MinVRAMGB: 80, Status: models.GrabTicketQueued,
+			ExpiresAt: now.Add(30 * time.Minute), CreatedAt: now,
+		},
+		req:      models.GPUGrabRequest{Name: "worker-80g", Accelerator: models.AcceleratorA100, HighMem: true, MinVRAMGB: 80, LeaseHolder: "worker-80g"},
+		notifyCh: make(chan struct{}),
+	}
+	q.order = append(q.order, "grab_need_80")
+	q.mu.Unlock()
+
+	s40Fresh, _ := st.GetSession(ctx, s40.ID)
+	if eng.hasCompatibleActiveGrabTicketForSession(s40Fresh, acc) {
+		t.Fatal("40GB STANDARD warm A100 must NOT match a queued ticket requiring min_vram_gb=80")
+	}
+	if _, _, handed := eng.handoffWarmSessionToGrabQueue(ctx, s40Fresh); handed {
+		t.Fatal("handoffWarmSessionToGrabQueue must NOT hand a 40GB warm A100 to a min_vram_gb=80 ticket")
+	}
+
+	// Sync caller without >=80GB floor claims the 40GB card cleanly in 0ms!
+	claimed40, ok40, err40 := eng.tryClaimWarmPoolSession(ctx, models.SessionAllocRequest{
+		Name:          "sync-40-ok",
+		Accelerator:   models.AcceleratorA100,
+		HighMem:       true,
+		MinVRAMGB:     0,
+		LeaseHolder:   "sync-40-ok",
+		FromGrabQueue: false,
+	}, models.AcceleratorA100, "sync-40-ok")
+	if err40 != nil || !ok40 || claimed40 == nil || claimed40.ID != s40.ID {
+		t.Fatalf("expected sync caller (min_vram_gb=0) to claim open 40GB warm A100 despite queued 80GB ticket, got ok=%v claimed=%v err=%v", ok40, claimed40, err40)
+	}
+
+	// 3. Provision an 80GB HIGH_RAM A100 and release to Warm Pool while grab_need_80 is waiting:
+	//    it MUST immediately 0ms-handoff to grab_need_80 (unlike the 40GB card above)!
+	s80, err := eng.CreateSession(ctx, models.SessionAllocRequest{
+		Name:        "a100-80-hm",
+		Accelerator: models.AcceleratorA100,
+		HighMem:     true,
+		MinVRAMGB:   80,
+	})
+	if err != nil {
+		t.Fatalf("CreateSession(A100 80GB) failed: %v", err)
+	}
+	if _, err := eng.ReleaseToWarmPool(ctx, s80.ID, 10*time.Minute); err != nil {
+		t.Fatalf("ReleaseToWarmPool(80GB) failed: %v", err)
+	}
+	q.mu.Lock()
+	handed80Status := q.tickets["grab_need_80"].ticket.Status
+	handed80Sess := q.tickets["grab_need_80"].ticket.SessionID
+	delete(q.tickets, "grab_need_80")
+	q.order = nil
+	q.mu.Unlock()
+	if handed80Status != models.GrabTicketReady || handed80Sess != s80.ID {
+		t.Fatalf("expected 80GB HIGH_RAM A100 to 0ms-handoff to grab_need_80, got status=%s sess=%q", handed80Status, handed80Sess)
+	}
+
+	// 4. Park BOTH open s40 (40GB, TTL 20m) and open s80 (80GB HIGH_RAM, TTL 10m):
+	//    high_mem=true with min_vram_gb=0 MUST prefer 80GB HIGH_RAM first despite shorter TTL!
+	if _, err := eng.ReleaseToWarmPool(ctx, s40.ID, 20*time.Minute); err != nil {
+		t.Fatalf("re-park s40 failed: %v", err)
+	}
+	if _, err := eng.ReleaseToWarmPool(ctx, s80.ID, 10*time.Minute); err != nil {
+		t.Fatalf("re-park s80 failed: %v", err)
+	}
+	_, _ = eng.mutateSessionState(ctx, s80, false, func(cur *models.RuntimeSession) bool {
+		cur.Shape = models.ShapeHighRAM
+		cur.LeaseID = ""
+		cur.LeaseHolder = ""
+		cur.Resources = &models.VMResourceTelemetry{
+			SampledAt: warmPoolNow(),
+			GPUs:      []models.VMGPUTelemetry{{Name: "NVIDIA A100-SXM4-80GB", MemoryTotalBytes: 80 * 1024 * 1024 * 1024}},
+		}
+		return true
+	})
+
+	pref80, okPref80, errPref80 := eng.tryClaimWarmPoolSession(ctx, models.SessionAllocRequest{
+		Name:        "prefer-hm",
+		Accelerator: models.AcceleratorA100,
+		HighMem:     true,
+		MinVRAMGB:   0,
+		LeaseHolder: "prefer-hm",
+	}, models.AcceleratorA100, "prefer-hm")
+	if errPref80 != nil || !okPref80 || pref80 == nil || pref80.ID != s80.ID {
+		t.Fatalf("expected high_mem=true to prefer 80GB HIGH_RAM warm A100 (%s) over 40GB (%s), got ok=%v claimed=%v err=%v", s80.ID, s40.ID, okPref80, pref80, errPref80)
+	}
+}
+
+func TestGrabQueueA100DualPoolFallsBackTo40GBStandardOn80GB503UnlessMinVRAM80(t *testing.T) {
+	ctx := context.Background()
+	st := newWarmPoolTestStore()
+
+	// 1. Verify pure helper behavior across all combinations.
+	reqFlex := models.GPUGrabRequest{Accelerator: models.AcceleratorA100, HighMem: true, MinVRAMGB: 0}
+	reqStrict80 := models.GPUGrabRequest{Accelerator: models.AcceleratorA100, HighMem: true, MinVRAMGB: 80}
+	reqStd := models.GPUGrabRequest{Accelerator: models.AcceleratorA100, HighMem: false, MinVRAMGB: 0}
+	if shouldProbeA100StandardFallback(reqFlex, 1, "colab backend HTTP 503") {
+		t.Fatal("attempt #1 must always probe 80GB shape=hm first")
+	}
+	if !shouldProbeA100StandardFallback(reqFlex, 2, "colab backend HTTP 503: Service Unavailable") {
+		t.Fatal("attempt #2 after 503 should probe A100 40GB STANDARD fallback pool when min_vram_gb<=40")
+	}
+	if shouldProbeA100StandardFallback(reqFlex, 3, "colab backend HTTP 503") {
+		t.Fatal("odd attempt #3 should alternate back to 80GB shape=hm")
+	}
+	if shouldProbeA100StandardFallback(reqStrict80, 2, "colab backend HTTP 503") {
+		t.Fatal("min_vram_gb=80 must NEVER drop to 40GB STANDARD pool")
+	}
+	if shouldProbeA100StandardFallback(reqStd, 2, "colab backend HTTP 503") {
+		t.Fatal("high_mem=false is already targeting 40GB STANDARD")
+	}
+
+	// 2. End-to-end grab test: mock Colab returns 503 for shape=hm (80GB) and 200 OK for shape="" (40GB STANDARD)!
+	var mu sync.Mutex
+	var shapesSeen []string
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/tun/m/assign":
+			shape := r.URL.Query().Get("shape")
+			if r.Method == http.MethodGet {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(")]}'\n" + `{"token":"xsrf_dual"}`))
+				return
+			}
+			mu.Lock()
+			shapesSeen = append(shapesSeen, shape)
+			mu.Unlock()
+			if shape == "hm" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte("Error 503 (Service Unavailable)"))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(")]}'\n" + fmt.Sprintf(
+				`{"accelerator":"A100","endpoint":"gpu-a100-s-dualpool-1","machineShape":0,"runtimeProxyInfo":{"token":"tok_40","tokenExpiresInSeconds":3600,"url":%q}}`,
+				srv.URL,
+			)))
+		case r.URL.Path == "/api/sessions" && r.Method == http.MethodPost:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"jsess_40","kernel":{"id":"kern_40"}}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	acc := &models.Account{
+		ID:               "acc_dual_1",
+		Email:            "dual1@example.com",
+		Provider:         models.ProviderColab,
+		SubscriptionTier: models.TierAIUltra,
+		Enabled:          true,
+		Health:           models.HealthHealthy,
+		PaidCUBalance:    2000,
+		SchedulableCU:    2000,
+		MaxConcurrentVMs: 5,
+	}
+	_ = st.SaveAccount(ctx, acc)
+	eng := NewConcreteEngine(st, newMockColabPool(acc), newMockWarmPoolRouter(models.DefaultRouterPolicy(), acc), &testHub{}, Options{
+		DisableBackgroundLoops: true,
+		TunnelBaseURL:          srv.URL,
+	})
+	t.Cleanup(func() { _ = eng.Close() })
+	q := eng.ensureGrabQueue()
+	now := grabQueueNow()
+
+	// Seed flexible ticket (high_mem=true, min_vram_gb=0):
+	q.mu.Lock()
+	q.tickets["grab_dual_flex"] = &grabTicketEntry{
+		ticket: &models.GPUGrabTicket{
+			ID: "grab_dual_flex", Name: "dual-flex", Accelerator: models.AcceleratorA100,
+			HighMem: true, MinVRAMGB: 0, Status: models.GrabTicketProbing,
+			ExpiresAt: now.Add(30 * time.Minute), CreatedAt: now,
+		},
+		req:        models.GPUGrabRequest{Name: "dual-flex", Accelerator: models.AcceleratorA100, HighMem: true, MinVRAMGB: 0, HoldWarmMin: 15, MaxWaitMin: 30, LeaseHolder: "dual-flex"},
+		attemptGen: 1,
+		notifyCh:   make(chan struct{}),
+	}
+	q.order = append(q.order, "grab_dual_flex")
+	q.mu.Unlock()
+
+	// Attempt #1: probes shape=hm -> gets 503 -> ticket returns to QUEUED with LastError containing 503.
+	eng.processGrabTicketOnce(ctx, q, "grab_dual_flex")
+	q.mu.Lock()
+	ent := q.tickets["grab_dual_flex"]
+	if ent.ticket.Status != models.GrabTicketQueued || !strings.Contains(ent.ticket.LastError, "503") {
+		q.mu.Unlock()
+		t.Fatalf("expected attempt #1 to hit 503 on shape=hm and requeue, got status=%s err=%q", ent.ticket.Status, ent.ticket.LastError)
+	}
+	// Clear 45s account cooldown to simulate next eligible probe window and trigger attempt #2.
+	ent.ticket.Status = models.GrabTicketProbing
+	ent.attemptGen++
+	q.mu.Unlock()
+
+	accReload, _ := st.GetAccount(ctx, acc.ID)
+	accReload.GPUEntitlements = nil
+	_ = st.SaveAccount(ctx, accReload)
+
+	// Attempt #2: automatically probes 40GB STANDARD pool (shape="") and WINS!
+	eng.processGrabTicketOnce(ctx, q, "grab_dual_flex")
+	q.mu.Lock()
+	finalStatus := q.tickets["grab_dual_flex"].ticket.Status
+	finalSessID := q.tickets["grab_dual_flex"].ticket.SessionID
+	q.mu.Unlock()
+	if finalStatus != models.GrabTicketReady || finalSessID == "" {
+		t.Fatalf("expected attempt #2 to succeed via A100 40GB STANDARD fallback pool, got status=%s sess=%q", finalStatus, finalSessID)
+	}
+	gotSess, _ := st.GetSession(ctx, finalSessID)
+	if gotSess == nil || gotSess.Shape != models.ShapeStandard {
+		t.Fatalf("expected fallback session shape=STANDARD, got %+v", gotSess)
+	}
+	mu.Lock()
+	gotShapes := append([]string(nil), shapesSeen...)
+	mu.Unlock()
+	if len(gotShapes) < 2 || gotShapes[0] != "hm" || gotShapes[1] != "" {
+		t.Fatalf("expected probe sequence ['hm', ''], got %v", gotShapes)
+	}
+}
+
+func TestExtendWarmPoolTTLAdditiveStackingCapAndLeasePreservation(t *testing.T) {
+	ctx := context.Background()
+	st := newWarmPoolTestStore()
+	now := warmPoolNow()
+
+	acc := &models.Account{
+		ID:               "acc_ext_1",
+		Email:            "ext1@example.com",
+		Provider:         models.ProviderColab,
+		SubscriptionTier: models.TierAIUltra,
+		Enabled:          true,
+		Health:           models.HealthHealthy,
+	}
+	_ = st.SaveAccount(ctx, acc)
+	eng := NewConcreteEngine(st, nil, nil, &testHub{}, Options{DisableBackgroundLoops: true})
+	t.Cleanup(func() { _ = eng.Close() })
+
+	// 1. Parked warm-pool A100 with 2m left and an active reservation lease:
+	until2m := now.Add(2 * time.Minute)
+	leaseExp := now.Add(10 * time.Minute)
+	sess := &models.RuntimeSession{
+		ID:             "sess_ext_a100",
+		Name:           "censoradv-a100-w150",
+		AccountID:      acc.ID,
+		AccountEmail:   acc.Email,
+		Provider:       models.ProviderColab,
+		Accelerator:    models.AcceleratorA100,
+		Status:         models.SessionIdle,
+		WarmPoolHeld:   true,
+		WarmPoolUntil:  &until2m,
+		LeaseID:        "lease_ext_1",
+		LeaseHolder:    "censoradv-a100-w150",
+		LeaseExpiresAt: &leaseExp,
+		CreatedAt:      now.Add(-12 * time.Hour), // 12h left out of 24h ceiling
+		UpdatedAt:      now,
+	}
+	_ = st.SaveSession(ctx, sess)
+
+	// Extend +30m -> ~32m left, preserves LeaseHolder & LeaseID, and stretches LeaseExpiresAt!
+	ext1, err := eng.ExtendWarmPoolTTL(ctx, sess.ID, 30*time.Minute)
+	if err != nil {
+		t.Fatalf("ExtendWarmPoolTTL(+30m) failed: %v", err)
+	}
+	if !ext1.WarmPoolHeld || ext1.WarmPoolUntil == nil || ext1.WarmPoolUntil.Sub(until2m) < 29*time.Minute {
+		t.Fatalf("expected additive +30m extension from %v, got %v", until2m, ext1.WarmPoolUntil)
+	}
+	if ext1.LeaseHolder != "censoradv-a100-w150" || ext1.LeaseID != "lease_ext_1" {
+		t.Fatalf("ExtendWarmPoolTTL must preserve reservation lease, got holder=%q id=%q", ext1.LeaseHolder, ext1.LeaseID)
+	}
+	if ext1.LeaseExpiresAt == nil || ext1.LeaseExpiresAt.Before(*ext1.WarmPoolUntil) {
+		t.Fatalf("expected LeaseExpiresAt >= extended WarmPoolUntil, got lease=%v warm=%v", ext1.LeaseExpiresAt, ext1.WarmPoolUntil)
+	}
+
+	// Stack +6h -> capped cleanly at 6h from now (360m), not unbounded!
+	ext2, err := eng.ExtendWarmPoolTTL(ctx, sess.ID, 6*time.Hour)
+	if err != nil {
+		t.Fatalf("ExtendWarmPoolTTL(+6h cap) failed: %v", err)
+	}
+	if rem := ext2.WarmPoolUntil.Sub(warmPoolNow()); rem < 5*time.Hour+55*time.Minute || rem > 6*time.Hour+5*time.Second {
+		t.Fatalf("expected stacked manual hold capped at ~6h, got remaining=%v", rem)
+	}
+
+	// Non-warm session MUST be rejected with ErrWarmPoolIneligible.
+	nonWarm := &models.RuntimeSession{
+		ID:          "sess_not_warm",
+		AccountID:   acc.ID,
+		Provider:    models.ProviderColab,
+		Accelerator: models.AcceleratorA100,
+		Status:      models.SessionIdle,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	_ = st.SaveSession(ctx, nonWarm)
+	if _, err := eng.ExtendWarmPoolTTL(ctx, nonWarm.ID, 30*time.Minute); !errors.Is(err, ErrWarmPoolIneligible) {
+		t.Fatalf("expected ErrWarmPoolIneligible for non-warm session, got %v", err)
+	}
+}
+
+type authExpiredTeardownPool struct {
+	models.AccountPoolService
+	st models.Store
+}
+
+func (p *authExpiredTeardownPool) GetAccount(ctx context.Context, id string) (*models.Account, error) {
+	return p.st.GetAccount(ctx, id)
+}
+func (p *authExpiredTeardownPool) ListAccounts(ctx context.Context) ([]*models.Account, error) {
+	return p.st.ListAccounts(ctx)
+}
+func (p *authExpiredTeardownPool) AcquireAccessToken(_ context.Context, _ string) (string, string, error) {
+	return "", "", errors.New("oauth2: invalid_grant (AUTH_EXPIRED)")
+}
+func (p *authExpiredTeardownPool) AcquireAccessTokenForTeardown(_ context.Context, _ string) (string, string, error) {
+	return "", "", errors.New("oauth2: invalid_grant (AUTH_EXPIRED)")
+}
+
+func TestWatchdogReapsExpiredDrainingAndAdoptedExternalSessionsOnAuthExpiredAccount(t *testing.T) {
+	ctx := context.Background()
+	st := newWarmPoolTestStore()
+	now := warmPoolNow()
+
+	authExpAcc := &models.Account{
+		ID:                "acc_authexp",
+		Email:             "expired@example.com",
+		Provider:          models.ProviderColab,
+		SubscriptionTier:  models.TierAIUltra,
+		Enabled:           true,
+		Health:            models.HealthAuthExpired,
+		ActiveAssignments: 3,
+	}
+	healthyAcc := &models.Account{
+		ID:               "acc_healthy_long",
+		Email:            "healthy@example.com",
+		Provider:         models.ProviderColab,
+		SubscriptionTier: models.TierAIUltra,
+		Enabled:          true,
+		Health:           models.HealthHealthy,
+	}
+	_ = st.SaveAccount(ctx, authExpAcc)
+	_ = st.SaveAccount(ctx, healthyAcc)
+
+	eng := NewConcreteEngine(st, &authExpiredTeardownPool{st: st}, nil, &testHub{}, Options{DisableBackgroundLoops: true})
+	t.Cleanup(func() { _ = eng.Close() })
+	eng.bootedAt = now.Add(-10 * time.Minute)
+
+	// 1. Managed L4 stuck in DRAINING for 5 days on AUTH_EXPIRED account -> MUST archive to LOST!
+	sDrainingManaged := &models.RuntimeSession{
+		ID:           "sess_draining_old_l4",
+		Name:         "rc-s3-l4-shard-b",
+		AccountID:    authExpAcc.ID,
+		AccountEmail: authExpAcc.Email,
+		Provider:     models.ProviderColab,
+		Accelerator:  models.AcceleratorL4,
+		Endpoint:     "gpu-l4-s-old-1",
+		Status:       models.SessionDraining,
+		CreatedAt:    now.Add(-120 * time.Hour),
+		UpdatedAt:    now,
+	}
+	// 2. AdoptedExternal G4 stuck in DRAINING for 5 days on AUTH_EXPIRED account -> MUST archive to LOST!
+	sDrainingExt := &models.RuntimeSession{
+		ID:              "sess_draining_old_g4",
+		Name:            "colab-g4-euw4a12z",
+		AccountID:       authExpAcc.ID,
+		AccountEmail:    authExpAcc.Email,
+		Provider:        models.ProviderColab,
+		Accelerator:     models.AcceleratorG4,
+		Endpoint:        "gpu-g4-s-old-1",
+		Status:          models.SessionDraining,
+		AdoptedExternal: true,
+		CreatedAt:       now.Add(-120 * time.Hour),
+		UpdatedAt:       now,
+	}
+	// 3. Non-draining AdoptedExternal G4 past 24h+2h on AUTH_EXPIRED account -> MUST auto-archive to LOST!
+	sIdleExtOld := &models.RuntimeSession{
+		ID:              "sess_idle_old_ext_g4",
+		Name:            "colab-g4-stale-ext",
+		AccountID:       authExpAcc.ID,
+		AccountEmail:    authExpAcc.Email,
+		Provider:        models.ProviderColab,
+		Accelerator:     models.AcceleratorG4,
+		Endpoint:        "gpu-g4-s-old-2",
+		Status:          models.SessionIdle,
+		AdoptedExternal: true,
+		CreatedAt:       now.Add(-30 * time.Hour),
+		UpdatedAt:       now,
+	}
+	// 4. Fresh (< 24h) DRAINING session on AUTH_EXPIRED account -> MUST NOT silently discard yet!
+	sDrainingFresh := &models.RuntimeSession{
+		ID:           "sess_draining_fresh",
+		Name:         "fresh-a100",
+		AccountID:    authExpAcc.ID,
+		AccountEmail: authExpAcc.Email,
+		Provider:     models.ProviderColab,
+		Accelerator:  models.AcceleratorA100,
+		Endpoint:     "gpu-a100-fresh-1",
+		Status:       models.SessionDraining,
+		CreatedAt:    now.Add(-3 * time.Hour),
+		UpdatedAt:    now,
+	}
+	// 5. Past-26h AdoptedExternal session on a HEALTHY syncable account -> MUST NOT be reaped locally (sync.go owns ground truth)!
+	sHealthyExtOld := &models.RuntimeSession{
+		ID:              "sess_healthy_ext_long",
+		Name:            "healthy-long-g4",
+		AccountID:       healthyAcc.ID,
+		AccountEmail:    healthyAcc.Email,
+		Provider:        models.ProviderColab,
+		Accelerator:     models.AcceleratorG4,
+		Endpoint:        "gpu-g4-s-healthy-1",
+		Status:          models.SessionIdle,
+		AdoptedExternal: true,
+		CreatedAt:       now.Add(-28 * time.Hour),
+		UpdatedAt:       now,
+	}
+	for _, s := range []*models.RuntimeSession{sDrainingManaged, sDrainingExt, sIdleExtOld, sDrainingFresh, sHealthyExtOld} {
+		_ = st.SaveSession(ctx, s)
+	}
+
+	eng.SweepKeepaliveAndZombiesOnce(ctx, false)
+
+	for _, id := range []string{sDrainingManaged.ID, sDrainingExt.ID, sIdleExtOld.ID} {
+		got, _ := st.GetSession(ctx, id)
+		if got.Status != models.SessionLost || got.TerminationReason != models.TerminationMaxLifetimeReached {
+			t.Fatalf("expected expired unreachable session %s to archive as LOST/MAX_LIFETIME_REACHED, got status=%s reason=%s",
+				id, got.Status, got.TerminationReason)
+		}
+	}
+	gotFresh, _ := st.GetSession(ctx, sDrainingFresh.ID)
+	if gotFresh.Status != models.SessionDraining {
+		t.Fatalf("expected fresh (<24h) DRAINING session on AUTH_EXPIRED account to stay DRAINING, got %s", gotFresh.Status)
+	}
+	gotHealthy, _ := st.GetSession(ctx, sHealthyExtOld.ID)
+	if gotHealthy.Status != models.SessionIdle {
+		t.Fatalf("expected session on HEALTHY syncable account NOT to be locally reaped by watchdog, got %s", gotHealthy.Status)
+	}
+}
+
+func TestG4AndH100OmitShapeHMAndHTTP400HighMemAutoRetriesStandard(t *testing.T) {
+	ctx := context.Background()
+	st := newWarmPoolTestStore()
+
+	var mu sync.Mutex
+	var recorded []string
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/tun/m/assign":
+			acc := r.URL.Query().Get("accelerator")
+			shape := r.URL.Query().Get("shape")
+			mu.Lock()
+			recorded = append(recorded, r.Method+":"+acc+":"+shape)
+			mu.Unlock()
+			// Mirror real Google Colab: G4/H100 reject shape=hm with HTTP 400,
+			// and Free-tier T4 also rejects shape=hm with HTTP 400.
+			if shape == "hm" && (acc == "G4" || acc == "H100" || acc == "T4" || acc == "A100") {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte("Error 400 (Bad Request)!!1"))
+				return
+			}
+			if r.Method == http.MethodGet {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(")]}'\n" + `{"token":"xsrf_shape"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			ep := fmt.Sprintf("gpu-%s-s-shapeok-1", strings.ToLower(acc))
+			_, _ = w.Write([]byte(")]}'\n" + fmt.Sprintf(
+				`{"accelerator":%q,"endpoint":%q,"machineShape":0,"runtimeProxyInfo":{"token":"tok_ok","tokenExpiresInSeconds":3600,"url":%q}}`,
+				acc, ep, srv.URL,
+			)))
+		case r.URL.Path == "/api/sessions" && r.Method == http.MethodPost:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"jsess_shape","kernel":{"id":"kern_shape"}}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	acc := &models.Account{
+		ID:               "acc_shape_1",
+		Email:            "shape1@example.com",
+		Provider:         models.ProviderColab,
+		SubscriptionTier: models.TierAIUltra,
+		Enabled:          true,
+		Health:           models.HealthHealthy,
+		PaidCUBalance:    2000,
+		SchedulableCU:    2000,
+		MaxConcurrentVMs: 5,
+	}
+	_ = st.SaveAccount(ctx, acc)
+	eng := NewConcreteEngine(st, newMockColabPool(acc), newMockWarmPoolRouter(models.DefaultRouterPolicy(), acc), &testHub{}, Options{
+		DisableBackgroundLoops: true,
+		TunnelBaseURL:          srv.URL,
+	})
+	t.Cleanup(func() { _ = eng.Close() })
+
+	// 1. G4 & H100 with HighMem=true (MCP default) MUST omit shape=hm upfront and succeed on 1st try!
+	for _, tier := range []models.AcceleratorType{models.AcceleratorG4, models.AcceleratorH100} {
+		sess, err := eng.CreateSession(ctx, models.SessionAllocRequest{
+			Name:        "test-" + string(tier),
+			Accelerator: tier,
+			HighMem:     true,
+		})
+		if err != nil {
+			t.Fatalf("CreateSession(%s, HighMem=true) failed: %v", tier, err)
+		}
+		if sess.Shape != models.ShapeHighRAM {
+			t.Fatalf("expected %s fixed High-RAM shape, got %s", tier, sess.Shape)
+		}
+	}
+
+	// 2. T4 with HighMem=true hits HTTP 400 on shape=hm -> MUST automatically drop shape=hm and succeed as STANDARD!
+	t4Sess, err := eng.CreateSession(ctx, models.SessionAllocRequest{
+		Name:        "test-t4-free",
+		Accelerator: models.AcceleratorT4,
+		HighMem:     true,
+	})
+	if err != nil {
+		t.Fatalf("expected T4 HighMem=true to auto-retry without shape=hm on HTTP 400, got %v", err)
+	}
+	if t4Sess.Shape != models.ShapeStandard {
+		t.Fatalf("expected T4 fallback shape=STANDARD, got %s", t4Sess.Shape)
+	}
+
+	// 3. A100 with explicit MinVRAMGB=80 MUST NOT silently drop shape=hm to 40GB STANDARD on HTTP 400!
+	if _, err := eng.CreateSession(ctx, models.SessionAllocRequest{
+		Name:        "test-a100-strict80",
+		Accelerator: models.AcceleratorA100,
+		HighMem:     true,
+		MinVRAMGB:   80,
+	}); err == nil {
+		t.Fatal("expected A100 with MinVRAMGB=80 to refuse dropping shape=hm on HTTP 400")
+	}
+
+	mu.Lock()
+	gotRec := append([]string(nil), recorded...)
+	mu.Unlock()
+	for _, call := range gotRec {
+		if strings.HasPrefix(call, "GET:G4:hm") || strings.HasPrefix(call, "POST:G4:hm") ||
+			strings.HasPrefix(call, "GET:H100:hm") || strings.HasPrefix(call, "POST:H100:hm") {
+			t.Fatalf("G4/H100 must NEVER send shape=hm to Google Colab, recorded calls: %v", gotRec)
+		}
+	}
+}
+
+func TestGrabQueueA100BidirectionalDualPoolAndPerEgress503Backoff(t *testing.T) {
+	ctx := context.Background()
+	st := newWarmPoolTestStore()
+
+	// 1. Pure helper checks for bidirectional 40GB <-> 80GB alternation (including capacity timeouts).
+	reqStd := models.GPUGrabRequest{Accelerator: models.AcceleratorA100, HighMem: false, MinVRAMGB: 0}
+	reqHM := models.GPUGrabRequest{Accelerator: models.AcceleratorA100, HighMem: true, MinVRAMGB: 0}
+	reqStrict80 := models.GPUGrabRequest{Accelerator: models.AcceleratorA100, HighMem: true, MinVRAMGB: 80}
+
+	if hm, sw := effectiveGrabProbeHighMem(reqStd, 1, "HTTP 503"); hm || sw {
+		t.Fatalf("attempt #1 on high_mem=false must stay 40GB STANDARD, got hm=%v sw=%v", hm, sw)
+	}
+	if hm, sw := effectiveGrabProbeHighMem(reqStd, 2, "colab backend HTTP 503: Service Unavailable"); !hm || !sw {
+		t.Fatalf("attempt #2 on high_mem=false after 503 must alternate UP to 80GB HIGH_RAM, got hm=%v sw=%v", hm, sw)
+	}
+	if hm, sw := effectiveGrabProbeHighMem(reqStd, 2, "colab /tun/m/assign A100 probe timed out after 45s: context deadline exceeded"); !hm || !sw {
+		t.Fatalf("attempt #2 on high_mem=false after timeout must alternate UP to 80GB HIGH_RAM, got hm=%v sw=%v", hm, sw)
+	}
+	if hm, sw := effectiveGrabProbeHighMem(reqStd, 3, "HTTP 503"); hm || sw {
+		t.Fatalf("odd attempt #3 on high_mem=false must alternate back to 40GB STANDARD, got hm=%v sw=%v", hm, sw)
+	}
+	if hm, sw := effectiveGrabProbeHighMem(reqHM, 2, "context deadline exceeded"); hm || !sw {
+		t.Fatalf("attempt #2 on high_mem=true after deadline timeout must alternate DOWN to 40GB STANDARD, got hm=%v sw=%v", hm, sw)
+	}
+	if hm, sw := effectiveGrabProbeHighMem(reqStrict80, 2, "HTTP 503"); !hm || sw {
+		t.Fatalf("min_vram_gb=80 must NEVER drop to 40GB STANDARD, got hm=%v sw=%v", hm, sw)
+	}
+
+	// 2. End-to-end reverse direction: mock Colab 503s on 40GB (shape="") and succeeds on 80GB (shape="hm").
+	var mu sync.Mutex
+	var shapesSeen []string
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/tun/m/assign":
+			shape := r.URL.Query().Get("shape")
+			if r.Method == http.MethodGet {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(")]}'\n" + `{"token":"xsrf_bidir"}`))
+				return
+			}
+			mu.Lock()
+			shapesSeen = append(shapesSeen, shape)
+			mu.Unlock()
+			if shape == "" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte("Error 503 (Service Unavailable)"))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(")]}'\n" + fmt.Sprintf(
+				`{"accelerator":"A100","endpoint":"gpu-a100-s-bidir80-1","machineShape":1,"runtimeProxyInfo":{"token":"tok_80","tokenExpiresInSeconds":3600,"url":%q}}`,
+				srv.URL,
+			)))
+		case r.URL.Path == "/api/sessions" && r.Method == http.MethodPost:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"jsess_80","kernel":{"id":"kern_80"}}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	accDirectA := &models.Account{
+		ID:               "acc_bidir_1",
+		Email:            "bidir1@example.com",
+		Provider:         models.ProviderColab,
+		SubscriptionTier: models.TierAIUltra,
+		Enabled:          true,
+		Health:           models.HealthHealthy,
+		PaidCUBalance:    2000,
+		SchedulableCU:    2000,
+		MaxConcurrentVMs: 5,
+	}
+	_ = st.SaveAccount(ctx, accDirectA)
+	eng := NewConcreteEngine(st, newMockColabPool(accDirectA), newMockWarmPoolRouter(models.DefaultRouterPolicy(), accDirectA), &testHub{}, Options{
+		DisableBackgroundLoops: true,
+		TunnelBaseURL:          srv.URL,
+	})
+	t.Cleanup(func() { _ = eng.Close() })
+	q := eng.ensureGrabQueue()
+	now := grabQueueNow()
+
+	q.mu.Lock()
+	q.tickets["grab_bidir_std"] = &grabTicketEntry{
+		ticket: &models.GPUGrabTicket{
+			ID: "grab_bidir_std", Name: "bidir-std", Accelerator: models.AcceleratorA100,
+			HighMem: false, MinVRAMGB: 0, Status: models.GrabTicketProbing,
+			ExpiresAt: now.Add(30 * time.Minute), CreatedAt: now,
+		},
+		req:        models.GPUGrabRequest{Name: "bidir-std", Accelerator: models.AcceleratorA100, HighMem: false, MinVRAMGB: 0, HoldWarmMin: 15, MaxWaitMin: 30, LeaseHolder: "bidir-std"},
+		attemptGen: 1,
+		notifyCh:   make(chan struct{}),
+	}
+	q.order = append(q.order, "grab_bidir_std")
+	q.mu.Unlock()
+
+	// Attempt #1 probes shape="" (40GB) -> 503 -> requeued.
+	eng.processGrabTicketOnce(ctx, q, "grab_bidir_std")
+	q.mu.Lock()
+	ent := q.tickets["grab_bidir_std"]
+	if ent.ticket.Status != models.GrabTicketQueued || !strings.Contains(ent.ticket.LastError, "503") {
+		q.mu.Unlock()
+		t.Fatalf("expected attempt #1 to hit 503 on 40GB and requeue, got status=%s err=%q", ent.ticket.Status, ent.ticket.LastError)
+	}
+	ent.ticket.Status = models.GrabTicketProbing
+	ent.attemptGen++
+	q.mu.Unlock()
+
+	accReload, _ := st.GetAccount(ctx, accDirectA.ID)
+	accReload.GPUEntitlements = nil
+	_ = st.SaveAccount(ctx, accReload)
+
+	// Attempt #2 automatically alternates UP to shape="hm" (80GB HIGH_RAM) and WINS!
+	eng.processGrabTicketOnce(ctx, q, "grab_bidir_std")
+	q.mu.Lock()
+	finalStatus := q.tickets["grab_bidir_std"].ticket.Status
+	finalSessID := q.tickets["grab_bidir_std"].ticket.SessionID
+	q.mu.Unlock()
+	if finalStatus != models.GrabTicketReady || finalSessID == "" {
+		t.Fatalf("expected attempt #2 to win via A100 80GB HIGH_RAM alternate pool, got status=%s sess=%q", finalStatus, finalSessID)
+	}
+	gotSess, _ := st.GetSession(ctx, finalSessID)
+	if gotSess == nil || gotSess.Shape != models.ShapeHighRAM {
+		t.Fatalf("expected alternate session shape=HIGH_RAM, got %+v", gotSess)
+	}
+	mu.Lock()
+	gotShapes := append([]string(nil), shapesSeen...)
+	mu.Unlock()
+	if len(gotShapes) < 2 || gotShapes[0] != "" || gotShapes[1] != "hm" {
+		t.Fatalf("expected probe sequence ['', 'hm'], got %v", gotShapes)
+	}
+
+	// 3. Per-egress sliding-window 503 backoff checks (12s -> 20s -> 30s bounded, true 5m timestamp decay, proxy/tier isolation, reset & 429 floor).
+	accDirectB := &models.Account{ID: "acc_direct_b", ProxyID: ""}
+	accProxyUS := &models.Account{ID: "acc_proxy_us", ProxyID: "px_us_1"}
+	baseT := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+
+	// Hits 1..9 in 5m window stay 12s across both direct accounts.
+	for i := 1; i <= 9; i++ {
+		acc := accDirectA
+		if i%2 == 0 {
+			acc = accDirectB
+		}
+		if got := eng.recordAndComputeStockoutCooldown(acc, models.AcceleratorA100, baseT.Add(time.Duration(i)*time.Second)); got != 12*time.Second {
+			t.Fatalf("hit #%d expected 12s, got %s", i, got)
+		}
+	}
+	// Hit #10 -> 20s
+	if got := eng.recordAndComputeStockoutCooldown(accDirectB, models.AcceleratorA100, baseT.Add(12*time.Second)); got != 20*time.Second {
+		t.Fatalf("hit #10 expected 20s, got %s", got)
+	}
+	// Hits 11..24 -> 20s; #25 -> 30s (bounded ceiling — never ratchets permanently to 75s!)
+	for i := 11; i <= 24; i++ {
+		if got := eng.recordAndComputeStockoutCooldown(accDirectA, models.AcceleratorA100, baseT.Add(time.Duration(i+5)*time.Second)); got != 20*time.Second {
+			t.Fatalf("hit #%d expected 20s, got %s", i, got)
+		}
+	}
+	if got := eng.recordAndComputeStockoutCooldown(accDirectA, models.AcceleratorA100, baseT.Add(35*time.Second)); got != 30*time.Second {
+		t.Fatalf("hit #25 expected 30s, got %s", got)
+	}
+	// Even after 45 hits in <5m, cooldown stays bounded at 30s (never 45s/75s without real HTTP 429!).
+	for i := 26; i <= 45; i++ {
+		if got := eng.recordAndComputeStockoutCooldown(accDirectB, models.AcceleratorA100, baseT.Add(time.Duration(i+15)*time.Second)); got != 30*time.Second {
+			t.Fatalf("hit #%d expected bounded 30s, got %s", i, got)
+		}
+	}
+
+	// True sliding-window expiry: probing steadily at +4m30s and +5m30s drops old burst hits (>5m old)
+	// so the window naturally decays back down to 12s even WITHOUT a 5m total quiet gap!
+	_ = eng.recordAndComputeStockoutCooldown(accDirectA, models.AcceleratorA100, baseT.Add(4*time.Minute+30*time.Second))
+	if got := eng.recordAndComputeStockoutCooldown(accDirectA, models.AcceleratorA100, baseT.Add(6*time.Minute+15*time.Second)); got != 12*time.Second {
+		t.Fatalf("expected sliding 5m window to expire old burst hits back to 12s even under ongoing probing, got %s", got)
+	}
+
+	// Proxy isolation & GPU tier isolation: separate proxy and separate GPU tier MUST still get 12s!
+	if got := eng.recordAndComputeStockoutCooldown(accProxyUS, models.AcceleratorA100, baseT.Add(66*time.Second)); got != 12*time.Second {
+		t.Fatalf("separate proxy must remain isolated at 12s, got %s", got)
+	}
+	if got := eng.recordAndComputeStockoutCooldown(accDirectA, models.AcceleratorL4, baseT.Add(66*time.Second)); got != 12*time.Second {
+		t.Fatalf("separate GPU tier (L4) on same egress must remain isolated at 12s, got %s", got)
+	}
+
+	// Explicit reset on success clears elevated window immediately.
+	for i := 1; i <= 10; i++ {
+		_ = eng.recordAndComputeStockoutCooldown(accDirectA, models.AcceleratorA100, baseT.Add(7*time.Minute+time.Duration(i)*time.Second))
+	}
+	eng.resetStockoutStreak(accDirectB, models.AcceleratorA100)
+	if got := eng.recordAndComputeStockoutCooldown(accDirectA, models.AcceleratorA100, baseT.Add(7*time.Minute+15*time.Second)); got != 12*time.Second {
+		t.Fatalf("expected resetStockoutStreak to immediately reset direct|A100 back to 12s, got %s", got)
+	}
+
+	// 429 floor still takes precedence when higher than sliding-window cooldown.
+	t429 := baseT.Add(8 * time.Minute)
+	eng.recordGrabRateLimitHit(t429)
+	if got := eng.recordAndComputeStockoutCooldown(accProxyUS, models.AcceleratorG4, t429.Add(time.Second)); got != 30*time.Second {
+		t.Fatalf("expected 429 floor (30s) to win over hit #1 (12s), got %s", got)
+	}
+}
+
+func TestAssignProtocolNonEmptyBodyUserAgentAndSameNBH503Recovery(t *testing.T) {
+	ctx := context.Background()
+	st := newWarmPoolTestStore()
+
+	origThreshold := slow503ReconcileThreshold
+	slow503ReconcileThreshold = 15 * time.Millisecond
+	t.Cleanup(func() { slow503ReconcileThreshold = origThreshold })
+
+	var (
+		mu              sync.Mutex
+		mode            = "boundary_503"
+		postBodies      []string
+		postContentType []string
+		postUAs         []string
+		nbhsSeen        []string
+		getCallsByNBH   = make(map[string]int)
+		postCallsByNBH  = make(map[string]int)
+		unassignBodies  []string
+	)
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/tun/m/assign":
+			nbh := r.URL.Query().Get("nbh")
+			mu.Lock()
+			curMode := mode
+			if r.Method == http.MethodGet {
+				getCallsByNBH[nbh]++
+				gCnt := getCallsByNBH[nbh]
+				pCnt := postCallsByNBH[nbh]
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				// boundary_503: reconcile GET right after 503 returns the committed VM!
+				// next_attempt_reuse: 1st attempt GET+POST(503)+reconcile-GET(empty), then 2nd attempt
+				// reuses the SAME nbh and its Step 1 GET (gCnt==3) immediately receives the committed VM!
+				if (curMode == "boundary_503" && pCnt >= 1) || (curMode == "next_attempt_reuse" && gCnt >= 3) {
+					_, _ = w.Write([]byte(")]}'\n" + fmt.Sprintf(
+						`{"accelerator":"A100","endpoint":"gpu-a100-s-nbh-%s","machineShape":1,"runtimeProxyInfo":{"token":"tok_nbh","tokenExpiresInSeconds":3600,"url":%q}}`,
+						curMode, srv.URL,
+					)))
+					return
+				}
+				_, _ = w.Write([]byte(")]}'\n" + `{"token":"xsrf_nbh"}`))
+				return
+			}
+			rawBody, _ := io.ReadAll(r.Body)
+			postBodies = append(postBodies, string(rawBody))
+			postContentType = append(postContentType, r.Header.Get("Content-Type"))
+			postUAs = append(postUAs, r.Header.Get("User-Agent"))
+			nbhsSeen = append(nbhsSeen, nbh)
+			postCallsByNBH[nbh]++
+			mu.Unlock()
+			// Simulate Google's slow ~30s GFE 503 cutoff (scaled to 25ms in unit test)!
+			time.Sleep(25 * time.Millisecond)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("Error 503 (Service Unavailable)!!1"))
+		case strings.HasPrefix(r.URL.Path, "/tun/m/unassign/"):
+			if r.Method == http.MethodGet {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(")]}'\n" + `{"token":"xsrf_unassign"}`))
+				return
+			}
+			rawBody, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			unassignBodies = append(unassignBodies, string(rawBody))
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(")]}'\n{}"))
+		case r.URL.Path == "/api/sessions" && r.Method == http.MethodPost:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"jsess_nbh","kernel":{"id":"kern_nbh"}}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	acc := &models.Account{
+		ID:               "acc_nbh_1",
+		Email:            "nbh1@example.com",
+		Provider:         models.ProviderColab,
+		SubscriptionTier: models.TierAIUltra,
+		Enabled:          true,
+		Health:           models.HealthHealthy,
+		PaidCUBalance:    2000,
+		SchedulableCU:    2000,
+		MaxConcurrentVMs: 5,
+	}
+	_ = st.SaveAccount(ctx, acc)
+	eng := NewConcreteEngine(st, newMockColabPool(acc), newMockWarmPoolRouter(models.DefaultRouterPolicy(), acc), &testHub{}, Options{
+		DisableBackgroundLoops: true,
+		TunnelBaseURL:          srv.URL,
+	})
+	t.Cleanup(func() { _ = eng.Close() })
+
+	// 1. Immediate 503 boundary reconciliation wins the VM on the exact same nbh + sends {} body & real colab-cli UA!
+	sess1, err := eng.CreateSession(ctx, models.SessionAllocRequest{
+		Name:        "nbh-boundary-win",
+		Accelerator: models.AcceleratorA100,
+		HighMem:     true,
+	})
+	if err != nil || sess1 == nil {
+		t.Fatalf("expected 503 boundary GET reconciliation to recover committed A100, got sess=%v err=%v", sess1, err)
+	}
+	mu.Lock()
+	if len(postBodies) == 0 || postBodies[0] != "{}" {
+		mu.Unlock()
+		t.Fatalf("expected POST /tun/m/assign to send minimal body '{}', got %v", postBodies)
+	}
+	if len(postContentType) == 0 || postContentType[0] != "" {
+		mu.Unlock()
+		t.Fatalf("expected POST /tun/m/assign to omit unofficial Content-Type header, got %v", postContentType)
+	}
+	if len(postUAs) == 0 || strings.HasPrefix(postUAs[0], "Go-http-client") || !strings.Contains(postUAs[0], "colab-cli") {
+		mu.Unlock()
+		t.Fatalf("expected clean colab-cli User-Agent (not bare Go-http-client), got %v", postUAs)
+	}
+	firstNBH := nbhsSeen[0]
+	mode = "unrecovered_503"
+	mu.Unlock()
+
+	// Stopping sess1 verifies POST /tun/m/unassign also sends non-empty '{}' body.
+	if err := eng.ForceDestroySession(ctx, sess1.ID); err != nil {
+		t.Fatalf("ForceDestroySession failed: %v", err)
+	}
+	mu.Lock()
+	if len(unassignBodies) == 0 || unassignBodies[0] != "{}" {
+		mu.Unlock()
+		t.Fatalf("expected POST /tun/m/unassign to send '{}', got %v", unassignBodies)
+	}
+	mu.Unlock()
+
+	// 2. Unrecovered 503 MUST clear nbh so the next POST attempt mints a fresh nbh instead of
+	//    repeatedly hammering a potentially failed/sticky backend cell hash!
+	if _, err := eng.CreateSession(ctx, models.SessionAllocRequest{
+		Name:            "nbh-fresh-a",
+		Accelerator:     models.AcceleratorA100,
+		HighMem:         true,
+		MaxSlowAttempts: 1,
+	}); err == nil {
+		t.Fatal("expected attempt A to fail with 503")
+	}
+	accReload, _ := st.GetAccount(ctx, acc.ID)
+	accReload.GPUEntitlements = nil
+	_ = st.SaveAccount(ctx, accReload)
+
+	if _, err := eng.CreateSession(ctx, models.SessionAllocRequest{
+		Name:            "nbh-fresh-b",
+		Accelerator:     models.AcceleratorA100,
+		HighMem:         true,
+		MaxSlowAttempts: 1,
+	}); err == nil {
+		t.Fatal("expected attempt B to fail with 503")
+	}
+	mu.Lock()
+	nbh2 := nbhsSeen[1]
+	nbh3 := nbhsSeen[2]
+	mu.Unlock()
+	if nbh2 == firstNBH || nbh3 == nbh2 || nbh3 == firstNBH {
+		t.Fatalf("expected fresh nbh after unrecovered 503 (never reusing poisoned nbh), got nbh1=%q nbh2=%q nbh3=%q", firstNBH, nbh2, nbh3)
+	}
+}
+
+func TestSyncAccountAssignmentsExternalKeepaliveAndManagedTakeover(t *testing.T) {
+	ctx := context.Background()
+	st := newWarmPoolTestStore()
+
+	var (
+		mu             sync.Mutex
+		keepalivePaths []string
+		wsExecCount    atomic.Int32
+	)
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/tun/m/assignments":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(")]}'\n" + fmt.Sprintf(
+				`{"assignments":[{"accelerator":"A100","endpoint":"gpu-a100-hm-browser-1","variant":1,"machineShape":1,"runtimeProxyInfo":{"token":"tok_ext","tokenExpiresInSeconds":3600,"url":%q}}]}`,
+				srv.URL,
+			)))
+		case strings.Contains(r.URL.Path, "/keep-alive"):
+			mu.Lock()
+			keepalivePaths = append(keepalivePaths, r.URL.Path)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		case r.URL.Path == "/api/sessions":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id":"js_ext","name":"Untitled0.ipynb","kernel":{"id":"kern_ext","execution_state":"idle"}}]`))
+		case strings.HasSuffix(r.URL.Path, "/channels"):
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			for {
+				var msg jupyterWireMsg
+				if err := conn.ReadJSON(&msg); err != nil {
+					return
+				}
+				switch msg.Header["msg_type"] {
+				case "kernel_info_request":
+					_ = conn.WriteJSON(jupyterWireMsg{
+						Channel:      "shell",
+						Header:       map[string]any{"msg_type": "kernel_info_reply"},
+						ParentHeader: msg.Header,
+						Content:      map[string]any{"status": "ok"},
+					})
+				case "execute_request":
+					wsExecCount.Add(1)
+					_ = conn.WriteJSON(jupyterWireMsg{
+						Channel:      "iopub",
+						Header:       map[string]any{"msg_type": "status"},
+						ParentHeader: msg.Header,
+						Content:      map[string]any{"execution_state": "idle"},
+					})
+					_ = conn.WriteJSON(jupyterWireMsg{
+						Channel:      "shell",
+						Header:       map[string]any{"msg_type": "execute_reply"},
+						ParentHeader: msg.Header,
+						Content:      map[string]any{"status": "ok", "execution_count": 0},
+					})
+				}
+			}
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer func() {
+		srv.CloseClientConnections()
+		srv.Close()
+	}()
+
+	ownerAcc := &models.Account{
+		ID:               "acc_ext_owner",
+		Email:            "owner-browser@example.com",
+		Provider:         models.ProviderColab,
+		SubscriptionTier: models.TierAIUltra,
+		Enabled:          true,
+		Health:           models.HealthHealthy,
+	}
+	contribAcc := &models.Account{
+		ID:               "acc_ext_contrib",
+		Email:            "contrib-browser@example.com",
+		Provider:         models.ProviderColab,
+		SubscriptionTier: models.TierProPlus,
+		Enabled:          true,
+		IsContributor:    true,
+		Health:           models.HealthHealthy,
+	}
+	_ = st.SaveAccount(ctx, ownerAcc)
+	_ = st.SaveAccount(ctx, contribAcc)
+
+	eng := NewConcreteEngine(st, newMockColabPool(ownerAcc, contribAcc), newMockWarmPoolRouter(models.DefaultRouterPolicy(), ownerAcc, contribAcc), &testHub{}, Options{
+		DisableBackgroundLoops:  true,
+		TunnelBaseURL:           srv.URL,
+		KernelKeepaliveInterval: 1 * time.Millisecond,
+	})
+	t.Cleanup(func() { _ = eng.Close() })
+
+	// 1. Targeted SyncAccountAssignments immediately adopts the browser A100 on ownerAcc!
+	adoptedCnt, err := eng.SyncAccountAssignments(ctx, ownerAcc.ID)
+	if err != nil || adoptedCnt != 1 {
+		t.Fatalf("expected SyncAccountAssignments to adopt 1 browser A100 immediately, got cnt=%d err=%v", adoptedCnt, err)
+	}
+	allSess, _ := st.ListSessions(ctx)
+	if len(allSess) != 1 || !allSess[0].AdoptedExternal || allSess[0].Endpoint != "gpu-a100-hm-browser-1" {
+		t.Fatalf("unexpected adopted session: %+v", allSess)
+	}
+	extSess := allSess[0]
+
+	// Seed a contributor external session to prove contributor external VMs are NEVER touched by keepalive or takeover.
+	contribSess := &models.RuntimeSession{
+		ID:              "sess_contrib_ext",
+		Name:            "contrib-browser-a100",
+		AccountID:       contribAcc.ID,
+		AccountEmail:    contribAcc.Email,
+		Provider:        models.ProviderColab,
+		Accelerator:     models.AcceleratorA100,
+		Endpoint:        "gpu-a100-contrib-ep",
+		Status:          models.SessionIdle,
+		AdoptedExternal: true,
+		CreatedAt:       time.Now().UTC().Add(-10 * time.Minute),
+		UpdatedAt:       time.Now().UTC().Add(-10 * time.Minute),
+	}
+	_ = st.SaveSession(ctx, contribSess)
+
+	// 2. Owner AdoptedExternal gets /keep-alive/ + silent kernel keepalive when leased; contributor does NOT!
+	leaseExp := time.Now().UTC().Add(30 * time.Minute)
+	oldKA := time.Now().UTC().Add(-10 * time.Minute)
+	_, _ = eng.mutateSessionState(ctx, extSess, false, func(cur *models.RuntimeSession) bool {
+		cur.LeaseID = "lease_agent_browser"
+		cur.LeaseHolder = "agent-worker-1"
+		cur.LeaseExpiresAt = &leaseExp
+		cur.LastKeepaliveAt = &oldKA
+		cur.CreatedAt = oldKA
+		return true
+	})
+
+	eng.SweepKeepaliveAndZombiesOnce(ctx, true)
+
+	mu.Lock()
+	gotKA := append([]string(nil), keepalivePaths...)
+	mu.Unlock()
+	if len(gotKA) != 1 || !strings.Contains(gotKA[0], "gpu-a100-hm-browser-1") {
+		t.Fatalf("expected /keep-alive/ ONLY for owner AdoptedExternal (not contributor), got %v", gotKA)
+	}
+	if wsExecCount.Load() < 1 {
+		t.Fatalf("expected silent kernel keepalive on leased owner AdoptedExternal session, got execs=%d", wsExecCount.Load())
+	}
+	refreshedExt, _ := st.GetSession(ctx, extSess.ID)
+	if refreshedExt.Status != models.SessionIdle || refreshedExt.LastKeepaliveAt == nil || !refreshedExt.LastKeepaliveAt.After(oldKA) {
+		t.Fatalf("expected owner external session alive with refreshed LastKeepaliveAt, got %+v", refreshedExt)
+	}
+
+	// 3. Managed takeover on leased owner external session preserves lease & flips AdoptedExternal=false.
+	takenLeased, err := eng.AdoptExternalSessionToManaged(ctx, extSess.ID, 60)
+	if err != nil {
+		t.Fatalf("AdoptExternalSessionToManaged (leased) failed: %v", err)
+	}
+	if takenLeased.AdoptedExternal || takenLeased.LeaseHolder != "agent-worker-1" || takenLeased.WarmPoolHeld {
+		t.Fatalf("expected leased takeover to flip AdoptedExternal=false while preserving active lease, got %+v", takenLeased)
+	}
+
+	// 4. Managed takeover on idle unleased scarce browser A100 activates Warm Pool & allows +30m extend!
+	idleExt := &models.RuntimeSession{
+		ID:              "sess_idle_browser_a100",
+		Name:            "colab-a100-idle-browser",
+		AccountID:       ownerAcc.ID,
+		AccountEmail:    ownerAcc.Email,
+		Provider:        models.ProviderColab,
+		Accelerator:     models.AcceleratorA100,
+		Endpoint:        "gpu-a100-hm-browser-2",
+		Status:          models.SessionIdle,
+		AdoptedExternal: true,
+		CreatedAt:       time.Now().UTC().Add(-5 * time.Minute),
+		UpdatedAt:       time.Now().UTC().Add(-5 * time.Minute),
+	}
+	_ = st.SaveSession(ctx, idleExt)
+	takenWarm, err := eng.AdoptExternalSessionToManaged(ctx, idleExt.ID, 60)
+	if err != nil {
+		t.Fatalf("AdoptExternalSessionToManaged (idle warm) failed: %v", err)
+	}
+	if takenWarm.AdoptedExternal || !takenWarm.WarmPoolHeld || takenWarm.WarmPoolUntil == nil {
+		t.Fatalf("expected idle browser A100 takeover to enter Warm Pool, got %+v", takenWarm)
+	}
+	if extWarm, eErr := eng.ExtendWarmPoolTTL(ctx, takenWarm.ID, 30*time.Minute); eErr != nil || extWarm.WarmPoolUntil == nil || !extWarm.WarmPoolUntil.After(*takenWarm.WarmPoolUntil) {
+		t.Fatalf("expected taken-over browser A100 to support +30m Warm Pool extension, got sess=%+v err=%v", extWarm, eErr)
+	}
+
+	// 5. Contributor external session MUST be rejected from managed takeover.
+	if _, err := eng.AdoptExternalSessionToManaged(ctx, contribSess.ID, 60); !errors.Is(err, ErrWarmPoolIneligible) {
+		t.Fatalf("expected ErrWarmPoolIneligible for contributor external session takeover, got %v", err)
+	}
+}
+
+func TestEnableLargeVRAMFallbackTicketsAndCrossTierA100DualPool(t *testing.T) {
+	ctx := context.Background()
+	st := newWarmPoolTestStore()
+	eng := NewConcreteEngine(st, nil, nil, nil, Options{DisableBackgroundLoops: true})
+	defer func() { _ = eng.Close() }()
+
+	// Seed 6 tickets:
+	//  - G4 strict (unlockable)
+	//  - H100 strict (unlockable)
+	//  - A100 80GB strict (unlockable, MinVRAMGB 80 -> 40)
+	//  - A100 already flexible >=40GB (already unlocked -> skipped)
+	//  - L4 strict (non-flagship -> skipped)
+	//  - SSH G4 strict (non-Colab -> skipped)
+	q := eng.ensureGrabQueue()
+	now := time.Now().UTC()
+	seed := func(id string, req models.GPUGrabRequest, apiKeyID string) {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		tk := &models.GPUGrabTicket{
+			ID:           id,
+			Name:         req.Name,
+			Accelerator:  req.Accelerator,
+			HighMem:      req.HighMem,
+			MinVRAMGB:    req.MinVRAMGB,
+			Provider:     req.Provider,
+			StrictGPU:    req.StrictGPU,
+			AutoFallback: req.AutoFallback,
+			Priority:     req.Priority,
+			LeaseHolder:  req.LeaseHolder,
+			APIKeyID:     apiKeyID,
+			Status:       models.GrabTicketQueued,
+			CreatedAt:    now,
+			UpdatedAt:    now,
+			ExpiresAt:    now.Add(60 * time.Minute),
+		}
+		q.tickets[id] = &grabTicketEntry{
+			ticket:      tk,
+			req:         req,
+			fingerprint: computeGrabRequestFingerprint(req),
+			notifyCh:    make(chan struct{}),
+		}
+		q.order = append(q.order, id)
+	}
+
+	seed("grab_g4_strict", models.GPUGrabRequest{
+		Name: "r91-g4", Accelerator: models.AcceleratorG4, HighMem: true, StrictGPU: true, AutoFallback: false,
+		Priority: "high", LeaseHolder: "agent-g4",
+	}, "key_a")
+	seed("grab_h100_strict", models.GPUGrabRequest{
+		Name: "r91-h100", Accelerator: models.AcceleratorH100, HighMem: true, StrictGPU: true, AutoFallback: false,
+		Priority: "high", LeaseHolder: "agent-h100",
+	}, "key_a")
+	seed("grab_a100_80g", models.GPUGrabRequest{
+		Name: "r91-a100-80g", Accelerator: models.AcceleratorA100, HighMem: true, MinVRAMGB: 80, StrictGPU: false, AutoFallback: true,
+		Priority: "high", LeaseHolder: "agent-a100",
+	}, "key_b")
+	seed("grab_a100_flex", models.GPUGrabRequest{
+		Name: "flex-a100", Accelerator: models.AcceleratorA100, HighMem: true, MinVRAMGB: 40, StrictGPU: false, AutoFallback: true,
+	}, "key_a")
+	seed("grab_l4_strict", models.GPUGrabRequest{
+		Name: "strict-l4", Accelerator: models.AcceleratorL4, StrictGPU: true, AutoFallback: false,
+	}, "key_a")
+	seed("grab_ssh_g4", models.GPUGrabRequest{
+		Name: "ssh-g4", Accelerator: models.AcceleratorG4, Provider: models.ProviderSSH, StrictGPU: true, AutoFallback: false,
+	}, "key_a")
+
+	// 1. Tenant isolation check on single-ticket unlock.
+	if _, err := eng.EnableLargeVRAMFallbackTicket(ctx, "grab_a100_80g", "key_a"); !errors.Is(err, ErrGrabTicketForbidden) {
+		t.Fatalf("expected ErrGrabTicketForbidden for cross-tenant unlock, got %v", err)
+	}
+	if _, err := eng.EnableLargeVRAMFallbackTicket(ctx, "grab_missing", ""); !errors.Is(err, ErrGrabTicketNotFound) {
+		t.Fatalf("expected ErrGrabTicketNotFound for missing ticket, got %v", err)
+	}
+
+	// 2. Single-ticket unlock on G4 converts in-place while preserving ID, Priority, LeaseHolder and anchoring MinVRAMGB=40.
+	g4Unlocked, err := eng.EnableLargeVRAMFallbackTicket(ctx, "grab_g4_strict", "key_a")
+	if err != nil {
+		t.Fatalf("EnableLargeVRAMFallbackTicket(grab_g4_strict) failed: %v", err)
+	}
+	if g4Unlocked.ID != "grab_g4_strict" || g4Unlocked.StrictGPU || !g4Unlocked.AutoFallback ||
+		g4Unlocked.MinVRAMGB != 40 || g4Unlocked.Priority != "high" || g4Unlocked.LeaseHolder != "agent-g4" {
+		t.Fatalf("unexpected unlocked G4 ticket state: %+v", g4Unlocked)
+	}
+
+	// 3. Admin bulk unlock converts remaining locked flagship Colab tickets (H100 + A100-80GB) while leaving L4, SSH, and already-flex A100 untouched.
+	unlockedList, cnt := eng.EnableLargeVRAMFallbackAllTickets(ctx, "")
+	if cnt != 2 || len(unlockedList) != 2 {
+		t.Fatalf("expected exactly 2 remaining locked flagship tickets unlocked (H100 + A100-80GB), got cnt=%d list=%+v", cnt, unlockedList)
+	}
+	unlockedIDs := map[string]*models.GPUGrabTicket{}
+	for _, tk := range unlockedList {
+		unlockedIDs[tk.ID] = tk
+		if tk.StrictGPU || !tk.AutoFallback || tk.MinVRAMGB != 40 {
+			t.Fatalf("expected unlocked ticket %s to have StrictGPU=false AutoFallback=true MinVRAMGB=40, got %+v", tk.ID, tk)
+		}
+	}
+	if unlockedIDs["grab_h100_strict"] == nil || unlockedIDs["grab_a100_80g"] == nil {
+		t.Fatalf("expected grab_h100_strict and grab_a100_80g unlocked, got %v", unlockedIDs)
+	}
+
+	q.mu.Lock()
+	l4StillStrict := q.tickets["grab_l4_strict"].req.StrictGPU
+	sshStillStrict := q.tickets["grab_ssh_g4"].req.StrictGPU
+	q.mu.Unlock()
+	if !l4StillStrict || !sshStillStrict {
+		t.Fatalf("expected L4 and SSH tickets to stay strictly locked, got l4=%v ssh=%v", l4StillStrict, sshStillStrict)
+	}
+
+	// 4. Cross-tier A100 dual-pool probing: G4/H100 auto-fallback starts on the browser-like
+	//    A100 High-RAM 80GB pool (HighMem=true), then alternates to A100 40GB STANDARD after
+	//    503/timeout when MinVRAMGB<=40, while MinVRAMGB>40 and strict tickets stay pinned to 80GB.
+	g4FlexReq := models.GPUGrabRequest{Accelerator: models.AcceleratorG4, HighMem: true, AutoFallback: true, StrictGPU: false, MinVRAMGB: 40}
+	if hm, sw := effectiveGrabProbeHighMem(g4FlexReq, 1, "HTTP 503"); !hm || sw {
+		t.Fatalf("expected attempt #1 of flexible G4 to start with HighMem=true switched=false, got hm=%v sw=%v", hm, sw)
+	}
+	if hm, sw := effectiveGrabProbeHighMem(g4FlexReq, 2, "A100 probe timed out after 35s"); hm || !sw {
+		t.Fatalf("expected attempt #2 of flexible G4 after timeout to alternate to A100 40GB STANDARD (hm=false sw=true), got hm=%v sw=%v", hm, sw)
+	}
+	if hm, sw := effectiveGrabProbeHighMem(g4FlexReq, 3, "colab backend HTTP 503"); !hm || sw {
+		t.Fatalf("expected odd attempt #3 of flexible G4 to alternate back to A100 80GB HIGH_RAM (hm=true sw=false), got hm=%v sw=%v", hm, sw)
+	}
+	g4FlexStdReq := models.GPUGrabRequest{Accelerator: models.AcceleratorG4, HighMem: false, AutoFallback: true, StrictGPU: false, MinVRAMGB: 40}
+	if hm, sw := effectiveGrabProbeHighMem(g4FlexStdReq, 2, "colab backend HTTP 503"); !hm || !sw {
+		t.Fatalf("expected attempt #2 of HighMem=false flexible G4 after 503 to alternate UP to A100 80GB HIGH_RAM, got hm=%v sw=%v", hm, sw)
+	}
+	h100FlexReq := models.GPUGrabRequest{Accelerator: models.AcceleratorH100, HighMem: true, AutoFallback: true, StrictGPU: false, MinVRAMGB: 40}
+	if hm, sw := effectiveGrabProbeHighMem(h100FlexReq, 2, "colab backend HTTP 503"); hm || !sw {
+		t.Fatalf("expected attempt #2 of flexible H100 after 503 to alternate to A100 40GB STANDARD (hm=false sw=true), got hm=%v sw=%v", hm, sw)
+	}
+	g4StrictReq := models.GPUGrabRequest{Accelerator: models.AcceleratorG4, HighMem: true, StrictGPU: true}
+	if hm, sw := effectiveGrabProbeHighMem(g4StrictReq, 2, "colab backend HTTP 503"); !hm || sw {
+		t.Fatalf("expected strict G4 NOT to alternate HighMem, got hm=%v sw=%v", hm, sw)
+	}
+	h100Strict80Req := models.GPUGrabRequest{Accelerator: models.AcceleratorH100, HighMem: true, AutoFallback: true, StrictGPU: false, MinVRAMGB: 80}
+	if hm, sw := effectiveGrabProbeHighMem(h100Strict80Req, 2, "colab backend HTTP 503"); !hm || sw {
+		t.Fatalf("expected H100 MinVRAMGB=80 NOT to drop HighMem, got hm=%v sw=%v", hm, sw)
+	}
+	a10080Req := models.GPUGrabRequest{Accelerator: models.AcceleratorA100, HighMem: true, AutoFallback: true, MinVRAMGB: 80}
+	if hm, sw := effectiveGrabProbeHighMem(a10080Req, 2, "colab backend HTTP 503"); !hm || sw {
+		t.Fatalf("expected A100 MinVRAMGB=80 NOT to drop HighMem, got hm=%v sw=%v", hm, sw)
+	}
+}
+
+func TestUnlockedG4H100FallbackActuallyProbesA100PastPrimaryCooldownAnd503(t *testing.T) {
+	ctx := context.Background()
+	st := newWarmPoolTestStore()
+	now := time.Now().UTC()
+	coolUntil := now.Add(45 * time.Second)
+
+	// Account 1: H100 INELIGIBLE, G4 COOLDOWN, A100 AVAILABLE (exact jansonzoharneja production state!)
+	acc1 := &models.Account{
+		ID: "acc_fb_1", Email: "fb1@example.com", Provider: models.ProviderColab,
+		SubscriptionTier: models.TierAIUltra, Enabled: true, Health: models.HealthHealthy,
+		PaidCUBalance: 1000, SchedulableCU: 1000, MaxConcurrentVMs: 5,
+		GPUEntitlements: map[models.AcceleratorType]models.GPUEntitlement{
+			models.AcceleratorH100: {Accelerator: models.AcceleratorH100, Status: models.EntitlementIneligible},
+			models.AcceleratorG4:   {Accelerator: models.AcceleratorG4, Status: models.EntitlementCooldown, CooldownUntil: &coolUntil},
+			models.AcceleratorA100: {Accelerator: models.AcceleratorA100, Status: models.EntitlementAvailable},
+		},
+	}
+	// Account 2: G4 & H100 AVAILABLE (but backend returns 503 for G4, 200 for A100!).
+	acc2 := &models.Account{
+		ID: "acc_fb_2", Email: "fb2@example.com", Provider: models.ProviderColab,
+		SubscriptionTier: models.TierAIUltra, Enabled: true, Health: models.HealthHealthy,
+		PaidCUBalance: 1500, SchedulableCU: 1500, MaxConcurrentVMs: 5,
+		GPUEntitlements: map[models.AcceleratorType]models.GPUEntitlement{
+			models.AcceleratorH100: {Accelerator: models.AcceleratorH100, Status: models.EntitlementCooldown, CooldownUntil: &coolUntil},
+			models.AcceleratorG4:   {Accelerator: models.AcceleratorG4, Status: models.EntitlementAvailable},
+			models.AcceleratorA100: {Accelerator: models.AcceleratorA100, Status: models.EntitlementAvailable},
+		},
+	}
+	_ = st.SaveAccount(ctx, acc1)
+	_ = st.SaveAccount(ctx, acc2)
+
+	var g4PostHits, a100PostHits atomic.Int32
+	var capMu sync.Mutex
+	var assignNBHs []string
+	var a100Shape string
+	var a100Agent, a100UA, a100ContentType, a100Origin, a100Referer string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/tun/m/assign" && r.Method == http.MethodGet:
+			capMu.Lock()
+			assignNBHs = append(assignNBHs, r.URL.Query().Get("nbh"))
+			capMu.Unlock()
+			_, _ = w.Write([]byte(models.ColabXSSIPrefix + `{"token":"xsrf_fb"}`))
+		case r.URL.Path == "/tun/m/assign" && r.Method == http.MethodPost:
+			accParam := r.URL.Query().Get("accelerator")
+			capMu.Lock()
+			assignNBHs = append(assignNBHs, r.URL.Query().Get("nbh"))
+			if accParam == "A100" {
+				a100Shape = r.URL.Query().Get("shape")
+				a100Agent = r.Header.Get("X-Colab-Client-Agent")
+				a100UA = r.Header.Get("User-Agent")
+				a100ContentType = r.Header.Get("Content-Type")
+				a100Origin = r.Header.Get("Origin")
+				a100Referer = r.Header.Get("Referer")
+			}
+			capMu.Unlock()
+			if accParam == "G4" || accParam == "H100" {
+				g4PostHits.Add(1)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte("Error 503 (Service Unavailable)!!1"))
+				return
+			}
+			a100PostHits.Add(1)
+			_, _ = w.Write([]byte(models.ColabXSSIPrefix + fmt.Sprintf(
+				`{"endpoint":"gpu-a100-fb-win","accelerator":"A100","machineShape":1,"runtimeProxyInfo":{"url":"http://%s","token":"tok_fb","tokenExpiresInSeconds":3600}}`,
+				r.Host,
+			)))
+		case strings.HasPrefix(r.URL.Path, "/api/kernels") && r.Method == http.MethodPost:
+			_, _ = w.Write([]byte(`{"id":"kern-fb-1","name":"python3","execution_state":"idle"}`))
+		case strings.HasPrefix(r.URL.Path, "/api/sessions") && r.Method == http.MethodPost:
+			_, _ = w.Write([]byte(`{"id":"jsess-fb-1","kernel":{"id":"kern-fb-1"}}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer func() {
+		srv.CloseClientConnections()
+		srv.Close()
+	}()
+
+	pol := models.RouterPolicy{
+		AutoFallbackEnabled:    true,
+		FallbackChain:          []models.AcceleratorType{models.AcceleratorA100, models.AcceleratorG4, models.AcceleratorH100},
+		LargeVRAMFallbackChain: []models.AcceleratorType{models.AcceleratorA100, models.AcceleratorG4, models.AcceleratorH100},
+	}
+	// Use real router logic (simplified mock that respects policy & cooldowns via FallbackCandidatesFrom)
+	rtr := &fallbackAwareMockRouter{st: st, pol: pol}
+
+	eng := NewConcreteEngine(st, nil, rtr, nil, Options{
+		TunnelBaseURL:          srv.URL,
+		PostAssignWarmup:       1 * time.Millisecond,
+		DisableBackgroundLoops: true,
+	})
+	defer func() { _ = eng.Close() }()
+	q := eng.ensureGrabQueue()
+
+	// 1. Unlocked H100 fallback ticket MUST see BOTH acc1 (H100 INELIGIBLE!) and acc2 (H100 COOLDOWN) as ready via A100!
+	h100FlexReq := models.GPUGrabRequest{
+		Accelerator: models.AcceleratorH100, AutoFallback: true, StrictGPU: false, MinVRAMGB: 40,
+	}
+	availH100 := eng.inspectGrabPoolAvailabilityDetail(ctx, q, h100FlexReq, now)
+	if !availH100.hasReady {
+		t.Fatalf("expected unlocked H100->A100 ticket to see ready A100 accounts despite H100 ineligible/cooldown, got %+v", availH100)
+	}
+	candsH100, _, _ := eng.planSlidingGrabSweep(ctx, q, h100FlexReq, now, 1)
+	if len(candsH100) != 2 {
+		t.Fatalf("expected sliding sweep for unlocked H100->A100 to include both acc1 & acc2, got %v", candsH100)
+	}
+	// Strict H100 ticket MUST remain blocked (hasReady=false, waiting on H100 cooldown).
+	h100StrictReq := models.GPUGrabRequest{
+		Accelerator: models.AcceleratorH100, AutoFallback: false, StrictGPU: true,
+	}
+	availStrict := eng.inspectGrabPoolAvailabilityDetail(ctx, q, h100StrictReq, now)
+	if availStrict.hasReady || availStrict.earliestCooldown <= 0 {
+		t.Fatalf("expected strict H100 ticket to stay blocked on H100 cooldown, got %+v", availStrict)
+	}
+
+	// 2. Idle 0-VM accounts MUST sort strictly ahead of already-busy / recently-412 MAX_CONCURRENCY
+	//    accounts in planSlidingGrabSweep (even when the 412 account has higher CU and neverCool=true!).
+	expired412 := now.Add(-5 * time.Second)
+	accBusy412 := &models.Account{
+		ID: "acc_fb_busy412", Email: "busy412@example.com", Provider: models.ProviderColab,
+		SubscriptionTier: models.TierAIUltra, Enabled: true, Health: models.HealthMaxConcurrency,
+		HealthReason: "HTTP 412 TooManyAssignments", CooldownUntil: &expired412,
+		ActiveAssignments: 1, PaidCUBalance: 9999, SchedulableCU: 9999, MaxConcurrentVMs: 5,
+		GPUEntitlements: map[models.AcceleratorType]models.GPUEntitlement{
+			models.AcceleratorA100: {Accelerator: models.AcceleratorA100, Status: models.EntitlementAvailable},
+			models.AcceleratorG4:   {Accelerator: models.AcceleratorG4, Status: models.EntitlementAvailable},
+		},
+	}
+	_ = st.SaveAccount(ctx, accBusy412)
+	for att := 1; att <= 3; att++ {
+		candsOrdered, _, _ := eng.planSlidingGrabSweep(ctx, q, h100FlexReq, now, att)
+		if len(candsOrdered) != 3 || candsOrdered[2] != "acc_fb_busy412" {
+			t.Fatalf("attempt #%d: expected busy/412 account strictly at tail behind 0-VM idle accounts, got %v", att, candsOrdered)
+		}
+	}
+
+	// 3. End-to-end: browser-like G4 -> A100 80GB fallback probes G4 (503), then IMMEDIATELY
+	//    probes A100 High-RAM (shape=hm) in the same account turn and wins A100!
+	q.mu.Lock()
+	q.tickets["grab_g4_fb_win"] = &grabTicketEntry{
+		ticket: &models.GPUGrabTicket{
+			ID: "grab_g4_fb_win", Name: "g4-fb-e2e", Accelerator: models.AcceleratorG4,
+			HighMem: true, AutoFallback: true, StrictGPU: false, MinVRAMGB: 40,
+			Status: models.GrabTicketProbing, MaxWaitMin: 30, CreatedAt: now, UpdatedAt: now, ExpiresAt: now.Add(30 * time.Minute),
+		},
+		req: models.GPUGrabRequest{
+			Name: "g4-fb-e2e", Accelerator: models.AcceleratorG4, AccountSelector: "id:acc_fb_2",
+			HighMem: true, AutoFallback: true, StrictGPU: false, MinVRAMGB: 40, MaxWaitMin: 30,
+		},
+		attemptGen: 1,
+		notifyCh:   make(chan struct{}),
+	}
+	q.order = append(q.order, "grab_g4_fb_win")
+	q.mu.Unlock()
+
+	eng.processGrabTicketOnce(ctx, q, "grab_g4_fb_win")
+
+	q.mu.Lock()
+	gotTk := *q.tickets["grab_g4_fb_win"].ticket
+	q.mu.Unlock()
+	if g4PostHits.Load() != 1 || a100PostHits.Load() != 1 {
+		t.Fatalf("expected same-turn browser fallback to probe G4 then A100 exactly once each, got g4=%d a100=%d", g4PostHits.Load(), a100PostHits.Load())
+	}
+	if gotTk.Status != models.GrabTicketReady || gotTk.AssignedGPU != models.AcceleratorA100 {
+		t.Fatalf("expected unlocked G4 ticket to fall back and win A100 in one turn, got status=%s assigned=%s err=%q",
+			gotTk.Status, gotTk.AssignedGPU, gotTk.LastError)
+	}
+	capMu.Lock()
+	nbhsCopy := append([]string(nil), assignNBHs...)
+	shapeCopy, agentCopy, uaCopy, ctCopy, originCopy, refererCopy := a100Shape, a100Agent, a100UA, a100ContentType, a100Origin, a100Referer
+	capMu.Unlock()
+	if len(nbhsCopy) < 4 {
+		t.Fatalf("expected G4 GET/POST + A100 GET/POST to all be captured, got nbhs=%v", nbhsCopy)
+	}
+	for _, nbh := range nbhsCopy {
+		if nbh == "" || nbh != nbhsCopy[0] {
+			t.Fatalf("expected G4->A100 fallback to reuse the exact same stable nbh, got %v", nbhsCopy)
+		}
+	}
+	if shapeCopy != "hm" {
+		t.Fatalf("expected A100 fallback to request shape=hm (A100 80GB High-RAM), got %q", shapeCopy)
+	}
+	if agentCopy != "colab-cli" || !strings.Contains(uaCopy, "colab-cli") || ctCopy != "" {
+		t.Fatalf("expected clean official colab-cli OAuth headers (colab-cli agent, colab-cli UA, no spoofed Content-Type), got agent=%q ua=%q ct=%q", agentCopy, uaCopy, ctCopy)
+	}
+	if originCopy != "" || refererCopy != "" {
+		t.Fatalf("expected OAuth colab-cli requests to omit spoofed browser Origin/Referer headers, got origin=%q referer=%q", originCopy, refererCopy)
+	}
+}
+
+type fallbackAwareMockRouter struct {
+	models.RouterService
+	st  models.Store
+	pol models.RouterPolicy
+}
+
+func (m *fallbackAwareMockRouter) GetPolicy(context.Context) (*models.RouterPolicy, error) {
+	cp := m.pol
+	return &cp, nil
+}
+
+func (m *fallbackAwareMockRouter) SelectAccountAndTier(ctx context.Context, req models.SessionAllocRequest) (*models.Account, models.AcceleratorType, error) {
+	accs, _ := m.st.ListAccounts(ctx)
+	tiers := []models.AcceleratorType{req.Accelerator}
+	if req.AutoFallback {
+		chain := m.pol.FallbackChain
+		if req.RequireLargeVRAM {
+			chain = m.pol.LargeVRAMFallbackChain
+		}
+		tiers = models.FallbackCandidatesFrom(req.Accelerator, true, chain)
+	}
+	excl := map[string]bool{}
+	for _, p := range req.ExcludedAccountTiers {
+		excl[p] = true
+	}
+	now := time.Now().UTC()
+	for _, tier := range tiers {
+		for _, a := range accs {
+			if a == nil || !a.Enabled {
+				continue
+			}
+			if req.AccountSelector != "" && !accountMatchesGrabSelector(a, req.AccountSelector) {
+				continue
+			}
+			if excl[a.ID+":"+string(tier)] {
+				continue
+			}
+			if ent, ok := a.GPUEntitlements[tier]; ok {
+				if ent.Status == models.EntitlementIneligible {
+					continue
+				}
+				if ent.Status == models.EntitlementCooldown && ent.CooldownUntil != nil && ent.CooldownUntil.After(now) {
+					continue
+				}
+			}
+			return a, tier, nil
+		}
+	}
+	return nil, "", errors.New("no eligible pooled account")
+}

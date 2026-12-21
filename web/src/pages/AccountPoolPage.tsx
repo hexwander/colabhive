@@ -24,6 +24,7 @@ import {
   Loader2,
   Lock,
   MemoryStick,
+  Monitor,
   PauseCircle,
   Plus,
   RefreshCw,
@@ -45,6 +46,8 @@ import type {
   AcceleratorType,
   Account,
   AccountVerifyResult,
+  BrowserBridgeConnection,
+  BrowserBridgeStatus,
   ContributorGuardrails,
   DiscoveredLocalCredential,
   GPUEntitlementStatus,
@@ -121,6 +124,7 @@ import {
   type QuotaRingTone,
   type SemanticTone,
 } from '../components/ui/primitives';
+import { BrowserBridgePanel } from '../components/bridge/BrowserBridgePanel';
 
 export interface AccountPoolPageProps {
   accounts: Account[];
@@ -556,6 +560,24 @@ export function AccountPoolPage({
   }, [deploymentMode]);
   const isCloudMode = (deploymentMode ?? detectedMode) === 'cloud';
 
+  // Browser Bridge connection status is shared with the account cards so each Colab
+  // account can show whether its real-browser channel is online or offline.
+  const [bridgeStatus, setBridgeStatus] = useState<BrowserBridgeStatus | null>(null);
+  const bridgeConnectionsByAccount = useMemo(() => {
+    const map = new Map<string, BrowserBridgeConnection>();
+    for (const conn of bridgeStatus?.connections || []) {
+      map.set(conn.account_id, conn);
+    }
+    return map;
+  }, [bridgeStatus]);
+  const scrollToBrowserBridge = useCallback(() => {
+    window.dispatchEvent(new CustomEvent('colabhive:open-browser-bridge'));
+    document.getElementById('browser-bridge-panel')?.scrollIntoView({
+      behavior: 'smooth',
+      block: 'start',
+    });
+  }, []);
+
   const [proxies, setProxies] = useState<ProxyConfig[]>(() =>
     propProxies || (isDemoSiteMode() ? DEMO_PROXIES : []),
   );
@@ -986,6 +1008,14 @@ export function AccountPoolPage({
         }
       />
 
+      {/* Real-Browser Grab Channel (Browser Bridge) onboarding & status */}
+      <BrowserBridgePanel
+        accounts={accounts}
+        isCloudMode={isCloudMode}
+        onAddColab={() => setOauthWizardOpen(true)}
+        onStatusChange={setBridgeStatus}
+      />
+
       {/* 3-Way Compute Node Onboarding */}
       <>
           <LayeredCard padding="sm" staggerIndex={0}>
@@ -1182,8 +1212,8 @@ export function AccountPoolPage({
                 )}
                 title={
                   zh
-                    ? '隐藏已取消调度、暂停或状态异常不可调度的账号卡片'
-                    : 'Hide disabled, paused, or non-schedulable account cards'
+                    ? '仅隐藏已关闭调度的停用账号（已开启调度的账号即使状态异常也保持显示）'
+                    : 'Hide disabled accounts only (enabled accounts stay visible even during errors)'
                 }
               >
                 {hideNonScheduling ? (
@@ -1259,11 +1289,11 @@ export function AccountPoolPage({
           ) : hiddenNonSchedulingCount > 0 ? (
             <EmptyState
               icon={<EyeOff />}
-              title={zh ? '当前筛选下没有正在调度的账号' : 'No actively scheduling nodes here'}
+              title={zh ? '当前筛选下没有已开启调度的账号' : 'No enabled scheduling nodes here'}
               description={
                 zh
-                  ? `已隐藏 ${hiddenNonSchedulingCount} 个已取消调度或暂停中的账号，可点击下方按钮展开查看。`
-                  : `${hiddenNonSchedulingCount} paused or non-scheduling account(s) are currently hidden.`
+                  ? `已隐藏 ${hiddenNonSchedulingCount} 个已关闭调度的停用账号，可点击下方按钮展开查看。`
+                  : `${hiddenNonSchedulingCount} disabled account(s) are currently hidden.`
               }
               action={
                 <ActionButton
@@ -1309,6 +1339,7 @@ export function AccountPoolPage({
           ) => {
             const prov = getAccountProvider(acct);
             const isSSH = prov === 'ssh';
+            const bridgeConn = bridgeConnectionsByAccount.get(acct.id);
             const quota = computeQuota(acct);
             const sshSlots = isSSH ? getSSHSlotCounts(acct) : null;
             const sshState = isSSH ? getSSHNodeDisplayState(acct, zh) : null;
@@ -1527,6 +1558,46 @@ export function AccountPoolPage({
                             <SubscriptionTierBadge tier={acct.subscription_tier} />
                           )}
                           <AccountHealthBadge health={acct.health} />
+                          {prov === 'colab' && bridgeStatus?.enabled && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                scrollToBrowserBridge();
+                              }}
+                              className="inline-flex items-center rounded-full bg-transparent border-0 p-0 cursor-pointer"
+                              title={
+                                bridgeConn
+                                  ? zh
+                                    ? '真实浏览器抢卡通道在线，点击查看 Browser Bridge 状态'
+                                    : 'Real-browser grab channel online — click to view Browser Bridge status'
+                                  : zh
+                                    ? '真实浏览器抢卡通道离线（自动回退 OAuth），点击查看连接引导'
+                                    : 'Real-browser channel offline (OAuth fallback) — click for connection guide'
+                              }
+                            >
+                              <StatusPill
+                                tone={
+                                  bridgeConn ? (bridgeConn.busy ? 'amber' : 'emerald') : 'neutral'
+                                }
+                                size="xs"
+                                dot={Boolean(bridgeConn)}
+                                icon={<Monitor />}
+                              >
+                                {bridgeConn
+                                  ? bridgeConn.busy
+                                    ? zh
+                                      ? '浏览器抢卡中'
+                                      : 'Browser busy'
+                                    : zh
+                                      ? '浏览器通道在线'
+                                      : 'Browser online'
+                                  : zh
+                                    ? '浏览器通道离线'
+                                    : 'Browser offline'}
+                              </StatusPill>
+                            </button>
+                          )}
 
                           {/* SSH Multi-GPU / CPU-Only Pill + Auth Mode + CUDA + Low Disk + Rental Expiry */}
                           {isSSH && sshState && (

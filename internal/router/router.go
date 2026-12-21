@@ -448,6 +448,36 @@ func (s *Service) selectAccountAndTierLocked(
 		}
 	}
 
+	// Prioritize eligible accounts that have a live Browser Bridge connector for high-tier
+	// Colab GPUs (G4/H100/A100), since Google's real browser channel succeeds far more often
+	// than legacy OAuth /tun/m/assign.
+	browserConnSet := make(map[string]bool, len(req.BrowserConnectedAccountIDs))
+	for _, id := range req.BrowserConnectedAccountIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			browserConnSet[trimmed] = true
+		}
+	}
+	preferBrowserConnected := func(eligible []*models.Account, tier models.AcceleratorType) []*models.Account {
+		if len(browserConnSet) == 0 || len(eligible) <= 1 {
+			return eligible
+		}
+		switch tier {
+		case models.AcceleratorG4, models.AcceleratorH100, models.AcceleratorA100:
+		default:
+			return eligible
+		}
+		var connected []*models.Account
+		for _, acc := range eligible {
+			if acc != nil && browserConnSet[acc.ID] {
+				connected = append(connected, acc)
+			}
+		}
+		if len(connected) > 0 {
+			return connected
+		}
+		return eligible
+	}
+
 	rejectionReasons := make([]string, 0, 6)
 
 	// Phase 1 (Default Priority = Google Colab: Free T4 & expiring paid CU first = $0 extra cost!).
@@ -500,7 +530,7 @@ func (s *Service) selectAccountAndTierLocked(
 					}
 				}
 
-				chosen := s.pickByStrategyLocked(eligible, tier, effectiveStrategy, now)
+				chosen := s.pickByStrategyLocked(preferBrowserConnected(eligible, tier), tier, effectiveStrategy, now)
 				if chosen != nil {
 					return chosen, tier, makeReservation(chosen), nil
 				}
@@ -601,6 +631,13 @@ func (s *Service) selectFreeFirstAcrossTiersLocked(
 		return eligible
 	}
 
+	browserConnSet := make(map[string]bool, len(req.BrowserConnectedAccountIDs))
+	for _, id := range req.BrowserConnectedAccountIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			browserConnSet[trimmed] = true
+		}
+	}
+
 	pickWithSticky := func(eligible []*models.Account, tier models.AcceleratorType) *models.Account {
 		if len(eligible) == 0 {
 			return nil
@@ -610,6 +647,18 @@ func (s *Service) selectFreeFirstAcrossTiersLocked(
 				if acc.ID == pinnedAccountID {
 					return acc
 				}
+			}
+		}
+		if len(browserConnSet) > 0 && len(eligible) > 1 &&
+			(tier == models.AcceleratorG4 || tier == models.AcceleratorH100 || tier == models.AcceleratorA100) {
+			var connected []*models.Account
+			for _, acc := range eligible {
+				if acc != nil && browserConnSet[acc.ID] {
+					connected = append(connected, acc)
+				}
+			}
+			if len(connected) > 0 {
+				eligible = connected
 			}
 		}
 		return s.pickByStrategyLocked(eligible, tier, models.StrategyFreeFirst, now)

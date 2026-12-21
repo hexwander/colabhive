@@ -81,6 +81,8 @@ export interface ChatCompletionSummary {
   durationMs: number;
   ttftMs?: number;
   protocol?: LLMProtocolKind;
+  stopReason?: string;
+  truncated?: boolean;
   status?: LLMGatewayStatus;
 }
 
@@ -209,6 +211,46 @@ const DEMO_LLM_CATALOG: LLMModelSpec[] = [
     ollama_tag: 'hf.co/culturerevolt/gemma-4-12b-heretic-abliterated-GGUF:Q4_K_M',
     huggingface_repo: 'culturerevolt/gemma-4-12b-heretic-abliterated-GGUF',
     tags: ['免费卡可跑', 'Heretic', '酒馆文笔'],
+  },
+  {
+    id: 'qwen4-35b-a3b-uncensored',
+    display_name: 'Qwen4-35B-A3B Uncensored · Dec 2026 Flagship MoE (Q4_K_M)',
+    display_name_zh: 'Qwen4-35B-A3B Uncensored · 2026.12 最新无审查旗舰 (Q4_K_M)',
+    provider_family: 'Qwen',
+    summary:
+      'Alibaba Qwen4-35B-A3B (3B active MoE, native 1M ctx & vision mmproj) refusal-ablated via OpenUncensored with ggml-org recipe (8M+ HF downloads, 33.5 GB single-file Q4_K_M, verified Ollama direct-pull) — blazing reasoning, coding & unfiltered prose on A100 / 96GB G4.',
+    summary_zh:
+      '阿里最新 Qwen4-35B-A3B（仅激活 3B 参数极速 MoE、原生 1M 上下文 + 多模态视觉）OpenUncensored 正交去审查版（HF 800 万+下载、单文件 33.5 GB Q4_K_M，Ollama 原生直拉校验通过），单张 A100 40G/80G 或 96GB G4 满速畅跑。',
+    parameter_size: '35B-A3B MoE',
+    quantization: 'Q4_K_M',
+    context_length: 131072,
+    min_vram_gb: 36,
+    recommended_gpu: 'A100',
+    free_tier_ready: false,
+    default_engine: 'ollama',
+    ollama_tag: 'hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M',
+    huggingface_repo: 'OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF',
+    tags: ['Qwen4最新', '800万+下载', '多模态·3B极速'],
+  },
+  {
+    id: 'qwen4-35b-a3b-uncensored-q8',
+    display_name: 'Qwen4-35B-A3B Uncensored Q8_0 · Lossless 8-Bit Single-G4 Flagship',
+    display_name_zh: 'Qwen4-35B-A3B Uncensored Q8_0 · 满血无损 8-bit 单卡旗舰',
+    provider_family: 'Qwen',
+    summary:
+      'Near-lossless Q8_0 single-file build of OpenUncensored Qwen4-35B-A3B (55.3 GB + BF16 vision mmproj, verified Ollama direct-pull) — fits 100% in single 96GB Blackwell G4 / 80GB H100 VRAM with massive long-context KV cache headroom.',
+    summary_zh:
+      'OpenUncensored Qwen4-35B-A3B 满血近无损 Q8_0 单文件版（55.3 GB + 原生视觉投影，Ollama 原生直拉校验通过），完整装进单张 96GB G4 / 80GB H100 显存并留出超大长文本 KV 空间，代码、推理与创作零量化折损。',
+    parameter_size: '35B-A3B MoE',
+    quantization: 'Q8_0',
+    context_length: 131072,
+    min_vram_gb: 60,
+    recommended_gpu: 'G4',
+    free_tier_ready: false,
+    default_engine: 'ollama',
+    ollama_tag: 'hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q8_0',
+    huggingface_repo: 'OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF',
+    tags: ['Qwen4满血Q8', '96GB单卡无损', '多模态·1M上下文'],
   },
   {
     id: 'qwen3.8-27b-abliterated',
@@ -360,9 +402,9 @@ const DEMO_APP_TEMPLATES: AppTemplate[] = [
     name: 'Uncensored Open-Weight LLM Deployer (/v1)',
     name_zh: '无审查开源大模型一键部署 (/v1)',
     tagline:
-      '1-click Heretic & Abliterated DeepSeek-V4.1-Flash / GLM-5.3-Flash / Qwen3.8 / Gemma 4 GGUFs with local /v1 API',
+      '1-click Uncensored Qwen4-35B-A3B / DeepSeek-V4.1-Flash / GLM-5.3-Flash / Gemma 4 GGUFs with local /v1 API',
     tagline_zh:
-      '一键部署 DeepSeek-V4.1-Flash / GLM-5.3-Flash / Qwen3.8 / Gemma 4 无审查模型，吐出本机 /v1 接口直连酒馆与 Cherry Studio',
+      '一键部署最新 Qwen4-35B-A3B / DeepSeek-V4.1-Flash / GLM-5.3-Flash / Gemma 4 无审查模型，吐出本机 /v1 接口直连酒馆与 Cherry Studio',
     description:
       'Deploy top-downloaded 2026 community uncensored (Heretic / Abliterated) open-weight LLMs or any custom Hugging Face GGUF onto pooled Colab GPUs with private /v1 endpoints for SillyTavern, Cherry Studio, Open WebUI, and Cursor.',
     description_zh:
@@ -661,8 +703,8 @@ const demoState: DemoV11State = {
     state: 'ready',
     status_step: 'Uncensored GGUF loaded in cloud GPU VRAM · /v1 endpoint ready',
     status_step_zh: '无审查模型已加载至云端显卡 · 本机 /v1 接口随时可连',
-    active_model_id: 'qwen3.8-27b-abliterated',
-    active_model_name: 'Qwen3.8 27B Abliterated · 450万下载社区口碑王',
+    active_model_id: 'qwen4-35b-a3b-uncensored',
+    active_model_name: 'Qwen4-35B-A3B Uncensored · 2026.12 最新无审查旗舰 (Q4_K_M)',
     engine: 'ollama',
     strategy: 'waste-zero',
     session_id: 'sess-colab-l4-01',
@@ -956,14 +998,33 @@ export function resolveLLMModelSpec(modelId: string, extraCatalog?: LLMModelSpec
   if (found) return found;
 
   const lower = cleanId.toLowerCase();
+  const isQwen435B = lower.includes('qwen4') && lower.includes('35b');
+  const isQwen435BHighQuant =
+    isQwen435B && (lower.includes(':q8') || lower.includes(':q6') || lower.includes(':bf16') || lower.includes(':f16'));
   const isHuge = /(?:70b|72b|110b|123b|405b|671b)/i.test(lower);
-  const isMedium = !isHuge && /(?:24b|27b|30b|32b|34b)/i.test(lower);
+  const isMedium = !isHuge && !isQwen435B && /(?:24b|27b|30b|32b|34b|35b)/i.test(lower);
   const paramMatch = cleanId.match(/(\d+(?:\.\d+)?[bB])/);
-  const paramSize = paramMatch ? paramMatch[1].toUpperCase() : isHuge ? '70B' : isMedium ? '32B' : 'GGUF';
+  const paramSize = isQwen435B
+    ? '35B-A3B MoE'
+    : paramMatch
+      ? paramMatch[1].toUpperCase()
+      : isHuge
+        ? '70B'
+        : isMedium
+          ? '32B'
+          : 'GGUF';
 
-  const recommendedGpu: AcceleratorType = isHuge ? 'G4' : isMedium ? 'L4' : 'T4';
-  const freeTierReady = !isHuge && !isMedium;
-  const minVramGb = isHuge ? 48 : isMedium ? 22 : 10;
+  const recommendedGpu: AcceleratorType = isQwen435BHighQuant
+    ? 'G4'
+    : isQwen435B
+      ? 'A100'
+      : isHuge
+        ? 'G4'
+        : isMedium
+          ? 'L4'
+          : 'T4';
+  const freeTierReady = !isHuge && !isMedium && !isQwen435B;
+  const minVramGb = isQwen435BHighQuant ? 60 : isQwen435B ? 36 : isHuge ? 48 : isMedium ? 22 : 10;
 
   const isHf = lower.startsWith('hf.co/');
   const shortRepo = isHf ? cleanId.slice('hf.co/'.length) : cleanId;
@@ -1541,6 +1602,7 @@ export const v11Api = {
         error?: { message?: string } | string;
         choices?: Array<{
           message?: { content?: string; reasoning_content?: string; reasoning?: string };
+          finish_reason?: string | null;
         }>;
         usage?: { completion_tokens?: number };
       } | null;
@@ -1552,6 +1614,8 @@ export const v11Api = {
       }
       const actualModelId =
         typeof json.model === 'string' && json.model.trim() ? json.model.trim() : modelId;
+      const stopReason = json.choices?.[0]?.finish_reason ?? undefined;
+      const truncated = stopReason === 'length' || stopReason === 'max_tokens';
       const reasoning =
         json.choices?.[0]?.message?.reasoning_content ?? json.choices?.[0]?.message?.reasoning;
       const bodyText = json.choices?.[0]?.message?.content ?? '';
@@ -1572,6 +1636,8 @@ export const v11Api = {
         tokensGenerated: estTokens,
         tokensPerSec: tps,
         durationMs,
+        stopReason,
+        truncated,
       };
     }
 
@@ -1589,6 +1655,7 @@ export const v11Api = {
     let chunkCount = 0;
     let reportedCompletionTokens = 0;
     let actualModelId = modelId;
+    let stopReason: string | undefined;
     let sawDone = false;
     let streamFinished = false;
 
@@ -1624,6 +1691,11 @@ export const v11Api = {
 
       if (parsed.type === 'message_stop' || parsed.done === true) {
         sawDone = true;
+      }
+
+      const finReason = parsed.choices?.[0]?.finish_reason;
+      if (typeof finReason === 'string' && finReason.trim()) {
+        stopReason = finReason.trim();
       }
 
       const msgContent =
@@ -1879,6 +1951,8 @@ export const v11Api = {
       tokensGenerated,
       tokensPerSec,
       durationMs,
+      stopReason,
+      truncated: stopReason === 'length' || stopReason === 'max_tokens',
     };
   },
 
@@ -1915,7 +1989,7 @@ export const v11Api = {
         onDelta(piece);
       }
     };
-    const maxTokens = opts?.maxTokens ?? 512;
+    const maxTokens = opts?.maxTokens ?? (opts?.think ? 4096 : 1024);
 
     if (protocol === 'openai') {
       const res = await v11Api.streamChat(
@@ -1978,7 +2052,7 @@ export const v11Api = {
       if (protocol === 'anthropic') {
         bodyObj.thinking = { type: opts.think ? 'enabled' : 'disabled' };
       } else if (protocol === 'responses') {
-        bodyObj.reasoning = { effort: opts.think ? 'medium' : 'none' };
+        bodyObj.reasoning = { effort: opts.think ? 'high' : 'none' };
       }
     }
     const body = JSON.stringify(bodyObj);
@@ -2001,8 +2075,13 @@ export const v11Api = {
       const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
       let text = '';
       let reasoningText = '';
+      let stopReason: string | undefined;
       if (json && protocol === 'responses') {
         text = typeof json.output_text === 'string' ? json.output_text : '';
+        if (json.status === 'incomplete') {
+          const inc = json.incomplete_details as { reason?: string } | undefined;
+          stopReason = inc?.reason || 'max_output_tokens';
+        }
         if (Array.isArray(json.output)) {
           for (const item of json.output as Array<{ type?: string; summary?: Array<{ text?: string }> }>) {
             if (item?.type === 'reasoning' && Array.isArray(item.summary)) {
@@ -2011,6 +2090,9 @@ export const v11Api = {
           }
         }
       } else if (json && Array.isArray(json.content)) {
+        if (typeof json.stop_reason === 'string' && json.stop_reason) {
+          stopReason = json.stop_reason;
+        }
         for (const blk of json.content as Array<{ type?: string; text?: string; thinking?: string }>) {
           if (blk?.type === 'thinking' && blk.thinking) reasoningText += blk.thinking;
           else if (blk?.text) text += blk.text;
@@ -2029,6 +2111,11 @@ export const v11Api = {
         durationMs,
         ttftMs,
         protocol,
+        stopReason,
+        truncated:
+          stopReason === 'max_tokens' ||
+          stopReason === 'max_output_tokens' ||
+          stopReason === 'length',
       };
     }
 
@@ -2041,6 +2128,7 @@ export const v11Api = {
     let fullContent = '';
     let reasoningLen = 0;
     let outputTokens = 0;
+    let stopReason: string | undefined;
     let buf = '';
     let curEvent = '';
 
@@ -2082,9 +2170,16 @@ export const v11Api = {
             } else if (evtType === 'response.output_text.delta' && typeof parsed.delta === 'string') {
               fullContent += parsed.delta;
               emitDelta(parsed.delta);
-            } else if (evtType === 'response.completed') {
-              const respObj = parsed.response as { usage?: { output_tokens?: number } } | undefined;
+            } else if (evtType === 'response.completed' || evtType === 'response.incomplete') {
+              const respObj = parsed.response as {
+                status?: string;
+                incomplete_details?: { reason?: string };
+                usage?: { output_tokens?: number };
+              } | undefined;
               if (respObj?.usage?.output_tokens) outputTokens = respObj.usage.output_tokens;
+              if (evtType === 'response.incomplete' || respObj?.status === 'incomplete') {
+                stopReason = respObj?.incomplete_details?.reason || 'max_output_tokens';
+              }
             }
           } else if (protocol === 'anthropic') {
             if (evtType === 'content_block_delta') {
@@ -2097,6 +2192,10 @@ export const v11Api = {
                 emitDelta(d.text);
               }
             } else if (evtType === 'message_delta') {
+              const d = parsed.delta as { stop_reason?: string } | undefined;
+              if (typeof d?.stop_reason === 'string' && d.stop_reason) {
+                stopReason = d.stop_reason;
+              }
               const u = parsed.usage as { output_tokens?: number } | undefined;
               if (u?.output_tokens) outputTokens = u.output_tokens;
             }
@@ -2123,6 +2222,11 @@ export const v11Api = {
       durationMs,
       ttftMs,
       protocol,
+      stopReason,
+      truncated:
+        stopReason === 'max_tokens' ||
+        stopReason === 'max_output_tokens' ||
+        stopReason === 'length',
     };
   },
 

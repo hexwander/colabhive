@@ -8,6 +8,11 @@ import type {
   AgentClientConfigStatus,
   AgentClientID,
   AgentInjectRequest,
+  BrowserBridgeDesktopStatus,
+  BrowserBridgeExtensionExportResult,
+  BrowserBridgePairingInfo,
+  BrowserBridgePairingRequest,
+  BrowserBridgeStatus,
   CellMutationRequest,
   CreateAPIKeyRequest,
   CredentialBundle,
@@ -386,6 +391,29 @@ export const api = {
         ),
       },
     ),
+  extendSessionWarmPool: (id: string, addMin = 30) =>
+    request<RuntimeSession>(
+      `/api/v1/sessions/${encodeURIComponent(id)}/extend-warm`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          add_min: Number.isFinite(addMin) && addMin > 0 ? Math.round(addMin) : 30,
+        }),
+      },
+    ),
+  adoptSessionToManaged: (id: string, holdWarmMin = 60) =>
+    request<RuntimeSession>(
+      `/api/v1/sessions/${encodeURIComponent(id)}/adopt-managed`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          hold_warm_min:
+            Number.isFinite(holdWarmMin) && holdWarmMin > 0
+              ? Math.round(holdWarmMin)
+              : 0,
+        }),
+      },
+    ),
   unlockSessionLease: (id: string) =>
     request<RuntimeSession>(`/api/v1/sessions/${encodeURIComponent(id)}/unlock`, {
       method: 'POST',
@@ -415,6 +443,16 @@ export const api = {
   unpinAllGrabTickets: () =>
     request<{ tickets: import('../types').GPUGrabTicket[]; unpinned_count: number }>(
       '/api/v1/grab-queue/unpin-all',
+      { method: 'POST' },
+    ),
+  enableGrabTicketFallback: (id: string) =>
+    request<{ ticket: import('../types').GPUGrabTicket }>(
+      `/api/v1/grab-queue/${encodeURIComponent(id)}/enable-fallback`,
+      { method: 'POST' },
+    ),
+  enableAllGrabTicketsFallback: () =>
+    request<{ tickets: import('../types').GPUGrabTicket[]; unlocked_count: number }>(
+      '/api/v1/grab-queue/enable-fallback-all',
       { method: 'POST' },
     ),
   restartKernel: (id: string) =>
@@ -679,6 +717,57 @@ export const api = {
       main_window_visible?: boolean;
       [key: string]: unknown;
     }>('/api/v1/desktop/state'),
+
+  // Browser Bridge (companion extension / desktop CDP browser host)
+  getBrowserBridgeStatus: () => request<BrowserBridgeStatus>('/api/v1/browser-bridge/status'),
+  createBrowserBridgePairing: (payload: BrowserBridgePairingRequest) =>
+    request<BrowserBridgePairingInfo>('/api/v1/browser-bridge/pairing', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  disconnectBrowserBridge: (payload: { connection_id?: string; account_id?: string }) =>
+    request<{ disconnected: boolean; id?: string }>('/api/v1/browser-bridge/disconnect', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getBrowserBridgeDesktopStatus: () =>
+    request<BrowserBridgeDesktopStatus>('/api/v1/browser-bridge/desktop/status'),
+  launchBrowserBridgeDesktop: (payload: { account_id?: string; account_email?: string }) =>
+    request<{ started: boolean; account_id?: string; account_email?: string }>(
+      '/api/v1/browser-bridge/desktop/launch',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  stopBrowserBridgeDesktop: (payload?: { account_id?: string }) =>
+    request<{ stopped: boolean; stopped_count?: number }>('/api/v1/browser-bridge/desktop/stop', {
+      method: 'POST',
+      body: payload ? JSON.stringify(payload) : undefined,
+    }),
+  exportBrowserBridgeExtension: (payload?: { open_folder?: boolean }) =>
+    request<BrowserBridgeExtensionExportResult>('/api/v1/browser-bridge/extension/export', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? { open_folder: true }),
+    }),
+  downloadBrowserBridgeExtensionZip: async (): Promise<void> => {
+    const token = getStoredAdminToken();
+    const headers: Record<string, string> = {};
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    const res = await fetch('/api/v1/browser-bridge/extension/download', { headers });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'colabhive-browser-extension.zip';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+  },
 };
 
 // ============================================================================

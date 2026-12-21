@@ -10,6 +10,7 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeftRight,
   Bot,
   CheckCircle2,
   ChevronDown,
@@ -58,6 +59,7 @@ import {
   getGrabTicketTitle,
   humanizeGrabTicket,
   isGrabTicketActive,
+  isTicketLargeVRAMFallbackUnlockable,
 } from './grabQueueHelpers';
 
 // ============================================================================
@@ -160,10 +162,12 @@ interface GrabTicketCardProps {
   selected: boolean;
   cancelling: boolean;
   unpinning?: boolean;
+  unlockingFallback?: boolean;
   isZh: boolean;
   onSelect: () => void;
   onCancel: () => void;
   onUnpin?: () => void;
+  onEnableFallback?: () => void;
 }
 
 function GrabTicketCard({
@@ -171,10 +175,12 @@ function GrabTicketCard({
   selected,
   cancelling,
   unpinning = false,
+  unlockingFallback = false,
   isZh,
   onSelect,
   onCancel,
   onUnpin,
+  onEnableFallback,
 }: GrabTicketCardProps) {
   const [confirmCancel, setConfirmCancel] = useState(false);
   const confirmTimerRef = useRef<number | null>(null);
@@ -344,7 +350,42 @@ function GrabTicketCard({
           </span>
         )}
 
-        {ticket.strict_gpu && (
+        {isTicketLargeVRAMFallbackUnlockable(ticket) && onEnableFallback ? (
+          <button
+            type="button"
+            disabled={unlockingFallback}
+            onClick={(e) => {
+              e.stopPropagation();
+              onEnableFallback();
+            }}
+            className="inline-flex items-center gap-0.5 h-[19px] px-1.5 rounded-full text-[10px] font-medium border cursor-pointer transition-colors hover:opacity-90"
+            style={{
+              backgroundColor: 'var(--sky-soft)',
+              borderColor: 'var(--sky-border)',
+              color: 'var(--sky-text)',
+            }}
+            title={
+              isZh
+                ? '一键解除单卡锁死，原地开启大显存互降级（G4 / H100 ↔ A100 80G/40G，保底 ≥40GB 绝不降到 L4/T4，保留原 ticket_id 与顺位）'
+                : 'Enable in-place large-VRAM fallback (G4 / H100 ↔ A100 80G/40G, ≥40GB floor, never drops to L4/T4)'
+            }
+          >
+            {unlockingFallback ? (
+              <Loader2 className="w-2.5 h-2.5 animate-spin shrink-0" />
+            ) : (
+              <ArrowLeftRight className="w-2.5 h-2.5 shrink-0" />
+            )}
+            <span>
+              {ticket.accelerator === 'A100'
+                ? isZh
+                  ? '锁卡 · 允许互降级'
+                  : 'Locked · ≥40G'
+                : isZh
+                  ? '锁卡 · 允许降级A100'
+                  : 'Strict · Allow A100'}
+            </span>
+          </button>
+        ) : ticket.strict_gpu ? (
           <span
             className="inline-flex items-center gap-0.5 h-[19px] px-1.5 rounded-full text-[10px] font-medium border text-fg-muted bg-surface-2/80"
             style={{ borderColor: 'var(--border-faint)' }}
@@ -353,7 +394,24 @@ function GrabTicketCard({
             <Lock className="w-2.5 h-2.5 shrink-0" />
             <span>{isZh ? '锁卡' : 'Strict'}</span>
           </span>
-        )}
+        ) : ticket.auto_fallback && (ticket.min_vram_gb ?? 0) >= 40 ? (
+          <span
+            className="inline-flex items-center gap-0.5 h-[19px] px-1.5 rounded-full text-[10px] font-medium border"
+            style={{
+              backgroundColor: 'var(--sky-soft)',
+              borderColor: 'var(--sky-border)',
+              color: 'var(--sky-text)',
+            }}
+            title={
+              isZh
+                ? '已开启大显存互降级：G4 / H100 ↔ A100 (80G/40G)，保底 ≥40GB 绝不降到 L4/T4'
+                : 'Large-VRAM fallback active: G4 / H100 ↔ A100 (80G/40G), ≥40GB floor'
+            }
+          >
+            <ArrowLeftRight className="w-2.5 h-2.5 shrink-0" />
+            <span>{isZh ? '≥40G互降级' : '≥40G Fallback'}</span>
+          </span>
+        ) : null}
 
         {isTicketPinnedSingleColabAccount(ticket) && (
           <button
@@ -690,10 +748,12 @@ interface GrabTicketDeckProps {
   selectedTicketId: string | null;
   cancellingId: string | null;
   unpinningId?: string | null;
+  unlockingFallbackId?: string | null;
   isZh: boolean;
   onSelectTicket: (ticketId: string) => void;
   onCancelTicket: (ticketId: string) => void;
   onUnpinTicket?: (ticketId: string) => void;
+  onEnableFallbackTicket?: (ticketId: string) => void;
   onExpandList: () => void;
 }
 
@@ -702,10 +762,12 @@ function GrabTicketDeck({
   selectedTicketId,
   cancellingId,
   unpinningId,
+  unlockingFallbackId,
   isZh,
   onSelectTicket,
   onCancelTicket,
   onUnpinTicket,
+  onEnableFallbackTicket,
   onExpandList,
 }: GrabTicketDeckProps) {
   const [focusedId, setFocusedId] = useState<string | null>(() => {
@@ -921,10 +983,14 @@ function GrabTicketDeck({
             selected={selectedTicketId === frontTicket.id}
             cancelling={cancellingId === frontTicket.id}
             unpinning={unpinningId === frontTicket.id}
+            unlockingFallback={unlockingFallbackId === frontTicket.id}
             isZh={isZh}
             onSelect={() => onSelectTicket(frontTicket.id)}
             onCancel={() => onCancelTicket(frontTicket.id)}
             onUnpin={onUnpinTicket ? () => onUnpinTicket(frontTicket.id) : undefined}
+            onEnableFallback={
+              onEnableFallbackTicket ? () => onEnableFallbackTicket(frontTicket.id) : undefined
+            }
           />
         </div>
       </div>
@@ -1027,6 +1093,10 @@ export interface GrabQueueRailProps {
   unpinningAll?: boolean;
   onUnpinTicket?: (ticketId: string) => void;
   onUnpinAllTickets?: () => void;
+  unlockingFallbackId?: string | null;
+  unlockingFallbackAll?: boolean;
+  onEnableFallbackTicket?: (ticketId: string) => void;
+  onEnableFallbackAllTickets?: () => void;
   onJumpToSession: (sessionId: string) => void;
   onOpenSubmitModal: () => void;
 }
@@ -1037,11 +1107,15 @@ export function GrabQueueRail({
   cancellingId,
   unpinningId,
   unpinningAll = false,
+  unlockingFallbackId,
+  unlockingFallbackAll = false,
   isZh,
   onSelectTicket,
   onCancelTicket,
   onUnpinTicket,
   onUnpinAllTickets,
+  onEnableFallbackTicket,
+  onEnableFallbackAllTickets,
   onJumpToSession,
   onOpenSubmitModal,
 }: GrabQueueRailProps) {
@@ -1101,6 +1175,7 @@ export function GrabQueueRail({
 
   const probingCount = activeTickets.filter((t) => t.status === 'PROBING').length;
   const pinnedColabCount = activeTickets.filter(isTicketPinnedSingleColabAccount).length;
+  const lockedLargeVRAMCount = activeTickets.filter(isTicketLargeVRAMFallbackUnlockable).length;
   const showModeToggle = activeTickets.length >= 2;
 
   return (
@@ -1242,6 +1317,50 @@ export function GrabQueueRail({
         </div>
       )}
 
+      {/* 1-Click Large-VRAM Fallback Banner when flagship Colab tickets are strictly locked */}
+      {lockedLargeVRAMCount > 0 && onEnableFallbackAllTickets && (
+        <div className="px-1">
+          <button
+            type="button"
+            disabled={unlockingFallbackAll}
+            onClick={onEnableFallbackAllTickets}
+            className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl border text-[10.5px] font-medium cursor-pointer transition-colors hover:opacity-95"
+            style={{
+              backgroundColor: 'var(--sky-soft)',
+              borderColor: 'var(--sky-border)',
+              color: 'var(--sky-text)',
+            }}
+            title={
+              isZh
+                ? '将所有锁死 G4 / H100 / A100-80G 的排队单原地改为大显存互降级（G4/H100 ↔ A100 80G/40G，保底 ≥40GB 绝不降到 L4/T4，保留原 ticket_id 与 P0 顺位）'
+                : 'Convert locked G4 / H100 / A100-80G tickets in-place to ≥40GB flagship fallback (G4/H100 ↔ A100 80G/40G, never L4/T4)'
+            }
+          >
+            <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+              {unlockingFallbackAll ? (
+                <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+              ) : (
+                <ArrowLeftRight className="w-3 h-3 shrink-0" />
+              )}
+              <span className="truncate">
+                {isZh
+                  ? `${lockedLargeVRAMCount} 张锁死大卡`
+                  : `${lockedLargeVRAMCount} locked flagship`}
+              </span>
+            </span>
+            <span className="shrink-0 font-semibold">
+              {unlockingFallbackAll
+                ? isZh
+                  ? '解锁中…'
+                  : 'Unlocking…'
+                : isZh
+                  ? '一键允许大显存互降级'
+                  : 'Allow ≥40G fallback'}
+            </span>
+          </button>
+        </div>
+      )}
+
       {/* Active Grab Cards: Single Card | Stacked Poker Deck | Bounded Compact List */}
       {activeTickets.length === 1 && (
         <div className="ui-stagger">
@@ -1250,10 +1369,14 @@ export function GrabQueueRail({
             selected={selectedTicketId === activeTickets[0].id}
             cancelling={cancellingId === activeTickets[0].id}
             unpinning={unpinningId === activeTickets[0].id}
+            unlockingFallback={unlockingFallbackId === activeTickets[0].id}
             isZh={isZh}
             onSelect={() => onSelectTicket(activeTickets[0].id)}
             onCancel={() => onCancelTicket(activeTickets[0].id)}
             onUnpin={onUnpinTicket ? () => onUnpinTicket(activeTickets[0].id) : undefined}
+            onEnableFallback={
+              onEnableFallbackTicket ? () => onEnableFallbackTicket(activeTickets[0].id) : undefined
+            }
           />
         </div>
       )}
@@ -1264,10 +1387,12 @@ export function GrabQueueRail({
           selectedTicketId={selectedTicketId}
           cancellingId={cancellingId}
           unpinningId={unpinningId}
+          unlockingFallbackId={unlockingFallbackId}
           isZh={isZh}
           onSelectTicket={onSelectTicket}
           onCancelTicket={onCancelTicket}
           onUnpinTicket={onUnpinTicket}
+          onEnableFallbackTicket={onEnableFallbackTicket}
           onExpandList={() => updateViewMode('list')}
         />
       )}
@@ -1495,6 +1620,11 @@ export function SubmitGrabModal({
     });
   }, [open, accounts]);
 
+  // Browser parity: selecting G4 enables G4 -> A100 High-RAM auto-fallback by default.
+  useEffect(() => {
+    if (accelerator === 'G4') setStrictGpu(false);
+  }, [accelerator]);
+
   const gpuSpecs = useMemo(
     () => hardwareCatalog.filter((h) => h.accelerator !== 'CPU'),
     [hardwareCatalog],
@@ -1506,12 +1636,16 @@ export function SubmitGrabModal({
     setErrorMsg(null);
     try {
       const now = new Date();
+      const isFlagship = accelerator === 'G4' || accelerator === 'H100' || accelerator === 'A100';
+      const fallbackMinVram = !strictGpu && isFlagship ? 40 : undefined;
       if (isOfflineDemo) {
         await new Promise((r) => window.setTimeout(r, 260));
         const fake: GPUGrabTicket = {
           id: `grab_${Date.now().toString(36)}`,
           name: name.trim() || `${accelerator.toLowerCase()}-queue-job`,
           accelerator,
+          high_mem: true,
+          min_vram_gb: fallbackMinVram,
           strict_gpu: strictGpu,
           auto_fallback: !strictGpu,
           priority,
@@ -1536,6 +1670,8 @@ export function SubmitGrabModal({
 
       const body: GPUGrabRequest = {
         accelerator,
+        high_mem: true,
+        min_vram_gb: fallbackMinVram,
         name: name.trim() || undefined,
         max_wait_min: maxWaitMin,
         hold_warm_min: holdWarmMin,
@@ -1590,6 +1726,24 @@ export function SubmitGrabModal({
       }
     >
       <form id={formId} onSubmit={handleSubmit} className="space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-2 rounded-xl border border-line-faint bg-surface-1/80 px-3 py-2 text-[11.5px] leading-relaxed text-fg-secondary">
+          <span className="flex items-start gap-2 min-w-0 flex-1">
+            <Sparkles className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[var(--accent-text)]" />
+            <span>
+              {isZh
+                ? '新功能：在「账号与算力池」连接 Browser Bridge（真实浏览器扩展或本机浏览器）后，G4 / H100 / A100 抢卡会自动优先走真实 Colab 页面通道，成功率更高；Cookie 不上传，未连接时仍自动使用原 OAuth 通道。'
+                : 'New: connect Browser Bridge (extension or local browser) in Accounts & Pool and G4 / H100 / A100 grabs prefer the real Colab page channel for higher success; cookies stay local and OAuth remains the automatic fallback.'}
+            </span>
+          </span>
+          <a
+            href="/pool"
+            onClick={onClose}
+            className="shrink-0 text-[11.5px] font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
+          >
+            {isZh ? '去连接 →' : 'Connect →'}
+          </a>
+        </div>
+
         {/* GPU Tier Selector */}
         <div>
           <div className="mb-1.5 text-[12px] font-medium text-fg-secondary">
@@ -1831,9 +1985,13 @@ export function SubmitGrabModal({
                 {isZh ? `严格锁定 ${accelerator}（不降级换卡）` : `Strict ${accelerator} lock`}
               </div>
               <div className="mt-0.5 text-[11.5px] leading-relaxed text-fg-secondary">
-                {isZh
-                  ? '开启后只等待目标型号，不会自动降级分配为 L4 或 T4。'
-                  : 'Never downgrade to lower GPU tiers while waiting.'}
+                {accelerator === 'G4' || accelerator === 'H100' || accelerator === 'A100'
+                  ? isZh
+                    ? '开启后仅等待目标型号；关闭后将在 G4 / H100 / A100 (80G/40G) 大显存池内自动互降级，保底 ≥40GB 绝不降到 L4 或 T4。'
+                    : 'When enabled, waits strictly for target tier; when off, falls back across ≥40GB flagship GPUs (G4/H100/A100) without dropping to L4/T4.'
+                  : isZh
+                    ? '开启后只等待目标型号，不会自动降级分配为其他卡。'
+                    : 'Never downgrade to lower GPU tiers while waiting.'}
               </div>
             </div>
             <Switch
@@ -1842,6 +2000,12 @@ export function SubmitGrabModal({
               label={isZh ? '严格锁卡' : 'Strict GPU'}
               className="mt-0.5"
             />
+          </div>
+
+          <div className="rounded-lg border border-line-faint bg-surface-1/70 px-2.5 py-2 text-[11px] leading-relaxed text-fg-muted">
+            {isZh
+              ? '智能调度：空闲账号（0 张高配卡）绝对优先，无空闲号时才尝试已持卡账号并按真实 412 动态冷却；G4/H100 回落 A100 时会在 80GB 与 40GB 两个独立容量池之间自动交替探测。'
+              : 'Smart scheduling: idle accounts (0 active high-tier GPUs) always probe first, falling back to occupied accounts only when none are idle (with dynamic 412 cooldown); G4/H100 fallback alternates between A100 80GB and 40GB pools.'}
           </div>
         </InsetWell>
 

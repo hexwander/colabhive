@@ -610,3 +610,308 @@ func TestProxyNativeOllamaV1_ConcurrentParallelStreamingAndIndependentCancelOver
 		t.Fatalf("expected all session Comm tunnels closed on Stop(), got %d remaining", remainingTunnels)
 	}
 }
+
+func TestPrepareNativeOllamaPayloadNormalizesQwen4ReasoningEffort(t *testing.T) {
+	qwen4Tag := "hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M"
+	qwen3Tag := "hf.co/mradermacher/Huihui-Qwen3.5-9B-abliterated-GGUF:Q4_K_M"
+
+	cases := []struct {
+		name string
+		path string
+		tag  string
+		body string
+		want string
+	}{
+		{
+			name: "qwen4 chat medium maps to high",
+			path: "/v1/chat/completions",
+			tag:  qwen4Tag,
+			body: `{"model":"qwen4-35b-a3b-uncensored","reasoning_effort":"medium","messages":[{"role":"user","content":"hi"}]}`,
+			want: `"reasoning_effort":"high"`,
+		},
+		{
+			name: "qwen4 chat xhigh maps to high",
+			path: "/v1/chat/completions",
+			tag:  qwen4Tag,
+			body: `{"model":"qwen4-35b-a3b-uncensored","reasoning_effort":"xhigh","messages":[{"role":"user","content":"hi"}]}`,
+			want: `"reasoning_effort":"high"`,
+		},
+		{
+			name: "qwen4 chat minimal maps to low",
+			path: "/v1/chat/completions",
+			tag:  qwen4Tag,
+			body: `{"model":"qwen4-35b-a3b-uncensored","reasoning_effort":"minimal","messages":[{"role":"user","content":"hi"}]}`,
+			want: `"reasoning_effort":"low"`,
+		},
+		{
+			name: "qwen4 chat off maps to none",
+			path: "/v1/chat/completions",
+			tag:  qwen4Tag,
+			body: `{"model":"qwen4-35b-a3b-uncensored","reasoning_effort":"off","messages":[{"role":"user","content":"hi"}]}`,
+			want: `"reasoning_effort":"none"`,
+		},
+		{
+			name: "qwen4 responses medium maps to high",
+			path: "/v1/responses",
+			tag:  qwen4Tag,
+			body: `{"model":"qwen4-35b-a3b-uncensored","input":"hi","reasoning":{"effort":"medium"}}`,
+			want: `"effort":"high"`,
+		},
+		{
+			name: "non-qwen4 preserves medium",
+			path: "/v1/responses",
+			tag:  qwen3Tag,
+			body: `{"model":"qwen3.5-9b-heretic","input":"hi","reasoning":{"effort":"medium"}}`,
+			want: `"effort":"medium"`,
+		},
+		{
+			name: "non-qwen4 normalizes off to none",
+			path: "/v1/chat/completions",
+			tag:  qwen3Tag,
+			body: `{"model":"qwen3.5-9b-heretic","reasoning_effort":"off","messages":[{"role":"user","content":"hi"}]}`,
+			want: `"reasoning_effort":"none"`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, _, err := prepareNativeOllamaPayload(tc.path, []byte(tc.body), tc.tag)
+			if err != nil {
+				t.Fatalf("prepareNativeOllamaPayload: %v", err)
+			}
+			if !strings.Contains(string(out), tc.want) {
+				t.Fatalf("expected %s in payload, got %s", tc.want, string(out))
+			}
+		})
+	}
+}
+
+func TestModelsEndpointNoCacheTrailingSlashAndQwen4ThinkingCapability(t *testing.T) {
+	svc := NewService(nil, nil, nil, nil, Config{DemoMode: true})
+	t.Cleanup(func() { _ = svc.Close() })
+	q4, err := svc.ResolveModel("qwen4-35b-a3b-uncensored")
+	if err != nil {
+		t.Fatalf("ResolveModel qwen4: %v", err)
+	}
+	now := time.Now().UTC()
+	svc.stateMu.Lock()
+	svc.activeSpec = q4
+	svc.status.Running = true
+	svc.status.State = models.LLMStateReady
+	svc.status.ActiveModelID = q4.ID
+	svc.status.StartedAt = &now
+	svc.stateMu.Unlock()
+
+	mux := http.NewServeMux()
+	svc.RegisterRoutes(mux)
+
+	// 1. Both /v1/models and /v1/models/ return JSON with no-store Cache-Control and Anthropic-compatible fields
+	for _, p := range []string{"/v1/models", "/v1/models/"} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: expected 200, got %d (%s)", p, rec.Code, rec.Body.String())
+		}
+		if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+			t.Fatalf("GET %s: expected Cache-Control no-store, got %q", p, cc)
+		}
+		var payload struct {
+			Object  string `json:"object"`
+			HasMore bool   `json:"has_more"`
+			FirstID string `json:"first_id"`
+			LastID  string `json:"last_id"`
+			Data    []struct {
+				ID          string `json:"id"`
+				Type        string `json:"type"`
+				DisplayName string `json:"display_name"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("GET %s decode: %v", p, err)
+		}
+		if payload.Object != "list" || payload.HasMore || payload.FirstID != q4.ID || payload.LastID != q4.ID || len(payload.Data) != 1 || payload.Data[0].Type != "model" || payload.Data[0].DisplayName == "" {
+			t.Fatalf("GET %s unexpected payload: %+v", p, payload)
+		}
+	}
+
+	// 2. POST /api/show advertises thinking capability for Qwen4
+	showRec := httptest.NewRecorder()
+	showReq := httptest.NewRequest(http.MethodPost, "/api/show", strings.NewReader(`{"model":"qwen4-35b-a3b-uncensored"}`))
+	showReq.Header.Set("Content-Type", "application/json")
+	mux.ServeHTTP(showRec, showReq)
+	if showRec.Code != http.StatusOK || !strings.Contains(showRec.Body.String(), `"thinking"`) {
+		t.Fatalf("POST /api/show expected thinking capability for qwen4, got %d: %s", showRec.Code, showRec.Body.String())
+	}
+}
+
+func TestResponsesNormalizationUpgradesMaxOutputTokensAndIncompleteDetails(t *testing.T) {
+	// 1. Streaming /v1/responses where Ollama hits max_output_tokens=120 mid-reasoning yet mistakenly sends response.completed
+	var sseOut bytes.Buffer
+	tr := newNativeSSETransformer("/v1/responses", "qwen4-35b-a3b-uncensored", func(b []byte) error {
+		sseOut.Write(b)
+		return nil
+	})
+	rawTruncatedSSE := strings.Join([]string{
+		"event: response.created",
+		`data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_trunc_1","model":"hf.co/OpenUncensored/Qwen4:Q4","status":"in_progress"}}`,
+		"",
+		"event: response.output_item.added",
+		`data: {"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"id":"rs_trunc","type":"reasoning","summary":[]}}`,
+		"",
+		"event: response.reasoning_summary_text.delta",
+		`data: {"type":"response.reasoning_summary_text.delta","sequence_number":2,"item_id":"rs_trunc","output_index":0,"summary_index":0,"delta":"Deep thought cut off..."}`,
+		"",
+		"event: response.completed",
+		`data: {"type":"response.completed","sequence_number":3,"response":{"id":"resp_trunc_1","model":"hf.co/OpenUncensored/Qwen4:Q4","status":"completed","incomplete_details":null,"max_output_tokens":120,"output":[{"id":"rs_trunc","type":"reasoning","status":null,"summary":[{"type":"summary_text","text":"Deep thought cut off..."}]}],"usage":{"input_tokens":18,"output_tokens":120,"total_tokens":138}}}`,
+		"",
+	}, "\n") + "\n"
+	if err := tr.Write([]byte(rawTruncatedSSE)); err != nil {
+		t.Fatalf("tr.Write: %v", err)
+	}
+	if err := tr.Flush(); err != nil {
+		t.Fatalf("tr.Flush: %v", err)
+	}
+	gotSSE := sseOut.String()
+	if !tr.sawTerminalEvent {
+		t.Fatalf("expected sawTerminalEvent=true")
+	}
+	if !strings.Contains(gotSSE, "event: response.reasoning_summary_part.done") {
+		t.Fatalf("expected unclosed reasoning part closed before response.incomplete, got:\n%s", gotSSE)
+	}
+	if !strings.Contains(gotSSE, "event: response.incomplete") || strings.Contains(gotSSE, "event: response.completed") {
+		t.Fatalf("expected response.completed upgraded to response.incomplete, got:\n%s", gotSSE)
+	}
+	if !strings.Contains(gotSSE, `"status":"incomplete"`) || !strings.Contains(gotSSE, `"reason":"max_output_tokens"`) {
+		t.Fatalf("expected status=incomplete and incomplete_details.reason=max_output_tokens, got:\n%s", gotSSE)
+	}
+	if strings.Contains(gotSSE, `"status":null`) {
+		t.Fatalf("expected null item status stripped for strict schema clients, got:\n%s", gotSSE)
+	}
+
+	// 2. Non-streaming normalizeResponsesJSON: truncated response upgraded, normal response untouched
+	truncJSON := []byte(`{"id":"resp_ns_1","model":"hf.co/example:Q4","status":"completed","incomplete_details":null,"max_output_tokens":120,"output":[{"id":"rs_1","type":"reasoning","status":null}],"usage":{"output_tokens":120}}`)
+	normTrunc, toksTrunc := normalizeResponsesJSON(truncJSON, "qwen4-35b-a3b-uncensored")
+	if toksTrunc != 120 {
+		t.Fatalf("expected 120 output tokens, got %d", toksTrunc)
+	}
+	var parsedTrunc map[string]any
+	if err := json.Unmarshal(normTrunc, &parsedTrunc); err != nil {
+		t.Fatalf("unmarshal normTrunc: %v", err)
+	}
+	if parsedTrunc["status"] != "incomplete" || !hasIncompleteReason(parsedTrunc["incomplete_details"]) {
+		t.Fatalf("expected non-streaming truncated response normalized to incomplete, got %s", string(normTrunc))
+	}
+	if strings.Contains(string(normTrunc), `"status":null`) {
+		t.Fatalf("expected null item status removed in non-streaming response, got %s", string(normTrunc))
+	}
+
+	// 3. Normal response well below max_output_tokens stays completed
+	normalJSON := []byte(`{"id":"resp_ns_2","model":"hf.co/example:Q4","status":"completed","incomplete_details":null,"max_output_tokens":512,"output":[{"id":"msg_1","type":"message","status":"completed"}],"usage":{"output_tokens":172}}`)
+	normNormal, _ := normalizeResponsesJSON(normalJSON, "qwen4-35b-a3b-uncensored")
+	if !strings.Contains(string(normNormal), `"status":"completed"`) || strings.Contains(string(normNormal), `"status":"incomplete"`) {
+		t.Fatalf("expected normal response to remain completed, got %s", string(normNormal))
+	}
+
+	// 4. status="incomplete" with null incomplete_details gets reason backfilled (prevents Vercel AI SDK finishReason="other")
+	nullReasonJSON := []byte(`{"id":"resp_ns_3","model":"hf.co/example:Q4","status":"incomplete","incomplete_details":null,"usage":{"output_tokens":4096}}`)
+	normNullReason, _ := normalizeResponsesJSON(nullReasonJSON, "qwen4-35b-a3b-uncensored")
+	if !strings.Contains(string(normNullReason), `"reason":"max_output_tokens"`) {
+		t.Fatalf("expected missing incomplete_details.reason backfilled, got %s", string(normNullReason))
+	}
+
+	// 5. Chat completions delta with empty string finish_reason="" is normalized to null
+	normDelta, _, hasFR := normalizeChatCompletionsJSONEx([]byte(`{"model":"hf.co/example:Q4","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":""}]}`), "qwen4-35b-a3b-uncensored")
+	if hasFR {
+		t.Fatalf("empty finish_reason string should not set hasFinishReason=true")
+	}
+	if !strings.Contains(string(normDelta), `"finish_reason":null`) {
+		t.Fatalf("expected empty delta finish_reason normalized to null, got %s", string(normDelta))
+	}
+}
+
+func TestProxyNativeOllamaV1EmitsProtocolErrorOnPrematureStreamTermination(t *testing.T) {
+	cases := []struct {
+		name         string
+		path         string
+		reqBody      string
+		partialChunk string
+		wantContains []string
+	}{
+		{
+			name:    "responses interrupted mid-reasoning emits response.failed",
+			path:    "/v1/responses",
+			reqBody: `{"model":"qwen4-35b-a3b-uncensored","input":"hi","stream":true}`,
+			partialChunk: "event: response.created\n" +
+				`data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_cut_1","model":"hf.co/example:Q4","status":"in_progress"}}` + "\n\n" +
+				"event: response.output_item.added\n" +
+				`data: {"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"id":"rs_1","type":"reasoning","summary":[]}}` + "\n\n",
+			wantContains: []string{
+				"event: response.failed",
+				`"id":"resp_cut_1"`,
+				`"status":"failed"`,
+				`"code":"upstream_stream_interrupted"`,
+			},
+		},
+		{
+			name:    "anthropic interrupted mid-stream emits error event",
+			path:    "/v1/messages",
+			reqBody: `{"model":"qwen4-35b-a3b-uncensored","messages":[{"role":"user","content":"hi"}],"stream":true}`,
+			partialChunk: "event: message_start\n" +
+				`data: {"type":"message_start","message":{"id":"msg_1","model":"hf.co/example:Q4"}}` + "\n\n",
+			wantContains: []string{
+				"event: error",
+				`"type":"api_error"`,
+			},
+		},
+		{
+			name:    "chat completions interrupted without finish_reason emits error and DONE",
+			path:    "/v1/chat/completions",
+			reqBody: `{"model":"qwen4-35b-a3b-uncensored","messages":[{"role":"user","content":"hi"}],"stream":true}`,
+			partialChunk: `data: {"model":"hf.co/example:Q4","choices":[{"index":0,"delta":{"content":"partial"}}]}` + "\n\n",
+			wantContains: []string{
+				`"code":"upstream_stream_interrupted"`,
+				"data: [DONE]",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := &stubLLMExecRuntime{
+				execFn: func(_ context.Context, req models.KernelExecRequest) (*models.KernelExecResult, error) {
+					if req.OnStdout != nil {
+						req.OnStdout(`COLABHIVE_HTTP_META:{"status":200,"content_type":"text/event-stream"}` + "\n")
+						req.OnStdout("COLABHIVE_HTTP_CHUNK:" + base64.StdEncoding.EncodeToString([]byte(tc.partialChunk)) + "\n")
+					}
+					return nil, errors.New("connection reset by peer")
+				},
+			}
+			svc := NewService(nil, rt, nil, nil, Config{DemoMode: false})
+			t.Cleanup(func() { _ = svc.Close() })
+			spec, _ := svc.ResolveModel("qwen4-35b-a3b-uncensored")
+			svc.stateMu.Lock()
+			svc.activeSpec = spec
+			svc.liveOllama = true
+			svc.status.Running = true
+			svc.status.State = models.LLMStateReady
+			svc.status.SessionID = "sess_interrupted"
+			svc.status.ActiveModelID = spec.ID
+			svc.stateMu.Unlock()
+
+			rec := httptest.NewRecorder()
+			handled, err := svc.ProxyNativeOllamaV1(context.Background(), tc.path, spec.ID, []byte(tc.reqBody), http.Header{}, rec)
+			if err != nil || !handled {
+				t.Fatalf("expected handled=true err=nil after headers committed, got handled=%v err=%v", handled, err)
+			}
+			body := rec.Body.String()
+			for _, want := range tc.wantContains {
+				if !strings.Contains(body, want) {
+					t.Fatalf("expected %q in interrupted SSE output, got:\n%s", want, body)
+				}
+			}
+			if svc.Status().RequestsServed != 0 {
+				t.Fatalf("expected interrupted stream not to increment RequestsServed, got %d", svc.Status().RequestsServed)
+			}
+		})
+	}
+}

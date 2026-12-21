@@ -4,6 +4,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -13,6 +14,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -26,7 +29,9 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	colabhiveassets "github.com/colabhive/colabhive"
 	"github.com/colabhive/colabhive/internal/appstore"
+	"github.com/colabhive/colabhive/internal/browserbridge"
 	"github.com/colabhive/colabhive/internal/checkpoint"
 	"github.com/colabhive/colabhive/internal/llmgw"
 	"github.com/colabhive/colabhive/internal/mcp"
@@ -254,6 +259,7 @@ type Config struct {
 	AdminToken            string
 	MCPTrustedWorkspace   string
 	WebDir                string
+	WebFS                 fs.FS // Optional embedded SPA filesystem fallback (defaults to build-time go:embed web/dist)
 	DataDir               string
 	ArtifactsDir          string
 	MasterSecret          string
@@ -270,11 +276,11 @@ type Config struct {
 var errUploadChunkSequence = errors.New("chunk upload sequence conflict: missing or out-of-order chunk")
 
 type uploadChunkEntry struct {
-	data         []byte
-	nextSeq      int
-	lastSeq      int
-	lastHash     [32]byte
-	updatedAt    time.Time
+	data      []byte
+	nextSeq   int
+	lastSeq   int
+	lastHash  [32]byte
+	updatedAt time.Time
 }
 
 type uploadChunkBuffer struct {
@@ -556,6 +562,15 @@ type Server struct {
 	desktopMu     sync.RWMutex
 	desktopBridge DesktopBridgeFunc
 
+	browserBridgeMu sync.RWMutex
+	browserBridge   *browserbridge.Service
+
+	browserHostMu       sync.Mutex
+	browserHosts        map[string]*browserHostRuntimeState
+	browserHostLauncher BrowserHostLauncher
+	browserExtExportDir string
+	browserExtDirOpener func(string) error
+
 	wsConnsMu    sync.Mutex
 	wsConnsByKey map[string]map[*wsTrackedConn]struct{}
 	wsAllConns   map[*wsTrackedConn]struct{}
@@ -616,7 +631,7 @@ func New(
 	cfg Config,
 ) *Server {
 	if cfg.Version == "" {
-		cfg.Version = "1.3.0"
+		cfg.Version = "1.4.0"
 	}
 	if cfg.KeepaliveIntervalSec <= 0 {
 		cfg.KeepaliveIntervalSec = 8
@@ -785,6 +800,10 @@ func (s *Server) Close() error {
 			firstErr = err
 		}
 	}
+	s.stopBrowserHost()
+	if bridge := s.getBrowserBridge(); bridge != nil {
+		_ = bridge.Close()
+	}
 	return firstErr
 }
 
@@ -845,12 +864,16 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/sessions/{id}", s.handleGetSession)
 	s.mux.HandleFunc("DELETE /api/v1/sessions/{id}", s.handleStopSession)
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/release-warm", s.handleReleaseSessionToWarmPool)
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/extend-warm", s.handleExtendSessionWarmPool)
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/adopt-managed", s.handleAdoptSessionToManaged)
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/unlock", s.handleUnlockSessionLease)
 	s.mux.HandleFunc("GET /api/v1/grab-queue", s.handleListGrabTickets)
 	s.mux.HandleFunc("POST /api/v1/grab-queue", s.handleSubmitGrabTicket)
 	s.mux.HandleFunc("POST /api/v1/grab-queue/unpin-all", s.handleUnpinAllGrabTickets)
+	s.mux.HandleFunc("POST /api/v1/grab-queue/enable-fallback-all", s.handleEnableFallbackAllGrabTickets)
 	s.mux.HandleFunc("GET /api/v1/grab-queue/{id}", s.handleGetGrabTicket)
 	s.mux.HandleFunc("POST /api/v1/grab-queue/{id}/unpin", s.handleUnpinGrabTicket)
+	s.mux.HandleFunc("POST /api/v1/grab-queue/{id}/enable-fallback", s.handleEnableFallbackGrabTicket)
 	s.mux.HandleFunc("DELETE /api/v1/grab-queue/{id}", s.handleCancelGrabTicket)
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/restart-kernel", s.handleRestartKernel)
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/interrupt", s.handleInterruptKernel)
@@ -899,6 +922,20 @@ func (s *Server) registerRoutes() {
 	// 11b. Native Desktop Shell & System Tray Bridge (`/api/v1/desktop/*`)
 	s.mux.HandleFunc("GET /api/v1/desktop/state", s.handleGetDesktopState)
 	s.mux.HandleFunc("POST /api/v1/desktop/action", s.handleDesktopAction)
+
+	// 11c. Browser Bridge (companion extension / desktop CDP host)
+	s.mux.HandleFunc("POST /api/v1/browser-bridge/pairing", s.handleCreateBrowserBridgePairing)
+	s.mux.HandleFunc("GET /api/v1/browser-bridge/status", s.handleGetBrowserBridgeStatus)
+	s.mux.HandleFunc("POST /api/v1/browser-bridge/disconnect", s.handleDisconnectBrowserBridge)
+	s.mux.HandleFunc("GET "+browserBridgeWSPath, s.handleBrowserBridgeWS)
+	s.mux.HandleFunc("GET "+browserBridgeLocalAccountsPath, s.handleBrowserBridgeLocalAccounts)
+	s.mux.HandleFunc("POST "+browserBridgeLocalPairPath, s.handleBrowserBridgeLocalPair)
+	s.mux.HandleFunc("GET /connect/browser", s.handleConnectBrowserPage)
+	s.mux.HandleFunc("GET /api/v1/browser-bridge/desktop/status", s.handleGetBrowserBridgeDesktopStatus)
+	s.mux.HandleFunc("POST /api/v1/browser-bridge/desktop/launch", s.handleLaunchBrowserBridgeDesktop)
+	s.mux.HandleFunc("POST /api/v1/browser-bridge/desktop/stop", s.handleStopBrowserBridgeDesktop)
+	s.mux.HandleFunc("POST /api/v1/browser-bridge/extension/export", s.handleExportBrowserBridgeExtension)
+	s.mux.HandleFunc("GET /api/v1/browser-bridge/extension/download", s.handleDownloadBrowserBridgeExtension)
 
 	// 12. Streamable HTTP + SSE MCP Endpoints (`/mcp`, `/mcp/sse`, `/mcp/messages`)
 	mcpHandler := s.mcp.Handler()
@@ -1114,7 +1151,20 @@ func (s *Server) withCORS(next http.Handler) http.Handler {
 				return
 			}
 			secFetchSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
-			if isLocalKeylessLLMProtocolRoute(r.URL.Path) {
+			if r.URL.Path == browserBridgeWSPath {
+				// Browser Bridge WebSocket authenticates with a single-use pairing token and
+				// enforces its own origin allowlist (extension origins, Colab page origins,
+				// loopback/public origin) in withAuth. Extension pages always send
+				// `Origin: chrome-extension://<id>`, which is not a loopback HTTP origin, so
+				// bypass the keyless same-origin guard here.
+			} else if isBrowserBridgeLocalExtensionPath(r.URL.Path) && isAllowedLocalExtensionOrigin(origin) {
+				// Keyless local one-click extension connect: allow an allowed extension
+				// origin to discover local Colab accounts and request a hidden single-use token.
+				// The handlers themselves reject auth-required / cloud deployments and enforce
+				// the custom X-ColabHive-Extension header + per-account origin lock.
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Add("Vary", "Origin")
+			} else if isLocalKeylessLLMProtocolRoute(r.URL.Path) {
 				// Standard OpenAI/Anthropic/Ollama wire routes allow local desktop & loopback AI clients
 				// (Cherry Studio Electron, SillyTavern, Open WebUI, Cursor, browser extensions) while
 				// still blocking public internet websites from calling localhost GPUs.
@@ -1165,7 +1215,7 @@ func (s *Server) withCORS(next http.Handler) http.Handler {
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		w.Header().Set(
 			"Access-Control-Allow-Headers",
-			"Authorization, Content-Type, Accept, x-api-key, anthropic-version, anthropic-dangerous-direct-browser-access, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID, X-ColabHive-Key, X-ColabHive-Plugin-Token, X-ColabHive-Session-Id, X-ColabHive-Strategy, X-ColabHive-Account",
+			"Authorization, Content-Type, Accept, x-api-key, anthropic-version, anthropic-dangerous-direct-browser-access, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID, X-ColabHive-Key, X-ColabHive-Plugin-Token, X-ColabHive-Session-Id, X-ColabHive-Strategy, X-ColabHive-Account, X-ColabHive-Extension",
 		)
 		w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version")
 
@@ -1605,6 +1655,9 @@ func (s *Server) CloseAllStreams() {
 			closer.CloseAllStreams()
 		}
 	}
+	if bridge := s.getBrowserBridge(); bridge != nil {
+		bridge.CloseAllConnections()
+	}
 }
 
 func (s *Server) consumeWSTicket(ctx context.Context, rawTicket string) (wsTicketEntry, bool) {
@@ -1688,6 +1741,39 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
+		}
+
+		// Single-use short-lived Browser Bridge pairing code (`/api/v1/browser-bridge/ws?token=bbp_...`).
+		if r.URL.Path == browserBridgeWSPath {
+			bridge := s.getBrowserBridge()
+			if bridge == nil {
+				writeJSONError(w, http.StatusServiceUnavailable, "browser bridge is not enabled")
+				return
+			}
+			if !s.browserBridgeOriginAllowed(r) {
+				s.authFailLimiter.record(ip)
+				writeJSONError(w, http.StatusForbidden, "forbidden: origin not allowed for browser bridge")
+				return
+			}
+			rawToken := strings.TrimSpace(r.URL.Query().Get("token"))
+			if rawToken == "" {
+				s.authFailLimiter.record(ip)
+				writeJSONError(w, http.StatusUnauthorized, "unauthorized: missing browser bridge pairing token")
+				return
+			}
+			grant, ok, originMismatch := bridge.ConsumePairingTokenForOrigin(rawToken, strings.TrimSpace(r.Header.Get("Origin")))
+			if originMismatch {
+				s.authFailLimiter.record(ip)
+				writeJSONError(w, http.StatusForbidden, "forbidden: browser bridge pairing token is bound to a different extension origin")
+				return
+			}
+			if !ok {
+				s.authFailLimiter.record(ip)
+				writeJSONError(w, http.StatusUnauthorized, "unauthorized: invalid, expired, or already-used browser bridge pairing token")
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(browserbridge.WithPairingGrant(r.Context(), grant)))
+			return
 		}
 
 		// Single-use short-lived WebSocket ticket (`/ws/events?ticket=wst_...`)
@@ -2006,6 +2092,33 @@ func setNoCacheHTMLHeaders(w http.ResponseWriter) {
 	w.Header().Set("Expires", "0")
 }
 
+func (s *Server) effectiveEmbeddedWebFS() fs.FS {
+	if s != nil && s.cfg.WebFS != nil {
+		return s.cfg.WebFS
+	}
+	if embFS, ok := colabhiveassets.EmbeddedWebDistFS(); ok {
+		return embFS
+	}
+	return nil
+}
+
+func serveEmbeddedFile(w http.ResponseWriter, r *http.Request, fsys fs.FS, name string, isIndex bool) bool {
+	data, err := fs.ReadFile(fsys, name)
+	if err != nil {
+		return false
+	}
+	if isIndex {
+		setNoCacheHTMLHeaders(w)
+	} else if strings.HasPrefix(strings.ToLower(r.URL.Path), "/assets/") {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	}
+	if ct := mime.TypeByExtension(filepath.Ext(name)); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	http.ServeContent(w, r, filepath.Base(name), time.Time{}, bytes.NewReader(data))
+	return true
+}
+
 func (s *Server) handleSPAOrNotFound(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") {
 		writeJSONError(w, http.StatusNotFound, "API endpoint not found: "+r.URL.Path)
@@ -2013,47 +2126,67 @@ func (s *Server) handleSPAOrNotFound(w http.ResponseWriter, r *http.Request) {
 	}
 
 	webDir := strings.TrimSpace(s.cfg.WebDir)
-	if webDir == "" {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"name":    "ColabHive Control Plane",
-			"version": s.cfg.Version,
-			"health":  "/api/v1/health",
-			"mcp":     "/mcp",
-		})
-		return
-	}
-
-	cleanRel := filepath.Clean(strings.TrimPrefix(r.URL.Path, "/"))
-	if cleanRel != "." && cleanRel != "" && !strings.Contains(cleanRel, "..") {
-		candidate := filepath.Join(webDir, cleanRel)
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-			if strings.EqualFold(filepath.Base(candidate), "index.html") {
-				setNoCacheHTMLHeaders(w)
-			} else if strings.HasPrefix(strings.ToLower(r.URL.Path), "/assets/") {
-				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	if webDir != "" {
+		cleanRel := filepath.Clean(strings.TrimPrefix(r.URL.Path, "/"))
+		if cleanRel != "." && cleanRel != "" && !strings.Contains(cleanRel, "..") {
+			candidate := filepath.Join(webDir, cleanRel)
+			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+				if strings.EqualFold(filepath.Base(candidate), "index.html") {
+					setNoCacheHTMLHeaders(w)
+				} else if strings.HasPrefix(strings.ToLower(r.URL.Path), "/assets/") {
+					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				}
+				http.ServeFile(w, r, candidate)
+				return
 			}
-			http.ServeFile(w, r, candidate)
-			return
+			// Never fall back to index.html for missing JS/CSS/font/image assets: returning text/html
+			// for a stale hashed ES module breaks WebView2/browser dynamic imports with a white screen!
+			if isStaticAssetRequestPath(r.URL.Path) {
+				http.NotFound(w, r)
+				return
+			}
 		}
-		// Never fall back to index.html for missing JS/CSS/font/image assets: returning text/html
-		// for a stale hashed ES module breaks WebView2/browser dynamic imports with a white screen!
-		if isStaticAssetRequestPath(r.URL.Path) {
-			http.NotFound(w, r)
-			return
-		}
-	}
 
-	// SPA Fallback for `/`, `/apps`, `/savings`, `/pool`, `/exp`, `/router`, `/cfg`, `/contribute/*`, `/tray`
-	indexPath := filepath.Join(webDir, "index.html")
-	if _, err := os.Stat(indexPath); err == nil {
-		setNoCacheHTMLHeaders(w)
-		http.ServeFile(w, r, indexPath)
+		// SPA Fallback for `/`, `/apps`, `/savings`, `/pool`, `/exp`, `/router`, `/cfg`, `/contribute/*`, `/tray`
+		indexPath := filepath.Join(webDir, "index.html")
+		if _, err := os.Stat(indexPath); err == nil {
+			setNoCacheHTMLHeaders(w)
+			http.ServeFile(w, r, indexPath)
+			return
+		}
+		http.NotFound(w, r)
 		return
 	}
 
-	http.NotFound(w, r)
+	// Standalone single-file binary fallback: serve build-time embedded `web/dist` when present.
+	if embFS := s.effectiveEmbeddedWebFS(); embFS != nil {
+		cleanRel := strings.TrimPrefix(filepath.ToSlash(filepath.Clean("/"+strings.TrimPrefix(r.URL.Path, "/"))), "/")
+		if cleanRel != "" && cleanRel != "." && !strings.Contains(cleanRel, "..") {
+			if info, err := fs.Stat(embFS, cleanRel); err == nil && !info.IsDir() {
+				if serveEmbeddedFile(w, r, embFS, cleanRel, strings.EqualFold(filepath.Base(cleanRel), "index.html")) {
+					return
+				}
+			}
+			if isStaticAssetRequestPath(r.URL.Path) {
+				http.NotFound(w, r)
+				return
+			}
+		}
+		if serveEmbeddedFile(w, r, embFS, "index.html", true) {
+			return
+		}
+		http.NotFound(w, r)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"name":    "ColabHive Control Plane",
+		"version": s.cfg.Version,
+		"health":  "/api/v1/health",
+		"mcp":     "/mcp",
+	})
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

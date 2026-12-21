@@ -14,6 +14,14 @@ const KNOWN_LLM_SLUG_LABELS: Record<string, FriendlyModelLabel> = {
     zh: 'Gemma 4 12B Heretic',
     en: 'Gemma 4 12B Heretic',
   },
+  'qwen4-35b-a3b-uncensored': {
+    zh: 'Qwen4-35B-A3B 无审查旗舰',
+    en: 'Qwen4-35B-A3B Uncensored',
+  },
+  'qwen4-35b-a3b-uncensored-q8': {
+    zh: 'Qwen4-35B-A3B 满血 Q8',
+    en: 'Qwen4-35B-A3B Q8_0',
+  },
   'qwen3-8-27b-abliterated': {
     zh: 'Qwen3.8 27B 去审查版',
     en: 'Qwen3.8 27B Abliterated',

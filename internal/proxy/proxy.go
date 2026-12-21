@@ -25,7 +25,7 @@ import (
 
 const (
 	// DefaultUserAgent is attached consistently across control-plane HTTP and WebSocket handshakes.
-	DefaultUserAgent = "Mozilla/5.0 ColabHive/1.0 colab-cli/0.8.0"
+	DefaultUserAgent = "colab-cli/0.10.0"
 
 	defaultHTTPTimeout      = 30 * time.Second
 	defaultHandshakeTimeout = 20 * time.Second

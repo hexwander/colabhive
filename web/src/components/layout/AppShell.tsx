@@ -62,7 +62,7 @@ import {
   getSSHSlotCounts,
   isAccountHealthCritical,
 } from '../../lib/providers';
-import { isAccountScheduling } from '../../lib/accountOrder';
+import { isAccountEnabledInPool } from '../../lib/accountOrder';
 import { getSSHNodeDisplayState } from '../../lib/sshNodeState';
 import {
   computeAccountCycleTotal as resolveAccountCycleCap,
@@ -1495,12 +1495,22 @@ export function AppShell({
   const isBurning = summary.active_burn_rate_cu_hr > 0;
   const activeLabel = `${summary.active_vms} ${zh ? '运行中' : 'Running'}`;
 
-  // Pooled account ring chips & watchlist alerts ONLY cover actively scheduling accounts
-  // (plus any account currently hosting a live GPU) so disabled/paused/expired accounts
-  // in Account Pool never clutter the top bar, sidebar pool rings, or quota alerts.
+  // Pooled account ring chips & watchlist alerts cover all enabled accounts
+  // (plus any account currently hosting a live GPU) so disabled accounts never
+  // clutter the top bar, while enabled accounts with transient errors (e.g. proxy
+  // or auth issues) remain visible with their alert ring instead of vanishing.
   const supportedAccounts = filterSupportedPoolAccounts(accounts);
+  const poolTotalCount =
+    supportedAccounts.length > 0 ? supportedAccounts.length : summary.accounts_total;
+  const poolSchedulingCount =
+    supportedAccounts.length > 0
+      ? supportedAccounts.filter(isAccountEnabledInPool).length
+      : Math.min(
+          summary.accounts_total,
+          Math.max(summary.accounts_healthy, summary.accounts_working),
+        );
   const schedulingAccounts = supportedAccounts.filter(
-    (acc) => isAccountScheduling(acc) || acc.active_assignments > 0,
+    (acc) => isAccountEnabledInPool(acc) || acc.active_assignments > 0,
   );
   const schedulingAvailableCu =
     supportedAccounts.length > 0
@@ -1687,11 +1697,22 @@ export function AppShell({
       icon: Users,
       trailing: (
         <span className="ch-num text-[11px] text-fg-muted">
-          {summary.accounts_healthy}/{summary.accounts_total}
+          {poolSchedulingCount}/{poolTotalCount}
         </span>
       ),
     },
   ];
+
+  // Count real live sessions in Workbench (excluding stopped/lost/error) so the sidebar
+  // "实验工作台 N 卡" badge always matches the actual sessions visible inside Workbench,
+  // instead of being inflated by disabled accounts' external unadopted browser runtimes.
+  const workbenchActiveGpuCount = useMemo(
+    () =>
+      sessions.filter(
+        (s) => s && s.status !== 'STOPPED' && s.status !== 'LOST' && s.status !== 'ERROR',
+      ).length,
+    [sessions],
+  );
 
   // Collapsible Developer & Advanced Tools group (collapsed by default unless active)
   const devToolItems: FlatNavItem[] = [
@@ -1701,11 +1722,11 @@ export function AppShell({
       href: '/exp',
       label: t('nav.workbench'),
       icon: TerminalSquare,
-      liveDot: summary.active_vms > 0 ? (isBurning ? 'coral' : 'emerald') : undefined,
+      liveDot: workbenchActiveGpuCount > 0 ? (isBurning ? 'coral' : 'emerald') : undefined,
       trailing:
-        summary.active_vms > 0 ? (
+        workbenchActiveGpuCount > 0 ? (
           <span className="ch-num text-[11px] font-medium text-fg-secondary">
-            {summary.active_vms} {zh ? '卡' : 'GPU'}
+            {workbenchActiveGpuCount} {zh ? '卡' : 'GPU'}
           </span>
         ) : undefined,
     },
@@ -2818,8 +2839,8 @@ export function AppShell({
                             : `All Pooled Accounts (${allAccountRingChips.length})`}
                         </div>
                         <div className="ch-num text-[11px] text-fg-muted mt-0.5">
-                          {summary.accounts_healthy}/{summary.accounts_total}{' '}
-                          {zh ? '健康可用' : 'healthy'} · {activeLabel}
+                          {poolSchedulingCount}/{poolTotalCount}{' '}
+                          {zh ? '参与调度' : 'scheduling'} · {activeLabel}
                         </div>
                       </div>
                       <div className="ch-num text-[13px] font-semibold text-fg shrink-0">

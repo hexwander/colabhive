@@ -688,8 +688,8 @@ export function LandingPage() {
                 </h3>
                 <p className="text-[13.5px] leading-relaxed text-fg-secondary">
                   {zh
-                    ? '精选 2026 年 11 月社区最热 Heretic / Abliterated 正交去审查 GGUF 模型（DeepSeek-V4.1-Flash-1017、GLM-5.3-Flash、Qwen3.8-Flash-Next、Qwen3.8-27B、Gemma 4 及任意 Hugging Face 链接），一键部署到池内免费 T4 或 96GB G4 显卡，本机直接暴露标准 OpenAI / Anthropic / Ollama /v1 接口，直连 SillyTavern 酒馆、Cherry Studio 与 Cursor。'
-                    : '1-click top Nov 2026 uncensored GGUFs (DeepSeek-V4.1-Flash-1017, GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen3.8-27B, Gemma 4, or any hf.co repo) on Free T4 to 96GB G4 GPUs, exposing private OpenAI / Anthropic / Ollama /v1 endpoints for SillyTavern, Cherry Studio & Cursor.'}
+                    ? '精选 2026 年 12 月社区最热 Qwen4-35B-A3B 与 Heretic / Abliterated 正交去审查 GGUF 模型（Qwen4-35B-A3B、DeepSeek-V4.1-Flash、GLM-5.3-Flash、Qwen3.8-27B、Gemma 4 及任意 Hugging Face 链接），一键部署到池内免费 T4、A100 或 96GB G4 显卡，本机直接暴露标准 OpenAI / Anthropic / Ollama /v1 接口，直连 SillyTavern 酒馆、Cherry Studio 与 Cursor。'
+                    : '1-click top Dec 2026 uncensored GGUFs (Qwen4-35B-A3B, DeepSeek-V4.1-Flash, GLM-5.3-Flash, Qwen3.8-27B, Gemma 4, or any hf.co repo) on Free T4, A100 & 96GB G4 GPUs, exposing private OpenAI / Anthropic / Ollama /v1 endpoints for SillyTavern, Cherry Studio & Cursor.'}
                 </p>
               </div>
               <button

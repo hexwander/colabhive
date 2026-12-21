@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ColabHive Browser Connector</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body data-state="disconnected">
+    <main class="popup">
+      <header class="hero">
+        <div class="hero-stars" aria-hidden="true"></div>
+        <div class="hero-top">
+          <div class="brand">
+            <span class="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 32 32" fill="none">
+                <defs>
+                  <linearGradient id="ch-gold" x1="4" y1="3" x2="28" y2="29" gradientUnits="userSpaceOnUse">
+                    <stop stop-color="#FFD58A" />
+                    <stop offset="0.55" stop-color="#F59E0B" />
+                    <stop offset="1" stop-color="#E5533D" />
+                  </linearGradient>
+                </defs>
+                <path d="M16 2.6 27.6 9.3v13.4L16 29.4 4.4 22.7V9.3L16 2.6Z" fill="url(#ch-gold)" />
+                <path d="M16 7.4 23.3 11.6v8.8L16 24.6l-7.3-4.2v-8.8L16 7.4Z" fill="#111110" fill-opacity=".9" />
+                <circle cx="16" cy="13.2" r="2.1" fill="#FFF7E6" />
+                <circle cx="12.2" cy="19.2" r="1.7" fill="#FCD34D" />
+                <circle cx="19.8" cy="19.2" r="1.7" fill="#FCD34D" />
+                <path d="M16 15.2v2.2M14.2 18.3l1.2-1.1M17.8 18.3l-1.2-1.1" stroke="#FFF7E6" stroke-width="1.2" stroke-linecap="round" />
+              </svg>
+            </span>
+            <div class="brand-text">
+              <h1>ColabHive</h1>
+              <p class="subtitle">Browser Bridge · Multi-Account</p>
+            </div>
+          </div>
+          <span id="status-badge" class="badge badge-disconnected">Disconnected</span>
+        </div>
+        <div class="hero-bottom">
+          <span class="hero-kicker">REAL-BROWSER GPU CHANNEL</span>
+          <span class="hero-orbit"><i></i><i></i><i></i></span>
+        </div>
+      </header>
+
+      <section class="card status-card" aria-live="polite">
+        <div class="status-row">
+          <span class="row-label">Status</span>
+          <span id="status-detail" class="value">Not connected</span>
+        </div>
+        <div id="sessions-wrap" class="sessions-wrap" hidden>
+          <ul id="sessions-list" class="sessions-list"></ul>
+        </div>
+        <div class="status-row" id="single-tab-row">
+          <span class="row-label">Colab tab</span>
+          <span id="tab-detail" class="value value-wrap">Checking…</span>
+        </div>
+        <p id="tab-warning" class="warning" hidden></p>
+        <p id="error-text" class="error" hidden></p>
+      </section>
+
+      <section class="card connect-card" id="local-card">
+        <div class="card-head">
+          <div>
+            <p class="eyebrow">LOCAL DESKTOP · MULTI-ACCOUNT</p>
+            <h2>One-click connect</h2>
+          </div>
+          <span id="local-status" class="mini-pill">Checking…</span>
+        </div>
+
+        <label class="field">
+          <span class="field-label">ColabHive server</span>
+          <input id="server-url" type="url" placeholder="http://127.0.0.1:7860" autocomplete="off" spellcheck="false" />
+        </label>
+
+        <label class="field" id="local-account-field" hidden>
+          <span class="field-label">选择要接入的 Google Colab 账号（可连多个）</span>
+          <span class="select-shell">
+            <select id="local-account"></select>
+          </span>
+        </label>
+
+        <div class="actions">
+          <button id="local-connect-btn" type="button" class="primary" disabled data-mode="idle">一键连接（无需配对码）</button>
+          <button id="disconnect-btn" type="button" class="secondary" hidden>Disconnect all</button>
+        </div>
+
+        <p class="hint" id="local-hint">
+          支持单浏览器同时挂多个 Google 账号并发抢卡：为每个账号自动分配独立 Colab 标签页与 authuser，无需配对码。
+        </p>
+      </section>
+
+      <footer class="footnote">
+        <span class="foot-lock" aria-hidden="true"></span>
+        <span>Cookies stay in your browser · Multi-account local bridge</span>
+      </footer>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>

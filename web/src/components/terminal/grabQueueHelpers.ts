@@ -15,6 +15,17 @@ export function isGrabTicketActive(tk: GPUGrabTicket | null | undefined): boolea
   return Boolean(tk && (tk.status === 'QUEUED' || tk.status === 'PROBING'));
 }
 
+export function isTicketLargeVRAMFallbackUnlockable(
+  tk: GPUGrabTicket | null | undefined,
+): boolean {
+  if (!tk || !isGrabTicketActive(tk) || tk.provider === 'ssh') return false;
+  if (tk.accelerator !== 'G4' && tk.accelerator !== 'H100' && tk.accelerator !== 'A100') {
+    return false;
+  }
+  if (tk.strict_gpu || !tk.auto_fallback) return true;
+  return tk.accelerator === 'A100' && (tk.min_vram_gb ?? 0) > 40;
+}
+
 export function getGrabTicketTitle(tk: GPUGrabTicket): string {
   const candidates = [tk.name, tk.lease_task, tk.lease_holder, tk.id];
   for (const c of candidates) {
@@ -123,6 +134,27 @@ export function humanizeGrabTicket(tk: GPUGrabTicket, isZh: boolean): HumanizedG
   }
 
   if (tk.status === 'PROBING') {
+    const isA100PoolSwitch =
+      combined.includes('a100 80gb high_ram') ||
+      combined.includes('a100 40gb standard') ||
+      combined.includes('alternate pool') ||
+      (combined.includes('a100') &&
+        combined.includes('80gb') &&
+        combined.includes('40gb') &&
+        combined.includes('fallback'));
+    if (isA100PoolSwitch) {
+      return {
+        phase: 'probing',
+        reasonTag: isZh ? '双池交替' : 'Dual-pool Fallback',
+        tone: 'sky',
+        headline: isZh
+          ? `A100 80GB / 40GB 双池自动交替探测中（第 ${Math.max(1, tk.attempts)} 轮）`
+          : `Alternating A100 80GB / 40GB capacity pools (attempt #${Math.max(1, tk.attempts)})`,
+        advice: isZh
+          ? 'Google 将 A100 80GB（High-RAM）与 A100 40GB（Standard）放在独立容量池。遇到缺卡时 ColabHive 会在两个池之间自动交替探测，避免在单一缺货池上反复等待；若要求 >40GB 显存或开启严格锁定，则仍只等待 A100 80GB。'
+          : 'Google keeps A100 80GB (High-RAM) and A100 40GB (Standard) in separate capacity pools. ColabHive alternates between them after capacity errors instead of stalling on one pool; requests requiring >40GB VRAM or strict locks still wait for A100 80GB only.',
+      };
+    }
     return {
       phase: 'probing',
       reasonTag: isZh ? '探测中' : 'Probing',
@@ -137,6 +169,24 @@ export function humanizeGrabTicket(tk: GPUGrabTicket, isZh: boolean): HumanizedG
   }
 
   // Status === 'QUEUED' — classify the wait reason cleanly
+  if (
+    combined.includes('active high-tier') ||
+    combined.includes('high-tier gpu session') ||
+    combined.includes('1 per account cap')
+  ) {
+    return {
+      phase: 'queued',
+      reasonTag: isZh ? '高配占用' : 'High-tier Busy',
+      tone: 'amber',
+      headline: isZh
+        ? '可用账号都已持有活跃高配卡（每账号上限 1 张），等待释放后自动继续'
+        : 'Eligible accounts already hold a live high-tier GPU (1 per account) — waiting for a release',
+      advice: isZh
+        ? 'Google 高峰期每账号最多同时持有 1 张 G4 / H100 / A100。ColabHive 会自动跳过已有活跃高配会话的账号，避免重复探测触发 412；任一账号释放高配卡或热池归还后会自动继续抢卡。'
+        : 'At peak Google allows one active G4/H100/A100 per account. ColabHive automatically skips accounts that already hold a live high-tier session (avoiding redundant 412 probes) and resumes as soon as one is released or returned to the warm pool.',
+    };
+  }
+
   if (combined.includes('trying next free account immediately')) {
     return {
       phase: 'queued',

@@ -169,6 +169,8 @@ export function WorkbenchPage({
   const [cancellingGrabId, setCancellingGrabId] = useState<string | null>(null);
   const [unpinningGrabId, setUnpinningGrabId] = useState<string | null>(null);
   const [unpinningAllGrabs, setUnpinningAllGrabs] = useState<boolean>(false);
+  const [unlockingFallbackGrabId, setUnlockingFallbackGrabId] = useState<string | null>(null);
+  const [unlockingAllFallbackGrabs, setUnlockingAllFallbackGrabs] = useState<boolean>(false);
   const [requeueingGrabId, setRequeueingGrabId] = useState<string | null>(null);
   const [selectedGrabTicketId, setSelectedGrabTicketId] = useState<string | null>(null);
   const [showGrabModal, setShowGrabModal] = useState(false);
@@ -1175,6 +1177,102 @@ export function WorkbenchPage({
     }
   };
 
+  const handleExtendWarmPool = async (target: RuntimeSession, addMin = 30) => {
+    if (!target?.id || !target.warm_pool_held) return;
+    const busyKey = `warm-extend:${target.id}`;
+    setActionBusy(busyKey);
+    try {
+      let updatedUntil: string | undefined;
+      if (!isOfflineDemo) {
+        const updated = await api.extendSessionWarmPool(target.id, addMin);
+        updatedUntil = updated.warm_pool_until;
+        setSessions((prev) =>
+          prev.map((s) => (s.id === target.id ? { ...s, ...updated } : s)),
+        );
+        await fetchWorkbenchState();
+        onSessionsSynced?.();
+      } else {
+        const now = Date.now();
+        const curMs = target.warm_pool_until ? Date.parse(target.warm_pool_until) : NaN;
+        const baseMs = !Number.isNaN(curMs) && curMs > now ? curMs : now;
+        const nextMs = Math.min(now + 360 * 60_000, baseMs + addMin * 60_000);
+        updatedUntil = new Date(nextMs).toISOString();
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === target.id
+              ? {
+                  ...s,
+                  warm_pool_held: true,
+                  warm_pool_until: updatedUntil,
+                }
+              : s,
+          ),
+        );
+      }
+      const remMin = updatedUntil
+        ? Math.max(1, Math.ceil((Date.parse(updatedUntil) - Date.now()) / 60_000))
+        : addMin;
+      const remText =
+        remMin >= 60
+          ? `${Math.floor(remMin / 60)}h${remMin % 60 > 0 ? ` ${remMin % 60}m` : ''}`
+          : `${remMin}m`;
+      setToastBanner({
+        tone: 'emerald',
+        text: isZh
+          ? `已为 ${target.name} 热池保活续期 +${addMin} 分钟（当前剩余 ${remText}，上限 6h）`
+          : `Extended Warm Pool protection for ${target.name} by +${addMin}m (${remText} left, max 6h)`,
+      });
+    } catch (err) {
+      setToastBanner({
+        tone: 'danger',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleAdoptExternalSession = async (target: RuntimeSession, holdWarmMin = 60) => {
+    if (!target?.id || !target.adopted_external) return;
+    const busyKey = `adopt-managed:${target.id}`;
+    setActionBusy(busyKey);
+    try {
+      let updated: RuntimeSession | undefined;
+      if (!isOfflineDemo) {
+        updated = await api.adoptSessionToManaged(target.id, holdWarmMin);
+        setSessions((prev) =>
+          prev.map((s) => (s.id === target.id ? { ...s, ...updated } : s)),
+        );
+        await fetchWorkbenchState();
+        onSessionsSynced?.();
+      } else {
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === target.id ? { ...s, adopted_external: false } : s,
+          ),
+        );
+      }
+      const inWarm = Boolean(updated?.warm_pool_held);
+      setToastBanner({
+        tone: 'emerald',
+        text: isZh
+          ? inWarm
+            ? `已接管 ${target.name} 并纳入热池保活（+${holdWarmMin}m，支持手动续期与 0ms 接力，关掉浏览器也不会掉卡）`
+            : `已将 ${target.name} 转为 ColabHive 托管（已开启防掉线自动保活，当前任务/租约不受影响，关掉浏览器也不会掉卡）`
+          : inWarm
+            ? `Adopted ${target.name} into ColabHive Warm Pool (+${holdWarmMin}m, extendable & safe to close browser)`
+            : `Adopted ${target.name} into ColabHive management (full auto keep-alive active, safe to close browser)`,
+      });
+    } catch (err) {
+      setToastBanner({
+        tone: 'danger',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
   const handleUnlockAllWorkbenchSessions = async () => {
     const targets = workbenchLockedSessions;
     if (targets.length === 0 || unlockingAllWorkbench) return;
@@ -1487,6 +1585,89 @@ export function WorkbenchPage({
       });
     } finally {
       setUnpinningAllGrabs(false);
+    }
+  }, [isOfflineDemo, isZh]);
+
+  const handleEnableFallbackGrabTicket = useCallback(
+    async (ticketId: string) => {
+      setUnlockingFallbackGrabId(ticketId);
+      try {
+        if (isOfflineDemo) {
+          setGrabTickets((prev) =>
+            prev.map((item) =>
+              item.id === ticketId
+                ? { ...item, strict_gpu: false, auto_fallback: true, min_vram_gb: 40 }
+                : item,
+            ),
+          );
+        } else {
+          const res = await api.enableGrabTicketFallback(ticketId);
+          grabSeqRef.current += 1;
+          setGrabTickets((prev) =>
+            prev.map((item) => (item.id === ticketId && res?.ticket ? res.ticket : item)),
+          );
+        }
+        setToastBanner({
+          tone: 'emerald',
+          text: isZh
+            ? '已开启大显存互降级（G4/H100 ↔ A100 ≥40GB，绝不降到 L4/T4，保留原排队单号）'
+            : 'Large-VRAM fallback enabled (G4/H100 ↔ A100 ≥40GB, never drops to L4/T4)',
+        });
+      } catch (err) {
+        setToastBanner({
+          tone: 'danger',
+          text:
+            err instanceof Error && err.message
+              ? err.message
+              : isZh
+                ? '开启大显存互降级失败，请稍后重试'
+                : 'Failed to enable large-VRAM fallback',
+        });
+      } finally {
+        setUnlockingFallbackGrabId(null);
+      }
+    },
+    [isOfflineDemo, isZh],
+  );
+
+  const handleEnableFallbackAllGrabTickets = useCallback(async () => {
+    setUnlockingAllFallbackGrabs(true);
+    try {
+      if (isOfflineDemo) {
+        setGrabTickets((prev) =>
+          prev.map((item) =>
+            item.provider !== 'ssh' &&
+            (item.accelerator === 'G4' || item.accelerator === 'H100' || item.accelerator === 'A100')
+              ? { ...item, strict_gpu: false, auto_fallback: true, min_vram_gb: 40 }
+              : item,
+          ),
+        );
+      } else {
+        const res = await api.enableAllGrabTicketsFallback();
+        grabSeqRef.current += 1;
+        const byId = new Map((res?.tickets || []).map((t) => [t.id, t]));
+        if (byId.size > 0) {
+          setGrabTickets((prev) => prev.map((item) => byId.get(item.id) ?? item));
+        }
+        setToastBanner({
+          tone: 'emerald',
+          text: isZh
+            ? `已为 ${res?.unlocked_count ?? byId.size} 张锁死大卡开启互降级（G4/H100 ↔ A100 ≥40GB，不降 L4/T4）`
+            : `Enabled ≥40GB flagship fallback on ${res?.unlocked_count ?? byId.size} ticket(s)`,
+        });
+      }
+    } catch (err) {
+      setToastBanner({
+        tone: 'danger',
+        text:
+          err instanceof Error && err.message
+            ? err.message
+            : isZh
+              ? '批量开启大显存互降级失败，请稍后重试'
+              : 'Failed to enable large-VRAM fallback on tickets',
+      });
+    } finally {
+      setUnlockingAllFallbackGrabs(false);
     }
   }, [isOfflineDemo, isZh]);
 
@@ -2217,11 +2398,15 @@ export function WorkbenchPage({
                   cancellingId={cancellingGrabId}
                   unpinningId={unpinningGrabId}
                   unpinningAll={unpinningAllGrabs}
+                  unlockingFallbackId={unlockingFallbackGrabId}
+                  unlockingFallbackAll={unlockingAllFallbackGrabs}
                   isZh={isZh}
                   onSelectTicket={(tid) => setSelectedGrabTicketId(tid)}
                   onCancelTicket={(tid) => void handleCancelGrabTicket(tid)}
                   onUnpinTicket={(tid) => void handleUnpinGrabTicket(tid)}
                   onUnpinAllTickets={() => void handleUnpinAllGrabTickets()}
+                  onEnableFallbackTicket={(tid) => void handleEnableFallbackGrabTicket(tid)}
+                  onEnableFallbackAllTickets={() => void handleEnableFallbackAllGrabTickets()}
                   onJumpToSession={handleJumpToSessionFromGrab}
                   onOpenSubmitModal={() => setShowGrabModal(true)}
                 />
@@ -2456,9 +2641,48 @@ export function WorkbenchPage({
                                   </StatusPill>
                                 )}
                                 {sess.warm_pool_held && (
-                                  <StatusPill tone="amber" size="xs" icon={<Flame />} mono>
-                                    <WarmPoolCountdownLabel untilIso={sess.warm_pool_until} zh={isZh} />
-                                  </StatusPill>
+                                  <>
+                                    <StatusPill tone="amber" size="xs" icon={<Flame />} mono>
+                                      <WarmPoolCountdownLabel untilIso={sess.warm_pool_until} zh={isZh} />
+                                    </StatusPill>
+                                    <span
+                                      role="button"
+                                      tabIndex={0}
+                                      aria-disabled={actionBusy !== null}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        if (actionBusy !== null) return;
+                                        void handleExtendWarmPool(sess, 30);
+                                      }}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter' || e.key === ' ') {
+                                          e.preventDefault();
+                                          e.stopPropagation();
+                                          if (actionBusy !== null) return;
+                                          void handleExtendWarmPool(sess, 30);
+                                        }
+                                      }}
+                                      title={
+                                        isZh
+                                          ? '立即为该热池卡续期 +30 分钟（不重启内核、可连续叠加至最长 6 小时）'
+                                          : 'Extend Warm Pool protection by +30m (no kernel restart, stackable up to 6h)'
+                                      }
+                                      className={cn(
+                                        'inline-flex items-center gap-0.5 rounded-full border px-2 py-0.5 text-[10.5px] font-medium font-mono transition-colors select-none',
+                                        actionBusy === `warm-extend:${sess.id}`
+                                          ? 'border-[var(--amber-border)] bg-[var(--amber-soft)] text-[var(--amber)] opacity-70 cursor-wait'
+                                          : 'border-[var(--amber-border)] bg-surface-2 text-[var(--amber)] hover:bg-[var(--amber-soft)] cursor-pointer',
+                                      )}
+                                    >
+                                      {actionBusy === `warm-extend:${sess.id}`
+                                        ? isZh
+                                          ? '续期中…'
+                                          : 'Extending…'
+                                        : isZh
+                                          ? '+30m 续期'
+                                          : '+30m'}
+                                    </span>
+                                  </>
                                 )}
                                 {(() => {
                                   const lifeLbl = formatSessionLifetimeLabel(sess, isZh);
@@ -2501,9 +2725,45 @@ export function WorkbenchPage({
                                   </StatusPill>
                                 )}
                                 {sess.adopted_external && (
-                                  <StatusPill tone="sky" size="xs" dot>
-                                    {isZh ? '云端在跑实例（已自动同步）' : 'Synced Cloud VM'}
-                                  </StatusPill>
+                                  <>
+                                    <StatusPill tone="sky" size="xs" dot>
+                                      {isZh ? '云端在跑实例（已自动同步）' : 'Synced Cloud VM'}
+                                    </StatusPill>
+                                    {sess.status !== 'STOPPED' && sess.status !== 'LOST' && (
+                                      <span
+                                        role="button"
+                                        tabIndex={0}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          if (actionBusy !== null) return;
+                                          void handleAdoptExternalSession(sess, 60);
+                                        }}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter' || e.key === ' ') {
+                                            e.preventDefault();
+                                            e.stopPropagation();
+                                            if (actionBusy !== null) return;
+                                            void handleAdoptExternalSession(sess, 60);
+                                          }
+                                        }}
+                                        title={
+                                          isZh
+                                            ? '一键接管到 ColabHive 托管：不中断当前任务与租约，开启防掉线保活、支持热池续期与 Agent 0ms 接力'
+                                            : 'Adopt browser VM into ColabHive management without restarting kernel (enables auto keep-alive & warm-pool extension)'
+                                        }
+                                        className="inline-flex items-center gap-0.5 rounded-full border border-[var(--emerald-border)] bg-[var(--emerald-bg)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--emerald-text)] hover:brightness-95 transition-all cursor-pointer"
+                                      >
+                                        <ShieldCheck className="w-2.5 h-2.5 shrink-0" />
+                                        {actionBusy === `adopt-managed:${sess.id}`
+                                          ? isZh
+                                            ? '接管中…'
+                                            : 'Adopting…'
+                                          : isZh
+                                            ? '接管托管'
+                                            : 'Adopt'}
+                                      </span>
+                                    )}
+                                  </>
                                 )}
                                 {sess.notebook_name && (
                                   <span
@@ -2565,9 +2825,11 @@ export function WorkbenchPage({
                 liveSessions={liveSessions}
                 cancelling={cancellingGrabId === selectedGrabTicket.id}
                 requeueing={requeueingGrabId === selectedGrabTicket.id}
+                unlockingFallback={unlockingFallbackGrabId === selectedGrabTicket.id}
                 isZh={isZh}
                 onCancel={() => void handleCancelGrabTicket(selectedGrabTicket.id)}
                 onRequeue={() => void handleRequeueGrabTicket(selectedGrabTicket)}
+                onEnableFallback={() => void handleEnableFallbackGrabTicket(selectedGrabTicket.id)}
                 onJumpToSession={handleJumpToSessionFromGrab}
                 onDeployApp={(sid) => {
                   setPendingReuseSessionId(sid);
@@ -3169,6 +3431,61 @@ export function WorkbenchPage({
                         </ActionButton>
                       );
                     })()}
+                  {!viewingAllShards &&
+                    activeSession &&
+                    activeSession.warm_pool_held && (
+                      <>
+                        <ActionButton
+                          variant="secondary"
+                          size="sm"
+                          icon={<Clock />}
+                          loading={actionBusy === `warm-extend:${activeSession.id}`}
+                          disabled={actionBusy !== null}
+                          onClick={() => void handleExtendWarmPool(activeSession, 30)}
+                          title={
+                            isZh
+                              ? '热池保活续期 +30 分钟（不重启内核、保留当前锁/缓存，最长可叠加至 6 小时）'
+                              : 'Extend Warm Pool protection by +30m (no kernel restart, stackable up to 6h)'
+                          }
+                        >
+                          {isZh ? '续期 +30m' : 'Extend +30m'}
+                        </ActionButton>
+                        <ActionButton
+                          variant="secondary"
+                          size="sm"
+                          disabled={actionBusy !== null}
+                          onClick={() => void handleExtendWarmPool(activeSession, 60)}
+                          title={
+                            isZh
+                              ? '热池保活续期 +1 小时（最长可叠加至 6 小时）'
+                              : 'Extend Warm Pool protection by +1h (stackable up to 6h)'
+                          }
+                        >
+                          {isZh ? '+1h' : '+1h'}
+                        </ActionButton>
+                      </>
+                    )}
+                  {!viewingAllShards &&
+                    activeSession &&
+                    activeSession.adopted_external &&
+                    activeSession.status !== 'STOPPED' &&
+                    activeSession.status !== 'LOST' && (
+                      <ActionButton
+                        variant="secondary"
+                        size="sm"
+                        icon={<ShieldCheck />}
+                        loading={actionBusy === `adopt-managed:${activeSession.id}`}
+                        disabled={actionBusy !== null}
+                        onClick={() => void handleAdoptExternalSession(activeSession, 60)}
+                        title={
+                          isZh
+                            ? '将浏览器开出的 GPU 无缝接管为 ColabHive 托管实例（不重启内核、不中断现有任务或租约，支持自动保活、热池保护与 +30m 续期）'
+                            : 'Promote this browser-started GPU into ColabHive management without restarting kernel (unlocks full keep-alive, warm pool & +30m extension)'
+                        }
+                      >
+                        {isZh ? '接管托管（保活+续期）' : 'Adopt & Protect'}
+                      </ActionButton>
+                    )}
                   {!viewingAllShards &&
                     activeSession &&
                     !activeSession.warm_pool_held &&

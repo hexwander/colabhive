@@ -31,7 +31,7 @@ var (
 	paramSizeBillionsRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:(\d+)x)?(\d+(?:\.\d+)?)b(?:$|[^a-z0-9])`)
 )
 
-// curatedCatalog holds the verified November 2026 highest-downloaded community uncensored
+// curatedCatalog holds the verified December 2026 highest-downloaded community uncensored
 // (Heretic / Abliterated / GSQ-RCO orthogonal refusal-ablation) open-weight GGUF lineup on Hugging Face.
 // Can be overridden or extended at runtime via `<dataDir>/llm_catalog.json` or `COLABHIVE_LLM_CATALOG_PATH`.
 var curatedCatalog = []models.LLMModelSpec{
@@ -70,6 +70,42 @@ var curatedCatalog = []models.LLMModelSpec{
 		OllamaTag:       "hf.co/culturerevolt/gemma-4-12b-heretic-abliterated-GGUF:Q4_K_M",
 		HuggingFaceRepo: "culturerevolt/gemma-4-12b-heretic-abliterated-GGUF",
 		Tags:            []string{"uncensored", "heretic", "free-gpu", "creative-rp"},
+	},
+	{
+		ID:              "qwen4-35b-a3b-uncensored",
+		DisplayName:     "Qwen4-35B-A3B Uncensored · Dec 2026 Flagship MoE (Q4_K_M)",
+		DisplayNameZh:   "Qwen4-35B-A3B Uncensored · 2026.12 最新无审查旗舰 (Q4_K_M)",
+		ProviderFamily:  "Qwen",
+		Summary:         "Alibaba Qwen4-35B-A3B (3B active MoE, native 1M ctx & vision mmproj) refusal-ablated via OpenUncensored with ggml-org recipe (8M+ HF downloads, 33.5 GB single-file Q4_K_M, verified Ollama direct-pull) — blazing reasoning, coding & unfiltered prose on A100 / 96GB G4.",
+		SummaryZh:       "阿里最新 Qwen4-35B-A3B（仅激活 3B 参数极速 MoE、原生 1M 上下文 + 多模态视觉）OpenUncensored 正交去审查版（HF 800 万+下载、单文件 33.5 GB Q4_K_M，Ollama 原生直拉校验通过），单张 A100 40G/80G 或 96GB G4 满速畅跑。",
+		ParameterSize:   "35B-A3B MoE",
+		Quantization:    "Q4_K_M",
+		ContextLength:   131072,
+		MinVRAMGB:       36,
+		RecommendedGPU:  models.AcceleratorA100,
+		FreeTierReady:   false,
+		DefaultEngine:   models.LLMEngineOllama,
+		OllamaTag:       "hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M",
+		HuggingFaceRepo: "OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF",
+		Tags:            []string{"uncensored", "qwen4", "hot-top1", "multimodal"},
+	},
+	{
+		ID:              "qwen4-35b-a3b-uncensored-q8",
+		DisplayName:     "Qwen4-35B-A3B Uncensored Q8_0 · Lossless 8-Bit Single-G4 Flagship",
+		DisplayNameZh:   "Qwen4-35B-A3B Uncensored Q8_0 · 满血无损 8-bit 单卡旗舰",
+		ProviderFamily:  "Qwen",
+		Summary:         "Near-lossless Q8_0 single-file build of OpenUncensored Qwen4-35B-A3B (55.3 GB + BF16 vision mmproj, verified Ollama direct-pull) — fits 100% in single 96GB Blackwell G4 / 80GB H100 VRAM with massive long-context KV cache headroom.",
+		SummaryZh:       "OpenUncensored Qwen4-35B-A3B 满血近无损 Q8_0 单文件版（55.3 GB + 原生视觉投影，Ollama 原生直拉校验通过），完整装进单张 96GB G4 / 80GB H100 显存并留出超大长文本 KV 空间，代码、推理与创作零量化折损。",
+		ParameterSize:   "35B-A3B MoE",
+		Quantization:    "Q8_0",
+		ContextLength:   131072,
+		MinVRAMGB:       60,
+		RecommendedGPU:  models.AcceleratorG4,
+		FreeTierReady:   false,
+		DefaultEngine:   models.LLMEngineOllama,
+		OllamaTag:       "hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q8_0",
+		HuggingFaceRepo: "OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF",
+		Tags:            []string{"uncensored", "qwen4", "q8-lossless", "96gb-g4"},
 	},
 	{
 		ID:              "qwen3.8-27b-abliterated",
@@ -199,7 +235,7 @@ var curatedCatalog = []models.LLMModelSpec{
 	},
 }
 
-// DefaultCatalog returns a defensive copy of the 8 curated Nov 2026 uncensored open-weight LLM specs.
+// DefaultCatalog returns a defensive copy of the 11 curated Dec 2026 uncensored open-weight LLM specs.
 func DefaultCatalog() []models.LLMModelSpec {
 	return cloneCatalogSpecs(curatedCatalog)
 }
@@ -587,6 +623,16 @@ func inferCustomModelHardware(normTag string) (gpu models.AcceleratorType, freeR
 		rawLabel = "Custom"
 	}
 
+	lowerTag := strings.ToLower(normTag)
+	if strings.Contains(lowerTag, "qwen4") && strings.Contains(lowerTag, "35b") {
+		// Qwen4-35B-A3B includes a ~20.5B Per-Layer N-gram Embedding (PLE) table (~56.8B total):
+		// Q8_0 is ~55.3 GB (G4/H100), Q6_K is ~47.5 GB (G4/A100-80G), Q4_K_M is ~33.5 GB (A100 40GB+).
+		if strings.Contains(lowerTag, ":q8") || strings.Contains(lowerTag, ":q6") || strings.Contains(lowerTag, ":bf16") || strings.Contains(lowerTag, ":f16") {
+			return models.AcceleratorG4, false, 60, "35B-A3B MoE"
+		}
+		return models.AcceleratorA100, false, 36, "35B-A3B MoE"
+	}
+
 	switch {
 	case maxBillions >= 48:
 		// e.g. 70B, 72B, 104B, 123B, 405B, 8x22B
@@ -648,6 +694,10 @@ func EstimatedModelBytes(spec models.LLMModelSpec) int64 {
 		return 5700000000
 	case "gemma4-12b-heretic":
 		return 6870000000
+	case "qwen4-35b-a3b-uncensored":
+		return 34380000000
+	case "qwen4-35b-a3b-uncensored-q8":
+		return 56160000000
 	case "qwen3.8-27b-abliterated":
 		return 15410000000
 	case "qwen3.8-27b-heretic-coder":

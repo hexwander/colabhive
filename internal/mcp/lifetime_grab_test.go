@@ -502,3 +502,48 @@ func TestMCPGrabGPUSoftPreferredColabAccountAndStrictAccountOption(t *testing.T)
 		t.Fatalf("expected group: selector to stay AccountSelector, got %+v", captured[3])
 	}
 }
+
+func TestMCPMinVRAMGBWiredToGrabAndAutoForcesHighMemOnA100(t *testing.T) {
+	ctx := context.Background()
+	var captured []models.GPUGrabRequest
+	rt := &grabberAndQueueMockRuntime{
+		grabberMockRuntime: newGrabberMockRuntime(),
+		submitFn: func(_ context.Context, req models.GPUGrabRequest) (*models.GPUGrabTicket, bool, error) {
+			captured = append(captured, req)
+			now := time.Now().UTC()
+			return &models.GPUGrabTicket{
+				ID:          "grab_vram_1",
+				Accelerator: req.Accelerator,
+				HighMem:     req.HighMem,
+				MinVRAMGB:   req.MinVRAMGB,
+				Status:      models.GrabTicketQueued,
+				CreatedAt:   now,
+				UpdatedAt:   now,
+				ExpiresAt:   now.Add(30 * time.Minute),
+			}, false, nil
+		},
+	}
+	srv := NewServer(nil, rt, nil, nil)
+	cctx := callContext{stickyKey: "agent-vram", clientName: "tester"}
+
+	// 1. Passing min_vram_gb=80 on A100 with high_mem=false auto-promotes HighMem=true & forwards MinVRAMGB=80!
+	_, _, err := srv.toolGrabGPU(ctx, cctx, map[string]any{
+		"gpu":         "A100",
+		"high_mem":    false,
+		"min_vram_gb": float64(80),
+	})
+	if err != nil {
+		t.Fatalf("toolGrabGPU min_vram_gb=80 failed: %v", err)
+	}
+	if len(captured) != 1 || captured[0].MinVRAMGB != 80 || !captured[0].HighMem {
+		t.Fatalf("expected MinVRAMGB=80 and auto-promoted HighMem=true, got %+v", captured[0])
+	}
+
+	// 2. Out-of-range min_vram_gb returns clean validation error.
+	if _, _, err := srv.toolGrabGPU(ctx, cctx, map[string]any{
+		"gpu":         "A100",
+		"min_vram_gb": float64(-1),
+	}); err == nil {
+		t.Fatal("expected error for negative min_vram_gb")
+	}
+}

@@ -27,6 +27,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 
+	"github.com/colabhive/colabhive/internal/browserbridge"
 	"github.com/colabhive/colabhive/internal/events"
 	"github.com/colabhive/colabhive/internal/mcp"
 	"github.com/colabhive/colabhive/internal/mockcolab"
@@ -43,7 +44,7 @@ import (
 const maxStdioBridgeBytes = 64 << 20 // 64 MiB max JSON-RPC line / HTTP bridge response
 
 var (
-	version   = "1.3.0"
+	version   = "1.4.0"
 	commit    = "dev"
 	buildDate = "unknown"
 )
@@ -82,6 +83,10 @@ func runMain(
 			return runServe(ctx, args[1:], errOut)
 		case "mcp":
 			return runMCPStdio(ctx, args[1:], in, out, errOut)
+		case "browser-host":
+			return runBrowserHost(ctx, args[1:], out, errOut)
+		case "browser-pair":
+			return runBrowserPair(ctx, args[1:], out, errOut)
 		}
 	}
 
@@ -180,7 +185,7 @@ func parseServeOptions(args []string, errOut io.Writer) (serveOptions, error) {
 	fs.StringVar(&opts.PublicURL, "public-url", envStr("COLABHIVE_PUBLIC_URL", ""), "External base URL for remote MCP and web access")
 	fs.StringVar(&opts.DefaultStrategy, "strategy", envStr("COLABHIVE_DEFAULT_STRATEGY", ""), "Optional explicit override for pool routing strategy (defaults to persisted DB policy, or waste-zero on fresh DB)")
 	fs.IntVar(&opts.KeepaliveSec, "keepalive-sec", envInt("COLABHIVE_KEEPALIVE_INTERVAL_SEC", 8), "Keepalive & anti-zombie loop cadence in seconds")
-	fs.IntVar(&opts.FallbackProbeSec, "fallback-probe-sec", envInt("COLABHIVE_FALLBACK_ASSIGN_TIMEOUT_SEC", 28), "Single-tier out-of-stock /tun/m/assign probe timeout in seconds during auto_fallback")
+	fs.IntVar(&opts.FallbackProbeSec, "fallback-probe-sec", envInt("COLABHIVE_FALLBACK_ASSIGN_TIMEOUT_SEC", 38), "Single-tier out-of-stock /tun/m/assign probe timeout in seconds during auto_fallback")
 
 	if err := fs.Parse(args); err != nil {
 		return opts, err
@@ -329,6 +334,14 @@ func runServe(ctx context.Context, args []string, errOut io.Writer) int {
 		return 1
 	}
 
+	// Resolve the actual bound port before booting the stack so Browser Bridge pairing URLs
+	// and display URLs are correct even when --port 0 requested an ephemeral port.
+	actualPort := opts.Port
+	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 {
+		actualPort = tcpAddr.Port
+	}
+	opts.Port = actualPort
+
 	stack, cleanup, err := buildControlPlaneStack(ctx, opts)
 	if err != nil {
 		_ = ln.Close()
@@ -339,10 +352,6 @@ func runServe(ctx context.Context, args []string, errOut io.Writer) int {
 
 	// Persist `~/.colabhive/daemon.json` in local mode so `colabhive mcp` (`stdio`), CLI, and Desktop Tray
 	// always discover the exact live loopback port and production SQLite path.
-	actualPort := opts.Port
-	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 {
-		actualPort = tcpAddr.Port
-	}
 	if opts.Mode != "cloud" {
 		loopbackHost := opts.Host
 		if loopbackHost == "" || loopbackHost == "0.0.0.0" || loopbackHost == "::" {
@@ -550,8 +559,17 @@ func buildControlPlaneStack(ctx context.Context, opts serveOptions) (*server.Ser
 	}
 	fallbackProbeDur := time.Duration(opts.FallbackProbeSec) * time.Second
 	if fallbackProbeDur < 5*time.Second {
-		fallbackProbeDur = 28 * time.Second
+		fallbackProbeDur = 38 * time.Second
 	}
+	bridgeBaseURL := strings.TrimRight(strings.TrimSpace(opts.PublicURL), "/")
+	if bridgeBaseURL == "" {
+		bridgeBaseURL = seedBaseURL
+	}
+	browserBridgeSvc := browserbridge.NewService(browserbridge.Config{
+		Version: version,
+		BaseURL: bridgeBaseURL,
+		Store:   st,
+	})
 
 	rtEngine := runtime.NewConcreteEngine(st, poolSvc, rtr, hub, runtime.Options{
 		DemoMode:              false, // When opts.Demo is true, mockSrv handles real /tun/m + Jupyter WS frames!
@@ -560,6 +578,7 @@ func buildControlPlaneStack(ctx context.Context, opts serveOptions) (*server.Ser
 		KeepaliveInterval:     keepDur,
 		ResourcePollInterval:  10 * time.Second,
 		FallbackAssignTimeout: fallbackProbeDur,
+		BrowserAllocator:      browserBridgeSvc,
 		DataDir:               rtDataDir,
 		ArtifactsDir:          artifactsDir,
 		HTTPClientFactory: func(proxyURL string) (*http.Client, *websocket.Dialer, error) {
@@ -610,6 +629,7 @@ func buildControlPlaneStack(ctx context.Context, opts serveOptions) (*server.Ser
 		KeepaliveIntervalSec: opts.KeepaliveSec,
 		ResourcePollSec:      10,
 	})
+	srv.SetBrowserBridge(browserBridgeSvc)
 
 	cleanup := func() {
 		_ = srv.Close()

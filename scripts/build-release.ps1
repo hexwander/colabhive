@@ -17,7 +17,7 @@
 
 [CmdletBinding()]
 param(
-    [string]$Version = $(if ($env:COLABHIVE_VERSION) { $env:COLABHIVE_VERSION } else { "1.0.0" }),
+    [string]$Version = $(if ($env:COLABHIVE_VERSION) { $env:COLABHIVE_VERSION } else { "1.4.0" }),
     [string]$OutDir = "bin",
     [switch]$SkipWeb,
     [switch]$SkipDesktop,

@@ -141,7 +141,7 @@ func Run(ctx context.Context, cfg Config) error {
 	app.cp.Store(cp)
 	defer cp.Close()
 
-	iconPNG, _ := EncodeColabHivePNG(64)
+	iconPNG, _ := EncodeColabHivePNG(256)
 	mainJS := BuildNativeWebViewBootstrapJS("macos", autoOn, false)
 	trayJS := BuildNativeWebViewBootstrapJS("macos", autoOn, true)
 

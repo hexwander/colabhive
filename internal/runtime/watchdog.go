@@ -423,18 +423,60 @@ func (e *Engine) SweepKeepaliveAndZombiesOnce(ctx context.Context, includeTunnel
 		if sess == nil || sess.Status == models.SessionStopped || sess.Status == models.SessionLost || sess.Status == models.SessionZombieAlert {
 			continue
 		}
-		// Never run ZMQ probes or auto-reapers against AdoptedExternal sessions.
-		if sess.AdoptedExternal {
-			continue
-		}
-
-		// Retry teardown for any session stuck in SessionDraining (e.g., after a transient
-		// UnassignRuntime failure during warm-pool TTL reaping or ForceDestroySession) with a
-		// bounded per-session timeout so one stalled unassign never blocks unrelated TTL reaps.
+		// Retry teardown for ANY session stuck in SessionDraining (including AdoptedExternal
+		// sessions the operator already requested to stop, or failed UnassignRuntime retries) with
+		// a bounded per-session timeout so one stalled unassign never blocks unrelated sweeps.
 		if sess.Status == models.SessionDraining {
 			tdCtx, tdCancel := context.WithTimeout(ctx, 25*time.Second)
 			_ = e.ForceDestroyIfDraining(tdCtx, sess.ID)
 			tdCancel()
+			continue
+		}
+
+		// Auto-archive ghost Colab sessions (both managed & AdoptedExternal) that have exceeded
+		// Google's hard 12h/24h + 2h ceiling while belonging to an un-syncable account
+		// (AUTH_EXPIRED / REVOKED_BY_USER / disabled / deleted) that sync.go can never verify.
+		if !inStartupGrace {
+			accCheck := e.lookupAccountBestEffort(ctx, sess.AccountID)
+			if isAccountUnsyncableForColab(accCheck) && isColabSessionPastHardLifetime(sess, accCheck, now) {
+				e.archiveExpiredUnsyncableColabSession(ctx, sess, accCheck, now)
+				continue
+			}
+		}
+
+		// For externally adopted browser Colab sessions (`AdoptedExternal: true`):
+		//   - NEVER run auto-reapers, idle auto-kill, warm-pool TTL destruction, or zombie ZMQ probes.
+		//   - For owner accounts (never contributors), DO send non-intrusive TFE `/tun/m/<ep>/keep-alive/`
+		//     heartbeats on tunnel ticks so closing the browser tab does not drop the GPU, and when an
+		//     Agent holds an active lease or GPU compute is running, ALSO send the silent 3m Jupyter
+		//     kernel `pass` heartbeat to prevent Google's ~20m disconnected-kernel reaper!
+		if sess.AdoptedExternal {
+			if includeTunnelPing && sess.Endpoint != "" {
+				accExt := e.lookupAccountBestEffort(ctx, sess.AccountID)
+				if accExt != nil && !accExt.IsContributor && !e.isDemoSession(accExt, sess) && !isExternalProvider(effectiveSessionProvider(sess, accExt)) {
+					if accessTok, proxyURL, cErr := e.acquireCredentials(ctx, accExt); cErr == nil && accessTok != "" {
+						if httpClient, _, dErr := e.buildClientAndDialer(proxyURL); dErr == nil {
+							kaOK := false
+							if pErr := e.pingTunnelKeepalive(ctx, httpClient, accessTok, sess.Endpoint); pErr == nil {
+								kaOK = true
+							}
+							if hasActiveExclusiveLease(sess, now) || isSessionGPUActivelyComputing(sess, now) {
+								if e.maybeSendSilentKernelKeepalive(ctx, accExt, sess, now) {
+									kaOK = true
+								}
+							}
+							if kaOK {
+								_, _ = e.mutateSessionState(ctx, sess, false, func(cur *models.RuntimeSession) bool {
+									cur.KeepaliveHealthy = true
+									cur.LastKeepaliveAt = &now
+									cur.UptimeSec = computeUptimeSec(cur)
+									return true
+								})
+							}
+						}
+					}
+				}
+			}
 			continue
 		}
 
@@ -772,6 +814,54 @@ func (e *Engine) SweepKeepaliveAndZombiesOnce(ctx context.Context, includeTunnel
 				})
 			}
 		}
+	}
+}
+
+func (e *Engine) archiveExpiredUnsyncableColabSession(ctx context.Context, sess *models.RuntimeSession, acc *models.Account, now time.Time) {
+	if sess == nil {
+		return
+	}
+	transitioned := false
+	updated, err := e.mutateSessionState(ctx, sess, false, func(cur *models.RuntimeSession) bool {
+		if cur.Status == models.SessionStopped || cur.Status == models.SessionLost {
+			return false
+		}
+		if !isColabSessionPastHardLifetime(cur, acc, now) {
+			return false
+		}
+		cur.WarmPoolHeld = false
+		cur.WarmPoolUntil = nil
+		cur.LeaseID = ""
+		cur.LeaseHolder = ""
+		cur.LeaseTask = ""
+		cur.LeaseAcquiredAt = nil
+		cur.LeaseExpiresAt = nil
+		cur.LeaseState = ""
+		cur.Status = models.SessionLost
+		cur.KeepaliveHealthy = false
+		cur.TerminationReason = models.TerminationMaxLifetimeReached
+		cur.StatusMessage = "VM exceeded Google Colab hard max lifetime while account auth was unavailable — archived locally"
+		cur.StoppedAt = &now
+		cur.ProxyToken = ""
+		cur.UpdatedAt = now
+		PopulateSessionLifetime(cur, acc, now)
+		transitioned = true
+		return true
+	})
+	if err != nil || !transitioned {
+		return
+	}
+	e.deleteMemState(sess.ID)
+	if sess.StickyKey != "" && e.rtr != nil {
+		e.unbindStickyForCaller(ctx, sess.StickyKey, sess.APIKeyID)
+	}
+	if sess.AccountID != "" {
+		e.syncAccountSessionRollup(ctx, sess.AccountID, now)
+	}
+	if updated != nil {
+		e.publishEvent(models.WSEventSessionUpdated, updated)
+	} else {
+		e.publishEvent(models.WSEventSessionUpdated, sess)
 	}
 }
 

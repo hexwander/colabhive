@@ -79,6 +79,29 @@ func isExternalProviderSession(sess *models.RuntimeSession) bool {
 // older Ollama build < 0.14) and the caller should seamlessly fall back to Service.Chat().
 var errNativePassThroughUnsupported = errors.New("native Ollama /v1 pass-through unavailable")
 
+// normalizeOllamaReasoningEffort maps client reasoning_effort values onto what both
+// Ollama's validator and model-specific GGUF Jinja chat templates accept.
+// In particular, Qwen4 GGUF templates strictly reject "medium" / "minimal" / "xhigh"
+// with a Jinja exception (supporting only low / high / off, where Ollama maps "none" -> "off").
+func normalizeOllamaReasoningEffort(raw string, ollamaTag string) string {
+	val := strings.ToLower(strings.TrimSpace(raw))
+	switch val {
+	case "", "none", "low", "high":
+		return val
+	case "off", "disabled", "false", "0":
+		return "none"
+	}
+	if strings.Contains(strings.ToLower(ollamaTag), "qwen4") {
+		switch val {
+		case "minimal":
+			return "low"
+		case "medium", "xhigh", "ultra", "max":
+			return "high"
+		}
+	}
+	return val
+}
+
 // prepareNativeOllamaPayload preserves every client field (tools, tool_choice, response_format,
 // vision images, instructions, previous_response_id, metadata, etc.) while rewriting `model`
 // to Ollama's loaded GGUF tag and mapping custom `think`/`enable_thinking` flags to each
@@ -124,6 +147,19 @@ func prepareNativeOllamaPayload(path string, rawBody []byte, ollamaTag string) (
 				} else {
 					bodyMap["thinking"] = map[string]any{"type": "enabled"}
 				}
+			}
+		}
+	}
+
+	switch path {
+	case "/v1/chat/completions":
+		if eff, ok := bodyMap["reasoning_effort"].(string); ok && strings.TrimSpace(eff) != "" {
+			bodyMap["reasoning_effort"] = normalizeOllamaReasoningEffort(eff, ollamaTag)
+		}
+	case "/v1/responses":
+		if rObj, ok := bodyMap["reasoning"].(map[string]any); ok {
+			if eff, ok2 := rObj["effort"].(string); ok2 && strings.TrimSpace(eff) != "" {
+				rObj["effort"] = normalizeOllamaReasoningEffort(eff, ollamaTag)
 			}
 		}
 	}
@@ -287,11 +323,17 @@ sys.stdout.flush()
 // `reasoning` field onto `reasoning_content` (keeping both) so every OpenAI-compatible
 // client (Cherry Studio, Open WebUI, Cursor, SillyTavern, Cline) separates thinking & answer.
 func normalizeChatCompletionsJSON(raw []byte, clientModelID string) ([]byte, int) {
+	out, toks, _ := normalizeChatCompletionsJSONEx(raw, clientModelID)
+	return out, toks
+}
+
+func normalizeChatCompletionsJSONEx(raw []byte, clientModelID string) ([]byte, int, bool) {
 	var obj map[string]any
 	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
-		return raw, 0
+		return raw, 0, false
 	}
 	mutated := false
+	hasFinishReason := false
 	if clientModelID != "" {
 		if _, ok := obj["model"]; ok {
 			obj["model"] = clientModelID
@@ -303,6 +345,18 @@ func normalizeChatCompletionsJSON(raw []byte, clientModelID string) ([]byte, int
 			ch, ok := item.(map[string]any)
 			if !ok {
 				continue
+			}
+			if fr, has := ch["finish_reason"]; has {
+				if frStr, ok := fr.(string); ok {
+					if frStr == "" {
+						if _, hasDelta := ch["delta"]; hasDelta {
+							ch["finish_reason"] = nil
+							mutated = true
+						}
+					} else {
+						hasFinishReason = true
+					}
+				}
 			}
 			for _, field := range []string{"delta", "message"} {
 				sub, ok := ch[field].(map[string]any)
@@ -320,19 +374,28 @@ func normalizeChatCompletionsJSON(raw []byte, clientModelID string) ([]byte, int
 	}
 	compToks := extractUsageCompletionTokens(obj)
 	if !mutated {
-		return raw, compToks
+		return raw, compToks, hasFinishReason
 	}
 	out, err := json.Marshal(obj)
 	if err != nil {
-		return raw, compToks
+		return raw, compToks, hasFinishReason
 	}
-	return out, compToks
+	return out, compToks, hasFinishReason
 }
 
 func normalizeAnthropicJSON(raw []byte, clientModelID string) ([]byte, int) {
+	out, toks, _ := normalizeAnthropicJSONEx(raw, "", clientModelID)
+	return out, toks
+}
+
+func normalizeAnthropicJSONEx(raw []byte, evtName string, clientModelID string) ([]byte, int, bool) {
+	isTerminal := evtName == "message_stop" || evtName == "error"
 	var obj map[string]any
 	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
-		return raw, 0
+		return raw, 0, isTerminal
+	}
+	if typ, ok := obj["type"].(string); ok && (typ == "message_stop" || typ == "error") {
+		isTerminal = true
 	}
 	mutated := false
 	if clientModelID != "" {
@@ -349,13 +412,86 @@ func normalizeAnthropicJSON(raw []byte, clientModelID string) ([]byte, int) {
 	}
 	compToks := extractUsageCompletionTokens(obj)
 	if !mutated {
-		return raw, compToks
+		return raw, compToks, isTerminal
 	}
 	out, err := json.Marshal(obj)
 	if err != nil {
-		return raw, compToks
+		return raw, compToks, isTerminal
 	}
-	return out, compToks
+	return out, compToks, isTerminal
+}
+
+func jsonPositiveInt(v any) int {
+	switch n := v.(type) {
+	case float64:
+		if n > 0 {
+			return int(n)
+		}
+	case int:
+		if n > 0 {
+			return n
+		}
+	case int64:
+		if n > 0 {
+			return int(n)
+		}
+	}
+	return 0
+}
+
+func hasIncompleteReason(inc any) bool {
+	m, ok := inc.(map[string]any)
+	if !ok || m == nil {
+		return false
+	}
+	r, _ := m["reason"].(string)
+	return strings.TrimSpace(r) != ""
+}
+
+// normalizeResponsesObject patches Ollama `/v1/responses` spec mismatches:
+//   - rewrites `model` to clientModelID
+//   - strips null `status` values from `output` items (strict OpenAI/Zod clients reject `status: null`)
+//   - upgrades `status: "completed"` -> `"incomplete"` with `incomplete_details: {"reason": "max_output_tokens"}`
+//     when Ollama hit `max_output_tokens` (e.g. mid-reasoning) yet omitted `incomplete_details`
+//   - backfills `incomplete_details.reason = "max_output_tokens"` if `status == "incomplete"` has null/empty reason
+//     so Vercel AI SDK / Cherry Studio map it cleanly to `length` instead of `finish reason "other"`.
+func normalizeResponsesObject(respObj map[string]any, clientModelID string) (mutated bool, becameIncomplete bool) {
+	if respObj == nil {
+		return false, false
+	}
+	if clientModelID != "" {
+		if _, ok := respObj["model"]; ok {
+			respObj["model"] = clientModelID
+			mutated = true
+		}
+	}
+	if outItems, ok := respObj["output"].([]any); ok {
+		for _, rawItem := range outItems {
+			if item, ok2 := rawItem.(map[string]any); ok2 {
+				if st, exists := item["status"]; exists && st == nil {
+					delete(item, "status")
+					mutated = true
+				}
+			}
+		}
+	}
+	status, _ := respObj["status"].(string)
+	maxOut := jsonPositiveInt(respObj["max_output_tokens"])
+	outToks := extractUsageCompletionTokens(respObj)
+	inc := respObj["incomplete_details"]
+	if status == "incomplete" {
+		becameIncomplete = true
+		if !hasIncompleteReason(inc) {
+			respObj["incomplete_details"] = map[string]any{"reason": "max_output_tokens"}
+			mutated = true
+		}
+	} else if (status == "completed" || status == "") && maxOut > 0 && outToks >= maxOut && !hasIncompleteReason(inc) {
+		respObj["status"] = "incomplete"
+		respObj["incomplete_details"] = map[string]any{"reason": "max_output_tokens"}
+		mutated = true
+		becameIncomplete = true
+	}
+	return mutated, becameIncomplete
 }
 
 func normalizeResponsesJSON(raw []byte, clientModelID string) ([]byte, int) {
@@ -363,17 +499,10 @@ func normalizeResponsesJSON(raw []byte, clientModelID string) ([]byte, int) {
 	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
 		return raw, 0
 	}
-	mutated := false
-	if clientModelID != "" {
-		if _, ok := obj["model"]; ok {
-			obj["model"] = clientModelID
+	mutated, _ := normalizeResponsesObject(obj, clientModelID)
+	if respObj, ok := obj["response"].(map[string]any); ok {
+		if m2, _ := normalizeResponsesObject(respObj, clientModelID); m2 {
 			mutated = true
-		}
-		if respObj, ok := obj["response"].(map[string]any); ok {
-			if _, ok2 := respObj["model"]; ok2 {
-				respObj["model"] = clientModelID
-				mutated = true
-			}
 		}
 	}
 	compToks := extractUsageCompletionTokens(obj)
@@ -425,15 +554,19 @@ type nativeSSETransformer struct {
 	clientModelID string
 	writeRaw      func([]byte) error
 
-	lineBuf     bytes.Buffer
-	eventName   string
-	dataLines   []string
-	hasFields   bool
-	outputToks  int
-	chunkApprox int
+	lineBuf          bytes.Buffer
+	eventName        string
+	dataLines        []string
+	hasFields        bool
+	outputToks       int
+	chunkApprox      int
+	sawTerminalEvent bool
+	sawFinishReason  bool
 
 	// Responses API reasoning part lifecycle tracking (fixes Ollama 0.40 omitting summary_part.added/done)
+	respID               string
 	respSeq              int
+	respReasoningOrder   []string
 	respReasoningAdded   map[string]bool
 	respReasoningDone    map[string]bool
 	respReasoningOutIdx  map[string]int
@@ -527,6 +660,114 @@ func (t *nativeSSETransformer) nextRespSeq() int {
 	return cur
 }
 
+func (t *nativeSSETransformer) EmitDone() error {
+	if t == nil || t.sawTerminalEvent {
+		return nil
+	}
+	t.sawTerminalEvent = true
+	return t.emitSSE("", []byte("[DONE]"))
+}
+
+// EmitUpstreamError emits a protocol-native terminal error frame when the upstream
+// Ollama stream breaks or closes before sending its terminal completion event,
+// preventing clients like Cherry Studio / Vercel AI SDK from falling back to a
+// mysterious `finish reason "other"` on silent HTTP 200 EOF.
+func (t *nativeSSETransformer) EmitUpstreamError(errMsg string) error {
+	if t == nil || t.sawTerminalEvent {
+		return nil
+	}
+	t.sawTerminalEvent = true
+	msg := strings.TrimSpace(errMsg)
+	if msg == "" {
+		msg = "upstream LLM stream ended unexpectedly before completion"
+	}
+	switch t.path {
+	case "/v1/responses":
+		respID := t.respID
+		if respID == "" {
+			respID = "resp_interrupted"
+		}
+		failedPayload, _ := json.Marshal(map[string]any{
+			"type":            "response.failed",
+			"sequence_number": t.nextRespSeq(),
+			"response": map[string]any{
+				"id":     respID,
+				"object": "response",
+				"status": "failed",
+				"model":  t.clientModelID,
+				"error": map[string]any{
+					"code":    "upstream_stream_interrupted",
+					"message": msg,
+				},
+				"incomplete_details": nil,
+				"output":             []any{},
+			},
+		})
+		return t.emitSSE("response.failed", failedPayload)
+
+	case "/v1/messages":
+		errPayload, _ := json.Marshal(map[string]any{
+			"type": "error",
+			"error": map[string]any{
+				"type":    "api_error",
+				"message": msg,
+			},
+		})
+		return t.emitSSE("error", errPayload)
+
+	case "/v1/chat/completions":
+		errPayload, _ := json.Marshal(map[string]any{
+			"error": map[string]any{
+				"message": msg,
+				"type":    "server_error",
+				"code":    "upstream_stream_interrupted",
+			},
+		})
+		if err := t.emitSSE("", errPayload); err != nil {
+			return err
+		}
+		return t.emitSSE("", []byte("[DONE]"))
+
+	default:
+		errPayload, _ := json.Marshal(map[string]any{
+			"error": map[string]any{
+				"message": msg,
+				"code":    "upstream_stream_interrupted",
+			},
+		})
+		return t.emitSSE("error", errPayload)
+	}
+}
+
+func (t *nativeSSETransformer) closeOpenReasoningParts() error {
+	for _, rsID := range t.respReasoningOrder {
+		if !t.respReasoningAdded[rsID] || t.respReasoningDone[rsID] {
+			continue
+		}
+		t.respReasoningDone[rsID] = true
+		outIdx := t.respReasoningOutIdx[rsID]
+		fullThink := ""
+		if sb := t.respReasoningTextBuf[rsID]; sb != nil {
+			fullThink = sb.String()
+		}
+		partDone, _ := json.Marshal(map[string]any{
+			"type":            "response.reasoning_summary_part.done",
+			"sequence_number": t.nextRespSeq(),
+			"item_id":         rsID,
+			"output_index":    outIdx,
+			"summary_index":   0,
+			"part": map[string]any{
+				"type": "summary_text",
+				"text": fullThink,
+			},
+		})
+		if err := t.emitSSE("response.reasoning_summary_part.done", partDone); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (t *nativeSSETransformer) dispatchEvent() error {
 	evtName := t.eventName
 	dataJoined := strings.Join(t.dataLines, "\n")
@@ -539,23 +780,30 @@ func (t *nativeSSETransformer) dispatchEvent() error {
 		return nil
 	}
 	if trimmed == "[DONE]" {
+		t.sawTerminalEvent = true
 		return t.emitSSE(evtName, []byte("[DONE]"))
 	}
 
 	switch t.path {
 	case "/v1/chat/completions":
 		t.chunkApprox++
-		norm, toks := normalizeChatCompletionsJSON([]byte(trimmed), t.clientModelID)
+		norm, toks, hasFR := normalizeChatCompletionsJSONEx([]byte(trimmed), t.clientModelID)
 		if toks > t.outputToks {
 			t.outputToks = toks
+		}
+		if hasFR {
+			t.sawFinishReason = true
 		}
 		return t.emitSSE(evtName, norm)
 
 	case "/v1/messages":
 		t.chunkApprox++
-		norm, toks := normalizeAnthropicJSON([]byte(trimmed), t.clientModelID)
+		norm, toks, isTerminal := normalizeAnthropicJSONEx([]byte(trimmed), evtName, t.clientModelID)
 		if toks > t.outputToks {
 			t.outputToks = toks
+		}
+		if isTerminal {
+			t.sawTerminalEvent = true
 		}
 		return t.emitSSE(evtName, norm)
 
@@ -576,8 +824,11 @@ func (t *nativeSSETransformer) dispatchResponsesEvent(evtName string, raw []byte
 	if s, ok := obj["type"].(string); ok && s != "" {
 		evtType = s
 	}
-	if t.clientModelID != "" {
-		if respObj, ok := obj["response"].(map[string]any); ok {
+	if respObj, ok := obj["response"].(map[string]any); ok {
+		if id, okID := respObj["id"].(string); okID && id != "" {
+			t.respID = id
+		}
+		if t.clientModelID != "" {
 			if _, has := respObj["model"]; has {
 				respObj["model"] = t.clientModelID
 			}
@@ -602,6 +853,7 @@ func (t *nativeSSETransformer) dispatchResponsesEvent(evtName string, raw []byte
 		if item != nil && item["type"] == "reasoning" {
 			if rsID, _ := item["id"].(string); rsID != "" && !t.respReasoningAdded[rsID] {
 				t.respReasoningAdded[rsID] = true
+				t.respReasoningOrder = append(t.respReasoningOrder, rsID)
 				t.respReasoningOutIdx[rsID] = outIdx
 				t.respReasoningTextBuf[rsID] = &strings.Builder{}
 				partAdded, _ := json.Marshal(map[string]any{
@@ -628,6 +880,7 @@ func (t *nativeSSETransformer) dispatchResponsesEvent(evtName string, raw []byte
 		}
 		if rsID != "" {
 			t.respReasoningAdded[rsID] = true
+			t.respReasoningOrder = append(t.respReasoningOrder, rsID)
 			if f, ok := obj["output_index"].(float64); ok {
 				t.respReasoningOutIdx[rsID] = int(f)
 			}
@@ -648,6 +901,7 @@ func (t *nativeSSETransformer) dispatchResponsesEvent(evtName string, raw []byte
 		}
 		if rsID != "" && !t.respReasoningAdded[rsID] {
 			t.respReasoningAdded[rsID] = true
+			t.respReasoningOrder = append(t.respReasoningOrder, rsID)
 			t.respReasoningOutIdx[rsID] = outIdx
 			t.respReasoningTextBuf[rsID] = &strings.Builder{}
 			partAdded, _ := json.Marshal(map[string]any{
@@ -687,6 +941,11 @@ func (t *nativeSSETransformer) dispatchResponsesEvent(evtName string, raw []byte
 
 	case "response.output_item.done":
 		item, _ := obj["item"].(map[string]any)
+		if item != nil {
+			if st, exists := item["status"]; exists && st == nil {
+				delete(item, "status")
+			}
+		}
 		if item != nil && item["type"] == "reasoning" {
 			if rsID, _ := item["id"].(string); rsID != "" && t.respReasoningAdded[rsID] && !t.respReasoningDone[rsID] {
 				t.respReasoningDone[rsID] = true
@@ -717,6 +976,34 @@ func (t *nativeSSETransformer) dispatchResponsesEvent(evtName string, raw []byte
 
 	case "response.output_text.delta":
 		t.chunkApprox++
+		obj["sequence_number"] = t.nextRespSeq()
+		b, _ := json.Marshal(obj)
+		return t.emitSSE(evtType, b)
+
+	case "response.completed", "response.incomplete":
+		t.sawTerminalEvent = true
+		if err := t.closeOpenReasoningParts(); err != nil {
+			return err
+		}
+		if respObj, ok := obj["response"].(map[string]any); ok {
+			_, becameIncomplete := normalizeResponsesObject(respObj, t.clientModelID)
+			if becameIncomplete || evtType == "response.incomplete" {
+				evtType = "response.incomplete"
+				obj["type"] = "response.incomplete"
+				if respObj["status"] != "incomplete" {
+					respObj["status"] = "incomplete"
+				}
+				if !hasIncompleteReason(respObj["incomplete_details"]) {
+					respObj["incomplete_details"] = map[string]any{"reason": "max_output_tokens"}
+				}
+			}
+		}
+		obj["sequence_number"] = t.nextRespSeq()
+		b, _ := json.Marshal(obj)
+		return t.emitSSE(evtType, b)
+
+	case "response.failed", "error":
+		t.sawTerminalEvent = true
 		obj["sequence_number"] = t.nextRespSeq()
 		b, _ := json.Marshal(obj)
 		return t.emitSSE(evtType, b)
@@ -1042,8 +1329,20 @@ func (s *Service) ProxyNativeOllamaV1(
 	}
 
 	compTokens := 0
+	streamFailed := false
 	if wasStream && tr != nil {
 		_ = tr.Flush()
+		if !tr.sawTerminalEvent {
+			if execErr != nil {
+				_ = tr.EmitUpstreamError("upstream LLM stream interrupted: " + sanitizeGatewayError(execErr).Error())
+				streamFailed = true
+			} else if path == "/v1/chat/completions" && tr.sawFinishReason {
+				_ = tr.EmitDone()
+			} else {
+				_ = tr.EmitUpstreamError("upstream LLM stream ended unexpectedly before completion")
+				streamFailed = true
+			}
+		}
 		compTokens = tr.outputToks
 		if compTokens <= 0 && tr.chunkApprox > 0 {
 			compTokens = tr.chunkApprox
@@ -1072,7 +1371,7 @@ func (s *Service) ProxyNativeOllamaV1(
 	}
 
 	// Record live throughput & served request telemetry cleanly.
-	if stCode >= 200 && stCode < 300 {
+	if stCode >= 200 && stCode < 300 && !streamFailed {
 		s.recordServedTelemetry(snap, start, compTokens)
 	}
 
@@ -1445,6 +1744,7 @@ func (s *Service) proxyNativeOllamaV1ViaTunnel(
 			}()
 		}
 
+		var readErr error
 		buf := make([]byte, 16384)
 		for {
 			n, rErr := resp.Body.Read(buf)
@@ -1463,6 +1763,9 @@ func (s *Service) proxyNativeOllamaV1ViaTunnel(
 				}
 			}
 			if rErr != nil {
+				if !errors.Is(rErr, io.EOF) {
+					readErr = rErr
+				}
 				break
 			}
 		}
@@ -1470,15 +1773,32 @@ func (s *Service) proxyNativeOllamaV1ViaTunnel(
 		close(keepaliveStop)
 		close(streamDone)
 
+		streamFailed := false
 		writeMu.Lock()
 		wErr := writeErr
 		if wErr == nil && ctx.Err() == nil {
-			_ = sseTransform.Flush()
+			if fErr := sseTransform.Flush(); fErr != nil {
+				wErr = fErr
+			}
+			if wErr == nil && !sseTransform.sawTerminalEvent {
+				if readErr != nil {
+					_ = sseTransform.EmitUpstreamError("upstream LLM stream interrupted: " + sanitizeGatewayError(readErr).Error())
+					streamFailed = true
+				} else if path == "/v1/chat/completions" && sseTransform.sawFinishReason {
+					_ = sseTransform.EmitDone()
+				} else {
+					_ = sseTransform.EmitUpstreamError("upstream LLM stream ended unexpectedly before completion")
+					streamFailed = true
+				}
+			}
 		}
 		writeMu.Unlock()
 
 		if ctx.Err() != nil || wErr != nil {
 			return true, false, ctx.Err()
+		}
+		if streamFailed {
+			return true, false, nil
 		}
 
 		compTokens := sseTransform.outputToks

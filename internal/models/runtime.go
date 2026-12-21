@@ -81,6 +81,7 @@ type GPUGrabRequest struct {
 	Name                  string          `json:"name,omitempty"`
 	Accelerator           AcceleratorType `json:"accelerator"`
 	HighMem               bool            `json:"high_mem,omitempty"`
+	MinVRAMGB             int             `json:"min_vram_gb,omitempty"` // Optional VRAM floor in GB (e.g. 80 enforces Colab A100-80GB shape=hm & blocks 40GB warm handoff)
 	StrictGPU             bool            `json:"strict_gpu,omitempty"`
 	AutoFallback          bool            `json:"auto_fallback,omitempty"`
 	Strategy              RoutingStrategy `json:"strategy,omitempty"`
@@ -95,8 +96,8 @@ type GPUGrabRequest struct {
 	AllowExternalFallback bool            `json:"allow_external_fallback,omitempty"`
 	MaxWaitMin            int             `json:"max_wait_min,omitempty"`
 	HoldWarmMin           int             `json:"hold_warm_min,omitempty"`
-	Priority              string          `json:"priority,omitempty"`      // "high" | "normal" | "low"
-	CallerGroup           string          `json:"caller_group,omitempty"`  // e.g. "antigravity", "orca", "codex"
+	Priority              string          `json:"priority,omitempty"`     // "high" | "normal" | "low"
+	CallerGroup           string          `json:"caller_group,omitempty"` // e.g. "antigravity", "orca", "codex"
 	LeaseHolder           string          `json:"lease_holder,omitempty"`
 	LeaseTask             string          `json:"lease_task,omitempty"`
 	LeaseTTLMin           int             `json:"lease_ttl_min,omitempty"`
@@ -112,6 +113,8 @@ type GPUGrabTicket struct {
 	ID                      string           `json:"id"`
 	Name                    string           `json:"name,omitempty"`
 	Accelerator             AcceleratorType  `json:"accelerator"`
+	HighMem                 bool             `json:"high_mem,omitempty"`
+	MinVRAMGB               int              `json:"min_vram_gb,omitempty"`
 	Provider                ProviderType     `json:"provider,omitempty"`
 	Strategy                RoutingStrategy  `json:"strategy,omitempty"`
 	AccountSelector         string           `json:"account_selector,omitempty"`
@@ -376,6 +379,7 @@ type SessionAllocRequest struct {
 	Name                 string                      `json:"name,omitempty"`
 	Accelerator          AcceleratorType             `json:"accelerator"`
 	HighMem              bool                        `json:"high_mem"`
+	MinVRAMGB            int                         `json:"min_vram_gb,omitempty"`
 	RequireLargeVRAM     bool                        `json:"require_large_vram,omitempty"`
 	Strategy             RoutingStrategy             `json:"strategy,omitempty"`
 	AccountSelector      string                      `json:"account_selector,omitempty"` // ID, email, or tag:<name>
@@ -399,12 +403,15 @@ type SessionAllocRequest struct {
 	AllowExternalFallback bool         `json:"allow_external_fallback,omitempty"`
 
 	// v1.2 Exclusive Multi-Agent Lease Lock controls (backward-compatible omitempty)
-	LeaseHolder           string `json:"lease_holder,omitempty"`
-	LeaseTask             string `json:"lease_task,omitempty"`
-	LeaseTTLMin           int    `json:"lease_ttl_min,omitempty"`
-	FromGrabQueue         bool   `json:"-"`
-	SkipWarmPool          bool   `json:"-"` // Used by SharedPool producer grabs so they always acquire a fresh GPU instead of re-claiming an existing warm-pool card
-	MaxSlowAttempts       int    `json:"max_slow_attempts,omitempty"` // When >0, stop after N slow (503/timeout) account probes instead of serially stalling across all accounts.
+	LeaseHolder                string   `json:"lease_holder,omitempty"`
+	LeaseTask                  string   `json:"lease_task,omitempty"`
+	LeaseTTLMin                int      `json:"lease_ttl_min,omitempty"`
+	FromGrabQueue              bool     `json:"-"`
+	SkipWarmPool               bool     `json:"-"`                           // Used by SharedPool producer grabs so they always acquire a fresh GPU instead of re-claiming an existing warm-pool card
+	MaxSlowAttempts            int      `json:"max_slow_attempts,omitempty"` // When >0, stop after N slow (503/timeout) account probes instead of serially stalling across all accounts.
+	NotebookHash               string   `json:"-"`                           // Stable 44-char nbh reused across retries / tier fallback within one allocation (browser/CLI behavior).
+	HighTierOccupiedAccountIDs []string `json:"-"`                           // Accounts already holding a live G4/H100/A100 session; CreateSession skips high-tier tiers on them (warm-pool reuse still allowed).
+	BrowserConnectedAccountIDs []string `json:"-"`                           // Accounts with a live Browser Bridge connector; prioritized for G4/H100/A100 allocation.
 }
 
 // SessionFilter filters active/historical RuntimeSessions.
@@ -456,31 +463,31 @@ type ExperimentFileSpec struct {
 
 // ExperimentShard represents one parallel GPU worker inside a sharded Experiment.
 type ExperimentShard struct {
-	ShardID          int             `json:"shard_id"`
-	SessionID        string          `json:"session_id"`
-	SessionName      string          `json:"session_name"`
-	AccountID        string          `json:"account_id"`
-	AccountEmail     string          `json:"account_email"`
-	Accelerator      AcceleratorType `json:"accelerator"`
-	Status           string          `json:"status"` // "PROVISIONING" | "RUNNING" | "COMPLETED" | "COMPLETED_AND_UNASSIGNED" | "FAILED" | "ZOMBIE_ABORTED"
-	PID              int             `json:"pid,omitempty"`
-	ProcState        string          `json:"proc_state,omitempty"`
-	ZombieDetected   bool            `json:"zombie_detected"`
-	ExitCode         *int            `json:"exit_code,omitempty"`
-	ProgressPct      float64         `json:"progress_pct"`
+	ShardID              int             `json:"shard_id"`
+	SessionID            string          `json:"session_id"`
+	SessionName          string          `json:"session_name"`
+	AccountID            string          `json:"account_id"`
+	AccountEmail         string          `json:"account_email"`
+	Accelerator          AcceleratorType `json:"accelerator"`
+	Status               string          `json:"status"` // "PROVISIONING" | "RUNNING" | "COMPLETED" | "COMPLETED_AND_UNASSIGNED" | "FAILED" | "ZOMBIE_ABORTED"
+	PID                  int             `json:"pid,omitempty"`
+	ProcState            string          `json:"proc_state,omitempty"`
+	ZombieDetected       bool            `json:"zombie_detected"`
+	ExitCode             *int            `json:"exit_code,omitempty"`
+	ProgressPct          float64         `json:"progress_pct"`
 	SyncedRecords        int             `json:"synced_records"`
 	TargetRecords        int             `json:"target_records,omitempty"`
 	CheckpointExpected   bool            `json:"checkpoint_expected,omitempty"`
 	FinalCheckpointSaved bool            `json:"final_checkpoint_saved,omitempty"`
-	VRAMUsedGB       float64         `json:"vram_used_gb,omitempty"`
-	VRAMTotalGB      float64         `json:"vram_total_gb,omitempty"`
-	SMUtilPct        float64         `json:"sm_util_pct,omitempty"`
-	TempC            int             `json:"temp_c,omitempty"`
-	CUBurned         float64         `json:"cu_burned"`
-	StartupSelfCheck string          `json:"startup_self_check,omitempty"` // "PENDING" | "PASSED" | "FAILED"
-	LogTail          string          `json:"log_tail,omitempty"`
-	StartedAt        *time.Time      `json:"started_at,omitempty"`
-	CompletedAt      *time.Time      `json:"completed_at,omitempty"`
+	VRAMUsedGB           float64         `json:"vram_used_gb,omitempty"`
+	VRAMTotalGB          float64         `json:"vram_total_gb,omitempty"`
+	SMUtilPct            float64         `json:"sm_util_pct,omitempty"`
+	TempC                int             `json:"temp_c,omitempty"`
+	CUBurned             float64         `json:"cu_burned"`
+	StartupSelfCheck     string          `json:"startup_self_check,omitempty"` // "PENDING" | "PASSED" | "FAILED"
+	LogTail              string          `json:"log_tail,omitempty"`
+	StartedAt            *time.Time      `json:"started_at,omitempty"`
+	CompletedAt          *time.Time      `json:"completed_at,omitempty"`
 }
 
 // ExperimentLaunchRequest launches `NumShards` parallel GPU VMs across pooled accounts.

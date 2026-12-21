@@ -181,6 +181,33 @@ func TestWarmPoolHTTPDeleteForceReleaseAndRouterPolicyV12(t *testing.T) {
 		t.Fatalf("expected warm_pool_held=true & warm_pool_until set, got %+v", warmResp)
 	}
 
+	// 3b. POST /api/v1/sessions/{id}/extend-warm:
+	//     - Cross-tenant Key-B -> 403 Forbidden
+	//     - Non-warm T4 -> 400 Bad Request
+	//     - Out-of-range add_min -> 400 Bad Request
+	//     - Owner Key-A +30m -> 200 OK extending warm_pool_until by +30m with email redacted!
+	if code, _ := doJSON(http.MethodPost, "/api/v1/sessions/"+g4Sess.ID+"/extend-warm", keyB.RawKey, `{"add_min":30}`); code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-tenant extend-warm, got %d", code)
+	}
+	if code, _ := doJSON(http.MethodPost, "/api/v1/sessions/"+t4Sess.ID+"/extend-warm", keyA.RawKey, `{"add_min":30}`); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-warm T4 extend-warm, got %d", code)
+	}
+	if code, _ := doJSON(http.MethodPost, "/api/v1/sessions/"+g4Sess.ID+"/extend-warm", keyA.RawKey, `{"add_min":999}`); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for out-of-range add_min extend-warm, got %d", code)
+	}
+	code, raw = doJSON(http.MethodPost, "/api/v1/sessions/"+g4Sess.ID+"/extend-warm", keyA.RawKey, `{"add_min":30}`)
+	if code != http.StatusOK {
+		t.Fatalf("expected 200 on Key-A G4 extend-warm, got %d: %s", code, raw)
+	}
+	if strings.Contains(string(raw), ownerAcc.Email) {
+		t.Fatalf("extend-warm response leaked owner email to scoped key: %s", raw)
+	}
+	var extResp models.RuntimeSession
+	_ = json.Unmarshal(raw, &extResp)
+	if !extResp.WarmPoolHeld || extResp.WarmPoolUntil == nil || !extResp.WarmPoolUntil.After(warmResp.WarmPoolUntil.Add(25*time.Minute)) {
+		t.Fatalf("expected extend-warm (+30m) to advance warm_pool_until beyond %v, got %+v", warmResp.WarmPoolUntil, extResp.WarmPoolUntil)
+	}
+
 	// 4. DELETE /api/v1/sessions/{id}?force=true enforces tenant isolation & immediately destroys parked G4!
 	if code, _ := doJSON(http.MethodDelete, "/api/v1/sessions/"+g4Sess.ID+"?force=true", keyB.RawKey, ""); code != http.StatusForbidden {
 		t.Fatalf("expected 403 for cross-tenant DELETE ?force=true, got %d", code)

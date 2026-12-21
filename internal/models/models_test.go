@@ -11,8 +11,8 @@ func TestHardwareCatalogAndShapeRules(t *testing.T) {
 		t.Fatalf("expected 8 hardware specs, got %d", len(HardwareCatalog))
 	}
 
-	// L4, V5E1, V6E1 must omit shape=hm on /tun/m/assign
-	for _, acc := range []AcceleratorType{AcceleratorL4, AcceleratorV5E1, AcceleratorV6E1} {
+	// G4, H100, L4, V5E1, V6E1 must omit shape=hm on /tun/m/assign (Google returns HTTP 400 when shape=hm is sent)
+	for _, acc := range []AcceleratorType{AcceleratorG4, AcceleratorH100, AcceleratorL4, AcceleratorV5E1, AcceleratorV6E1} {
 		if got := ResolveAssignShapeParam(acc, true); got != "" {
 			t.Errorf("expected empty shape param for %s, got %q", acc, got)
 		}
@@ -21,8 +21,8 @@ func TestHardwareCatalogAndShapeRules(t *testing.T) {
 		}
 	}
 
-	// G4, H100, A100, T4, CPU must emit shape=hm when highMem=true
-	for _, acc := range []AcceleratorType{AcceleratorG4, AcceleratorH100, AcceleratorA100, AcceleratorT4, AcceleratorCPU} {
+	// A100, T4, CPU support distinct STANDARD vs HIGH_RAM shapes and emit shape=hm when highMem=true
+	for _, acc := range []AcceleratorType{AcceleratorA100, AcceleratorT4, AcceleratorCPU} {
 		if got := ResolveAssignShapeParam(acc, true); got != "hm" {
 			t.Errorf("expected shape=hm for %s, got %q", acc, got)
 		}

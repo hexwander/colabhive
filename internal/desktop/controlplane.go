@@ -18,6 +18,8 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	colabhiveassets "github.com/colabhive/colabhive"
+	"github.com/colabhive/colabhive/internal/browserbridge"
 	"github.com/colabhive/colabhive/internal/events"
 	"github.com/colabhive/colabhive/internal/mcp"
 	"github.com/colabhive/colabhive/internal/mockcolab"
@@ -458,6 +460,10 @@ func logResolvedControlPlanePaths(baseURL string, paths ResolvedPaths) {
 	}
 	webDir := strings.TrimSpace(paths.WebDir)
 	if webDir == "" {
+		if _, ok := colabhiveassets.EmbeddedWebDistFS(); ok {
+			controlPlaneLogf("[colabhive-desktop] control plane %s: web_dir=<embedded> db=%s", baseURL, paths.DBPath)
+			return
+		}
 		controlPlaneLogf("[colabhive-desktop] control plane %s: web_dir=<none> (no web/dist/index.html found; UI routes will 404) db=%s", baseURL, paths.DBPath)
 		return
 	}
@@ -503,7 +509,7 @@ func EnsureControlPlane(ctx context.Context, cfg Config, bridge server.DesktopBr
 		cfg.Mode = "local"
 	}
 	if strings.TrimSpace(cfg.Version) == "" {
-		cfg.Version = "1.3.0"
+		cfg.Version = "1.4.0"
 	}
 	if cfg.KeepaliveSec <= 0 {
 		cfg.KeepaliveSec = 8
@@ -668,8 +674,14 @@ func EnsureControlPlane(ctx context.Context, cfg Config, bridge server.DesktopBr
 
 	fallbackProbeDur := time.Duration(cfg.FallbackProbeSec) * time.Second
 	if fallbackProbeDur < 5*time.Second {
-		fallbackProbeDur = 28 * time.Second
+		fallbackProbeDur = 38 * time.Second
 	}
+	browserBridgeSvc := browserbridge.NewService(browserbridge.Config{
+		Version: cfg.Version,
+		BaseURL: baseURL,
+		Store:   st,
+		Logf:    controlPlaneLogf,
+	})
 
 	rtEngine := runtime.NewConcreteEngine(st, poolSvc, rtr, hub, runtime.Options{
 		DemoMode:              false,
@@ -678,6 +690,7 @@ func EnsureControlPlane(ctx context.Context, cfg Config, bridge server.DesktopBr
 		KeepaliveInterval:     time.Duration(cfg.KeepaliveSec) * time.Second,
 		ResourcePollInterval:  10 * time.Second,
 		FallbackAssignTimeout: fallbackProbeDur,
+		BrowserAllocator:      browserBridgeSvc,
 		DataDir:               rtDataDir,
 		ArtifactsDir:          artifactsDir,
 		HTTPClientFactory: func(proxyURL string) (*http.Client, *websocket.Dialer, error) {
@@ -742,6 +755,16 @@ func EnsureControlPlane(ctx context.Context, cfg Config, bridge server.DesktopBr
 	})
 	if bridge != nil {
 		srv.SetDesktopBridge(bridge)
+	}
+	srv.SetBrowserBridge(browserBridgeSvc)
+	if !cfg.Demo && paths.DBPath != ":memory:" {
+		// Automatically keep any previously exported ~/.colabhive/browser-extension directory
+		// synchronized with the current binary's embedded extension version.
+		go func() {
+			if res, synced, err := browserbridge.SyncExistingExportedExtension(); err == nil && synced {
+				controlPlaneLogf("[colabhive-desktop] auto-synced browser extension v%s -> %s", res.Version, res.Path)
+			}
+		}()
 	}
 
 	if (!cfg.Demo && paths.DBPath != ":memory:") || strings.TrimSpace(os.Getenv("COLABHIVE_DAEMON_INFO_PATH")) != "" {

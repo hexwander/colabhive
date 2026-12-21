@@ -234,10 +234,10 @@ func TestMCPStrictFlagshipGPUDefaultPreventsSilentDowngrade(t *testing.T) {
 		wantAccel        models.AcceleratorType
 	}{
 		{
-			name:             "create_runtime explicit G4 defaults strict (auto_fallback=false)",
+			name:             "create_runtime explicit G4 defaults browser auto_fallback=true (G4 -> A100)",
 			tool:             "create_runtime",
 			args:             map[string]any{"gpu": "G4"},
-			wantAutoFallback: false,
+			wantAutoFallback: true,
 			wantAccel:        models.AcceleratorG4,
 		},
 		{
@@ -255,17 +255,17 @@ func TestMCPStrictFlagshipGPUDefaultPreventsSilentDowngrade(t *testing.T) {
 			wantAccel:        models.AcceleratorA100,
 		},
 		{
-			name:             "execute_code explicit G4 defaults strict",
+			name:             "execute_code explicit G4 defaults browser auto_fallback=true",
 			tool:             "execute_code",
 			args:             map[string]any{"code": "print(1)", "gpu": "G4"},
-			wantAutoFallback: false,
+			wantAutoFallback: true,
 			wantAccel:        models.AcceleratorG4,
 		},
 		{
-			name:             "colab_exec explicit G4 defaults strict",
+			name:             "colab_exec explicit G4 defaults browser auto_fallback=true",
 			tool:             "colab_exec",
 			args:             map[string]any{"session": "new-g4", "code": "print(1)", "gpu": "G4"},
-			wantAutoFallback: false,
+			wantAutoFallback: true,
 			wantAccel:        models.AcceleratorG4,
 		},
 		{
@@ -317,6 +317,65 @@ func TestMCPStrictFlagshipGPUDefaultPreventsSilentDowngrade(t *testing.T) {
 			}
 			if reqs[0].AutoFallback != tc.wantAutoFallback {
 				t.Fatalf("expected AutoFallback=%v, got %v", tc.wantAutoFallback, reqs[0].AutoFallback)
+			}
+		})
+	}
+}
+
+func TestMCPGrabGPUExplicitG4DefaultsBrowserAutoFallback(t *testing.T) {
+	ctx := context.Background()
+	cctx := callContext{stickyKey: "sk-g4-fb", clientName: "claude-code", transport: models.TransportMCPHTTP}
+
+	for _, tc := range []struct {
+		name             string
+		args             map[string]any
+		wantAutoFallback bool
+		wantStrict       bool
+	}{
+		{
+			name:             "G4 default opts into browser G4->A100 fallback",
+			args:             map[string]any{"gpu": "G4"},
+			wantAutoFallback: true,
+			wantStrict:       false,
+		},
+		{
+			name:             "G4 explicit strict_gpu=true stays strict",
+			args:             map[string]any{"gpu": "G4", "strict_gpu": true},
+			wantAutoFallback: false,
+			wantStrict:       true,
+		},
+		{
+			name:             "G4 explicit auto_fallback=false stays strict",
+			args:             map[string]any{"gpu": "G4", "auto_fallback": false},
+			wantAutoFallback: false,
+			wantStrict:       true,
+		},
+		{
+			name:             "H100 default remains strict",
+			args:             map[string]any{"gpu": "H100"},
+			wantAutoFallback: false,
+			wantStrict:       true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var captured []models.GPUGrabRequest
+			rt := &grabberAndQueueMockRuntime{
+				grabberMockRuntime: newGrabberMockRuntime(),
+				submitFn: func(_ context.Context, req models.GPUGrabRequest) (*models.GPUGrabTicket, bool, error) {
+					captured = append(captured, req)
+					return &models.GPUGrabTicket{ID: "grab_g4", Accelerator: req.Accelerator, Status: models.GrabTicketQueued, MaxWaitMin: 30}, false, nil
+				},
+			}
+			srv := NewServer(nil, rt, nil, nil)
+			res, _, err := srv.toolGrabGPU(ctx, cctx, tc.args)
+			if err != nil || res == nil || res.IsError {
+				t.Fatalf("unexpected toolGrabGPU result: res=%+v err=%v", res, err)
+			}
+			if len(captured) != 1 {
+				t.Fatalf("expected 1 SubmitGPUGrab call, got %d", len(captured))
+			}
+			if captured[0].AutoFallback != tc.wantAutoFallback || captured[0].StrictGPU != tc.wantStrict {
+				t.Fatalf("expected AutoFallback=%v StrictGPU=%v, got %+v", tc.wantAutoFallback, tc.wantStrict, captured[0])
 			}
 		})
 	}

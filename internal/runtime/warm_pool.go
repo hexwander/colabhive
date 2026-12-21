@@ -17,10 +17,12 @@ import (
 )
 
 const (
-	defaultWarmPoolTTLMin     = 20
-	minWarmPoolTTLMin         = 5
-	maxWarmPoolTTLMin         = 120
-	queuedNonScarceHandoffTTL = 90 * time.Second
+	defaultWarmPoolTTLMin      = 20
+	minWarmPoolTTLMin          = 5
+	maxWarmPoolTTLMin          = 120
+	defaultManualWarmExtendMin = 30
+	maxManualWarmPoolTTLMin    = 360 // Up to 6h total manual warm-pool protection from now
+	queuedNonScarceHandoffTTL  = 90 * time.Second
 )
 
 var (
@@ -280,6 +282,217 @@ func (e *Engine) releaseToWarmPoolWithOptions(ctx context.Context, idOrName stri
 			}
 		}
 		e.notifyGrabQueueWarmPoolReady()
+	}
+	return updated, nil
+}
+
+// ExtendWarmPoolTTL atomically extends an active Warm Pool session's protection deadline by
+// addTTL (additive on top of max(now, WarmPoolUntil), capped at 6h from now and within Google's
+// estimated hard VM ceiling) WITHOUT restarting the kernel or clearing any exclusive reservation.
+func (e *Engine) ExtendWarmPoolTTL(ctx context.Context, idOrName string, addTTL time.Duration) (*models.RuntimeSession, error) {
+	target := strings.TrimSpace(idOrName)
+	if target == "" {
+		return nil, ErrSessionNotFound
+	}
+	sess, err := e.GetSession(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+	if sess.Status == models.SessionStopped || sess.Status == models.SessionLost || sess.Status == models.SessionDraining || sess.Status == models.SessionZombieAlert {
+		return nil, fmt.Errorf("runtime: session %s is %s and cannot extend warm pool protection", sess.ID, sess.Status)
+	}
+	if !sess.WarmPoolHeld {
+		return nil, fmt.Errorf("%w: session %s is not currently held in warm pool", ErrWarmPoolIneligible, sess.ID)
+	}
+	acc := e.lookupAccountBestEffort(ctx, sess.AccountID)
+	if sess.AdoptedExternal || effectiveSessionProvider(sess, acc) != models.ProviderColab {
+		return nil, fmt.Errorf("%w: session %s cannot extend warm pool protection", ErrWarmPoolIneligible, sess.ID)
+	}
+	if addTTL <= 0 {
+		addTTL = time.Duration(defaultManualWarmExtendMin) * time.Minute
+	}
+	maxTotal := time.Duration(maxManualWarmPoolTTLMin) * time.Minute
+	if addTTL > maxTotal {
+		addTTL = maxTotal
+	}
+
+	e.warmPoolMu.Lock()
+	now := warmPoolNow()
+	maxUntil := now.Add(maxTotal)
+	if maxLifeSec := EstimateSessionMaxLifetimeSec(sess, acc); maxLifeSec > 0 && !sess.CreatedAt.IsZero() {
+		hardEnd := sess.CreatedAt.Add(time.Duration(maxLifeSec) * time.Second)
+		if hardEnd.After(now.Add(15*time.Minute)) && hardEnd.Before(maxUntil) {
+			maxUntil = hardEnd
+		}
+	}
+
+	var extendedOK bool
+	var mutated bool
+	updated, saveErr := e.mutateSessionState(ctx, sess, false, func(cur *models.RuntimeSession) bool {
+		extendedOK = false
+		mutated = false
+		if !cur.WarmPoolHeld || cur.Status == models.SessionStopped || cur.Status == models.SessionLost || cur.Status == models.SessionDraining || cur.Status == models.SessionZombieAlert {
+			return false
+		}
+		base := now
+		if cur.WarmPoolUntil != nil && cur.WarmPoolUntil.After(base) {
+			base = *cur.WarmPoolUntil
+		}
+		cand := base.Add(addTTL)
+		if cand.After(maxUntil) {
+			cand = maxUntil
+		}
+		if cur.WarmPoolUntil != nil && !cand.After(*cur.WarmPoolUntil) {
+			extendedOK = true
+			return false
+		}
+		newUntil := cand
+		cur.WarmPoolUntil = &newUntil
+		if strings.TrimSpace(cur.LeaseHolder) != "" && (cur.LeaseExpiresAt == nil || newUntil.After(*cur.LeaseExpiresAt)) {
+			leaseExp := newUntil
+			cur.LeaseExpiresAt = &leaseExp
+		}
+		addMin := int(math.Round(addTTL.Minutes()))
+		cur.StatusMessage = fmt.Sprintf("Warm pool protection extended (+%dm) until %s", addMin, newUntil.Format(time.RFC3339))
+		cur.Timeline = append(cur.Timeline, models.ExecutionStep{
+			ID:          models.NewPrefixedID("step_"),
+			Label:       fmt.Sprintf("Extended Warm Pool Protection (+%dm)", addMin),
+			Status:      "completed",
+			DurationMs:  0,
+			StartedAt:   now,
+			CompletedAt: &now,
+			Detail:      newUntil.Format(time.RFC3339),
+		})
+		cur.UpdatedAt = now
+		cur.UptimeSec = computeUptimeSec(cur)
+		PopulateSessionLeaseState(cur, now)
+		extendedOK = true
+		mutated = true
+		return true
+	})
+	e.warmPoolMu.Unlock()
+	if saveErr != nil {
+		return nil, saveErr
+	}
+	if !extendedOK || updated == nil {
+		return nil, fmt.Errorf("%w: session %s is no longer held in warm pool", ErrWarmPoolIneligible, sess.ID)
+	}
+	if mutated {
+		e.publishEvent(models.WSEventSessionUpdated, updated)
+	}
+	return updated, nil
+}
+
+// AdoptExternalSessionToManaged promotes an externally started browser Colab VM (`AdoptedExternal: true`)
+// into a first-class ColabHive-managed session WITHOUT restarting its kernel or interrupting any active
+// workload or Agent lease. Once adopted:
+//   - Full 60s TFE + 3m silent Jupyter kernel keepalive applies automatically.
+//   - Scarce GPUs (A100/G4/H100) gain Warm Pool protection, manual +30m/+1h extension, and 0ms handoff.
+//   - If `holdWarmMin > 0` and the session is an idle, unleased scarce Colab GPU with sufficient lifetime,
+//     it immediately enters Warm Pool protection for `holdWarmMin` minutes (capped at 360m) and hands off
+//     in 0ms if a compatible grab-queue ticket is already waiting.
+func (e *Engine) AdoptExternalSessionToManaged(ctx context.Context, idOrName string, holdWarmMin int) (*models.RuntimeSession, error) {
+	target := strings.TrimSpace(idOrName)
+	if target == "" {
+		return nil, ErrSessionNotFound
+	}
+	sess, err := e.GetSession(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+	if sess.Status == models.SessionStopped || sess.Status == models.SessionLost || sess.Status == models.SessionDraining || sess.Status == models.SessionZombieAlert {
+		return nil, fmt.Errorf("%w: session %s is %s and cannot be adopted", ErrWarmPoolIneligible, sess.ID, sess.Status)
+	}
+	acc := e.lookupAccountBestEffort(ctx, sess.AccountID)
+	if effectiveSessionProvider(sess, acc) != models.ProviderColab {
+		return nil, fmt.Errorf("%w: session %s is not a Google Colab session", ErrWarmPoolIneligible, sess.ID)
+	}
+	if acc != nil && acc.IsContributor {
+		return nil, fmt.Errorf("%w: contributor external sessions cannot be taken over into managed mode", ErrWarmPoolIneligible)
+	}
+
+	now := warmPoolNow()
+	if holdWarmMin > maxManualWarmPoolTTLMin {
+		holdWarmMin = maxManualWarmPoolTTLMin
+	}
+	var parkedWarmUnleased bool
+	var adoptedOK bool
+
+	e.warmPoolMu.Lock()
+	updated, saveErr := e.mutateSessionState(ctx, sess, false, func(cur *models.RuntimeSession) bool {
+		adoptedOK = false
+		parkedWarmUnleased = false
+		if cur.Status == models.SessionStopped || cur.Status == models.SessionLost || cur.Status == models.SessionDraining || cur.Status == models.SessionZombieAlert {
+			return false
+		}
+		wasExternal := cur.AdoptedExternal
+		cur.AdoptedExternal = false
+		cur.KeepaliveHealthy = true
+		cur.LastKeepaliveAt = &now
+
+		// If caller requested Warm Pool protection and the GPU is currently idle & unleased,
+		// activate Warm Pool standby immediately without restarting the kernel.
+		if holdWarmMin > 0 &&
+			cur.Status == models.SessionIdle &&
+			strings.TrimSpace(cur.LeaseHolder) == "" &&
+			isScarceColabWarmPoolEligible(cur, acc) &&
+			hasSufficientWarmPoolLifetime(cur, acc, now) {
+			until := now.Add(time.Duration(holdWarmMin) * time.Minute)
+			if maxLifeSec := EstimateSessionMaxLifetimeSec(cur, acc); maxLifeSec > 0 && !cur.CreatedAt.IsZero() {
+				hardEnd := cur.CreatedAt.Add(time.Duration(maxLifeSec) * time.Second)
+				if hardEnd.After(now.Add(15*time.Minute)) && hardEnd.Before(until) {
+					until = hardEnd
+				}
+			}
+			cur.WarmPoolHeld = true
+			cur.WarmPoolUntil = &until
+			cur.LeaseState = models.LeaseStateWarmAvailable
+			cur.StatusMessage = fmt.Sprintf("Adopted into ColabHive Warm Pool (auto keep-alive + extendable until %s)", until.Format(time.RFC3339))
+			parkedWarmUnleased = true
+		} else if wasExternal {
+			cur.StatusMessage = "Adopted browser Colab VM into ColabHive management (auto keep-alive & warm-pool enabled)"
+		}
+
+		if wasExternal || parkedWarmUnleased {
+			label := "Adopted Browser VM into ColabHive Management"
+			if parkedWarmUnleased {
+				label = fmt.Sprintf("Adopted Browser VM into Warm Pool (+%dm)", holdWarmMin)
+			}
+			cur.Timeline = append(cur.Timeline, models.ExecutionStep{
+				ID:          models.NewPrefixedID("step_"),
+				Label:       label,
+				Status:      "completed",
+				DurationMs:  0,
+				StartedAt:   now,
+				CompletedAt: &now,
+				Detail:      cur.Endpoint,
+			})
+		}
+		cur.UpdatedAt = now
+		cur.UptimeSec = computeUptimeSec(cur)
+		PopulateSessionLeaseState(cur, now)
+		adoptedOK = true
+		return true
+	})
+	e.warmPoolMu.Unlock()
+
+	if saveErr != nil {
+		return nil, saveErr
+	}
+	if !adoptedOK || updated == nil {
+		return nil, fmt.Errorf("%w: session %s could not be adopted", ErrWarmPoolIneligible, sess.ID)
+	}
+	e.syncAccountSessionRollup(ctx, updated.AccountID, now)
+	e.publishEvent(models.WSEventSessionUpdated, updated)
+
+	if parkedWarmUnleased && !e.isShuttingDown() {
+		if _, _, handed := e.handoffWarmSessionToGrabQueue(ctx, updated); handed {
+			if fresh, gErr := e.GetSession(ctx, updated.ID); gErr == nil && fresh != nil {
+				return fresh, nil
+			}
+		} else {
+			e.notifyGrabQueueWarmPoolReady()
+		}
 	}
 	return updated, nil
 }
@@ -828,6 +1041,51 @@ type routerPendingCounter interface {
 	PendingCountForAPIKey(keyID string) int
 }
 
+// sessionEffectiveVRAMGB estimates a session's per-GPU VRAM in GiB from live hardware telemetry
+// when available, falling back to Google Colab's verified machine-shape/endpoint mapping
+// (A100 HIGH_RAM / `-hm-` = 80 GB vs A100 STANDARD / `-s-` = 40 GB) and catalog specs.
+func sessionEffectiveVRAMGB(sess *models.RuntimeSession) int {
+	if sess == nil {
+		return 0
+	}
+	if sess.Resources != nil && len(sess.Resources.GPUs) > 0 && sess.Resources.GPUs[0].MemoryTotalBytes > 0 {
+		return int(math.Round(float64(sess.Resources.GPUs[0].MemoryTotalBytes) / (1024 * 1024 * 1024)))
+	}
+	if sess.Accelerator == models.AcceleratorA100 {
+		ep := strings.ToLower(strings.TrimSpace(sess.Endpoint))
+		if sess.Shape == models.ShapeHighRAM || strings.Contains(ep, "-hm-") {
+			return 80
+		}
+		if sess.Shape == models.ShapeStandard || strings.Contains(ep, "-s-") {
+			return 40
+		}
+		return 40
+	}
+	if spec, ok := models.GetHardwareSpec(sess.Accelerator); ok && spec.VRAMGB > 0 {
+		return spec.VRAMGB
+	}
+	return 0
+}
+
+// warmSessionSatisfiesMinVRAM reports whether sess meets an explicit minVRAMGB floor.
+// When minVRAMGB <= 0, any warm GPU of the matching accelerator tier is eligible.
+func warmSessionSatisfiesMinVRAM(sess *models.RuntimeSession, minVRAMGB int) bool {
+	if minVRAMGB <= 0 {
+		return true
+	}
+	return sessionEffectiveVRAMGB(sess) >= minVRAMGB
+}
+
+func warmSessionMatchesRequestedShape(sess *models.RuntimeSession, highMem bool) bool {
+	if sess == nil {
+		return false
+	}
+	if highMem {
+		return sess.Shape == models.ShapeHighRAM || strings.Contains(strings.ToLower(sess.Endpoint), "-hm-")
+	}
+	return sess.Shape == models.ShapeStandard || strings.Contains(strings.ToLower(sess.Endpoint), "-s-")
+}
+
 func (e *Engine) tryClaimWarmPoolSession(
 	ctx context.Context,
 	req models.SessionAllocRequest,
@@ -869,13 +1127,13 @@ func (e *Engine) tryClaimWarmPoolSessionInternal(
 	if req.GPUCount > 1 || len(req.GPUIndices) > 0 {
 		return nil, false, nil
 	}
-	// Fair queue protection (No Line-Jumping): snapshot active consumer grab-queue selectors
+	// Fair queue protection (No Line-Jumping): snapshot active consumer grab-queue matchers
 	// BEFORE acquiring warmPoolMu so synchronous create_runtime yields any open warm-pool card
-	// that a queued ticket can actually claim, without deadlocking when all queued tickets are
-	// hard-pinned to other accounts!
-	var waitingGrabSelectors []string
+	// that a queued ticket can actually claim (matching account selector AND min_vram_gb), without
+	// deadlocking when queued tickets are pinned to other accounts or require >=80GB VRAM!
+	var waitingGrabMatchers []activeGrabMatcher
 	if !req.FromGrabQueue {
-		waitingGrabSelectors = e.activeConsumerGrabSelectors(requestedAcc, strings.TrimSpace(req.APIKeyID))
+		waitingGrabMatchers = e.activeConsumerGrabMatchers(requestedAcc, strings.TrimSpace(req.APIKeyID))
 	}
 
 	e.warmPoolMu.Lock()
@@ -987,6 +1245,9 @@ func (e *Engine) tryClaimWarmPoolSessionInternal(
 		if sess.Accelerator != requestedAcc {
 			continue
 		}
+		if !warmSessionSatisfiesMinVRAM(sess, req.MinVRAMGB) {
+			continue
+		}
 		// STRICT TENANT ISOLATION: never cross-hand a warm VM between different API keys!
 		if strings.TrimSpace(sess.APIKeyID) != wantKeyID {
 			continue
@@ -1016,10 +1277,10 @@ func (e *Engine) tryClaimWarmPoolSessionInternal(
 			continue
 		}
 		acc := e.lookupAccountBestEffort(ctx, sess.AccountID)
-		if !hasActiveReservation && len(waitingGrabSelectors) > 0 {
+		if !hasActiveReservation && len(waitingGrabMatchers) > 0 {
 			compatibleTicketWaiting := false
-			for _, sel := range waitingGrabSelectors {
-				if accountMatchesGrabSelector(acc, sel) {
+			for _, m := range waitingGrabMatchers {
+				if accountMatchesGrabSelector(acc, m.selector) && warmSessionSatisfiesMinVRAM(sess, m.minVRAMGB) {
 					compatibleTicketWaiting = true
 					break
 				}
@@ -1048,8 +1309,14 @@ func (e *Engine) tryClaimWarmPoolSessionInternal(
 		return nil, false, nil
 	}
 
-	// Prefer the warm session with the freshest keepalive / longest remaining TTL.
+	// Prefer warm sessions matching requested shape (e.g. A100-80GB HIGH_RAM when high_mem=true,
+	// or A100-40GB STANDARD when high_mem=false), then freshest keepalive / longest remaining TTL.
 	sort.Slice(candidates, func(i, j int) bool {
+		mI := warmSessionMatchesRequestedShape(candidates[i].sess, req.HighMem)
+		mJ := warmSessionMatchesRequestedShape(candidates[j].sess, req.HighMem)
+		if mI != mJ {
+			return mI
+		}
 		if !candidates[i].sess.WarmPoolUntil.Equal(*candidates[j].sess.WarmPoolUntil) {
 			return candidates[i].sess.WarmPoolUntil.After(*candidates[j].sess.WarmPoolUntil)
 		}

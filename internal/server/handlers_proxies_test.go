@@ -39,10 +39,10 @@ func TestProxyBulkImportDedupRegionAutoAssignAndCleanup(t *testing.T) {
 
 	// 1. Bulk import Webshare format with leading blank line, duplicate host:port, and invalid line.
 	importPayload := map[string]any{
-		"raw_text": "\n198.51.100.1:5001:user1:pass1\n198.51.100.2:5002:user1:pass1\n198.51.100.1:5001:user1:pass1\n# comment\nbadline\n198.51.100.3:5003:user1:pass1\n",
-		"protocol": "http",
+		"raw_text":    "\n198.51.100.1:5001:user1:pass1\n198.51.100.2:5002:user1:pass1\n198.51.100.1:5001:user1:pass1\n# comment\nbadline\n198.51.100.3:5003:user1:pass1\n",
+		"protocol":    "http",
 		"name_prefix": "Webshare",
-		"auto_test": false,
+		"auto_test":   false,
 	}
 	raw, _ := json.Marshal(importPayload)
 	rec := httptest.NewRecorder()

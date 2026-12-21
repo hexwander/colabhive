@@ -33,8 +33,9 @@ func RegisterRoutes(mux *http.ServeMux, svc *Service) {
 	mux.HandleFunc("POST /api/v1/llm/stop", h.handleStop)
 	mux.HandleFunc("POST /api/v1/llm/chat/completions", h.handleOpenAIChatCompletions)
 
-	// OpenAI Compatible Local Gateway (`/v1/*`)
+	// OpenAI & Anthropic Compatible Local Gateway (`/v1/*`)
 	mux.HandleFunc("GET /v1/models", h.handleOpenAIModels)
+	mux.HandleFunc("GET /v1/models/", h.handleOpenAIModels)
 	mux.HandleFunc("GET /v1/models/{model}", h.handleOpenAIGetModel)
 	mux.HandleFunc("POST /v1/chat/completions", h.handleOpenAIChatCompletions)
 	mux.HandleFunc("POST /v1/responses", h.handleOpenAIResponses)
@@ -69,7 +70,13 @@ func newHTTPHandler(svc *Service) *httpHandler {
 // Control Endpoints (`/api/v1/llm/*`)
 // ============================================================================
 
+func setNoCacheHeaders(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+	w.Header().Set("Pragma", "no-cache")
+}
+
 func (h *httpHandler) handleGetCatalog(w http.ResponseWriter, _ *http.Request) {
+	setNoCacheHeaders(w)
 	if h.svc == nil {
 		writeJSON(w, http.StatusOK, DefaultCatalog())
 		return
@@ -78,6 +85,7 @@ func (h *httpHandler) handleGetCatalog(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (h *httpHandler) handleGetStatus(w http.ResponseWriter, _ *http.Request) {
+	setNoCacheHeaders(w)
 	if h.svc == nil {
 		writeControlError(w, http.StatusServiceUnavailable, "LLM gateway service is not initialized")
 		return
@@ -277,12 +285,19 @@ func splitThinkingAndAnswer(raw string) (thinking string, answer string) {
 }
 
 func formatOpenAIModelObject(sp models.LLMModelSpec, created int64) map[string]any {
+	displayName := strings.TrimSpace(sp.DisplayName)
+	if displayName == "" {
+		displayName = sp.ID
+	}
 	return map[string]any{
-		"id":       sp.ID,
-		"object":   "model",
-		"created":  created,
-		"owned_by": "colabhive-" + strings.ToLower(sp.ProviderFamily),
-		"root":     sp.OllamaTag,
+		"id":           sp.ID,
+		"object":       "model",
+		"type":         "model",
+		"display_name": displayName,
+		"created":      created,
+		"created_at":   time.Unix(created, 0).UTC().Format(time.RFC3339),
+		"owned_by":     "colabhive-" + strings.ToLower(sp.ProviderFamily),
+		"root":         sp.OllamaTag,
 		"meta": map[string]any{
 			"display_name":    sp.DisplayName,
 			"display_name_zh": sp.DisplayNameZh,
@@ -334,19 +349,35 @@ func (h *httpHandler) resolveModel(raw string) (models.LLMModelSpec, error) {
 }
 
 func (h *httpHandler) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
+	setNoCacheHeaders(w)
 	specs := h.deployedModelsForWireList(r)
 	created := int64(1763800000)
+	if h.svc != nil {
+		if st := h.svc.Status(); st.StartedAt != nil && !st.StartedAt.IsZero() {
+			created = st.StartedAt.UTC().Unix()
+		}
+	}
 	data := make([]map[string]any, 0, len(specs))
 	for _, sp := range specs {
 		data = append(data, formatOpenAIModelObject(sp, created))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"object": "list",
-		"data":   data,
-	})
+	resp := map[string]any{
+		"object":   "list",
+		"data":     data,
+		"has_more": false,
+	}
+	if len(specs) > 0 {
+		resp["first_id"] = specs[0].ID
+		resp["last_id"] = specs[len(specs)-1].ID
+	} else {
+		resp["first_id"] = nil
+		resp["last_id"] = nil
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (h *httpHandler) handleOpenAIGetModel(w http.ResponseWriter, r *http.Request) {
+	setNoCacheHeaders(w)
 	modelID := strings.TrimSpace(r.PathValue("model"))
 	sp, err := h.resolveModel(modelID)
 	if err != nil {
@@ -1449,6 +1480,7 @@ func isZeroKeepAlive(raw json.RawMessage) bool {
 }
 
 func (h *httpHandler) handleOllamaTags(w http.ResponseWriter, r *http.Request) {
+	setNoCacheHeaders(w)
 	specs := h.deployedModelsForWireList(r)
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 
@@ -1484,6 +1516,7 @@ func (h *httpHandler) handleOllamaVersion(w http.ResponseWriter, _ *http.Request
 }
 
 func (h *httpHandler) handleOllamaPS(w http.ResponseWriter, _ *http.Request) {
+	setNoCacheHeaders(w)
 	running := []map[string]any{}
 	if h.svc != nil {
 		st := h.svc.Status()
@@ -1541,7 +1574,16 @@ func (h *httpHandler) handleOllamaShow(w http.ResponseWriter, r *http.Request) {
 	}
 	fam := strings.ToLower(sp.ProviderFamily)
 	caps := []string{"completion"}
-	if strings.Contains(sp.ID, "deepseek") || strings.HasPrefix(sp.ID, "qwq") || strings.Contains(sp.ID, "qwen3") {
+	idAndTagLower := strings.ToLower(sp.ID + " " + sp.OllamaTag)
+	if strings.Contains(idAndTagLower, "deepseek") ||
+		strings.Contains(idAndTagLower, "qwq") ||
+		strings.Contains(idAndTagLower, "qwen3") ||
+		strings.Contains(idAndTagLower, "qwen4") ||
+		strings.Contains(idAndTagLower, "glm5") ||
+		strings.Contains(idAndTagLower, "glm-5") ||
+		strings.Contains(idAndTagLower, "minimax") ||
+		strings.Contains(idAndTagLower, "gemma4") ||
+		strings.Contains(idAndTagLower, "gemma-4") {
 		caps = append(caps, "thinking")
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

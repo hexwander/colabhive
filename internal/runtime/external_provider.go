@@ -565,8 +565,14 @@ func (e *Engine) provisionSSHSession(
 		}
 
 		minVRAMMB := minFreeVRAMMBForTier(tier)
+		if req.MinVRAMGB > 0 {
+			wantMB := (req.MinVRAMGB * 1024 * 9) / 10
+			if wantMB > minVRAMMB {
+				minVRAMMB = wantMB
+			}
+		}
 		picked, pErr := sshtunnel.PickFreeGPUsWithExclusions(probe.GPUs, gpuCount, minVRAMMB, req.GPUIndices, reservedSet)
-		if pErr != nil && minVRAMMB > 0 && req.AutoFallback {
+		if pErr != nil && minVRAMMB > 0 && req.AutoFallback && req.MinVRAMGB <= 0 {
 			picked, pErr = sshtunnel.PickFreeGPUsWithExclusions(probe.GPUs, gpuCount, 0, req.GPUIndices, reservedSet)
 		}
 		if pErr != nil {

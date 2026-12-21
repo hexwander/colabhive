@@ -768,6 +768,12 @@ export function formatWarmPoolPillLabel(
   if (mins <= 0) {
     return zh ? '热池即将释放' : 'Warm Pool · Expiring';
   }
+  if (mins >= 60) {
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    const span = m > 0 ? `${h}h ${m}m` : `${h}h`;
+    return zh ? `热池保活中 · 剩余 ${span}` : `Warm Pool · ${span} left`;
+  }
   return zh ? `热池保活中 · 剩余 ${mins}m` : `Warm Pool · ${mins}m left`;
 }
 

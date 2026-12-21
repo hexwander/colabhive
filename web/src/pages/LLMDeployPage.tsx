@@ -256,6 +256,7 @@ export function LLMDeployPage({
   const [pingThinking, setPingThinking] = useState<string>('');
   const [pingReply, setPingReply] = useState<string>('');
   const [pingAborted, setPingAborted] = useState<boolean>(false);
+  const [pingTruncated, setPingTruncated] = useState<boolean>(false);
   const [pingThinkDurationMs, setPingThinkDurationMs] = useState<number | undefined>(undefined);
   const [pingMeta, setPingMeta] = useState<{
     ms: number;
@@ -263,6 +264,7 @@ export function LLMDeployPage({
     tps?: number;
     protocol: LLMProtocolKind;
     aborted?: boolean;
+    truncated?: boolean;
   } | null>(null);
   const [pingError, setPingError] = useState<string>('');
   const pingAbortRef = useRef<AbortController | null>(null);
@@ -633,7 +635,7 @@ export function LLMDeployPage({
   const anthropicBaseUrl = (status?.anthropic_base_url || '').replace(/\/+$/, '') || resolvedOrigin;
   const activeClientModelId = status?.running && status.active_model_id
     ? status.active_model_id
-    : effectiveModelId || 'qwen3.8-27b-abliterated';
+    : effectiveModelId || 'qwen4-35b-a3b-uncensored';
 
   const isDeployingNow =
     busyAction === 'start' ||
@@ -866,6 +868,7 @@ export function LLMDeployPage({
     setPingThinking('');
     setPingReply('');
     setPingAborted(false);
+    setPingTruncated(false);
     setPingThinkDurationMs(undefined);
     setPingError('');
     setPingMeta(null);
@@ -891,7 +894,7 @@ export function LLMDeployPage({
         ctrl.signal,
         {
           think: pingThink,
-          maxTokens: 512,
+          maxTokens: pingThink ? 4096 : 1024,
           onReasoningDelta: (thinkChunk) => {
             if (!mountedRef.current || ctrl.signal.aborted) return;
             const run = pingRunRef.current;
@@ -914,11 +917,13 @@ export function LLMDeployPage({
         run.thinkDone = true;
         setPingThinkDurationMs(Math.max(100, Math.round(performance.now() - run.thinkT0)));
       }
+      setPingTruncated(Boolean(summary.truncated));
       setPingMeta({
         ms: Math.round(summary.durationMs || performance.now() - t0),
         ttftMs: summary.ttftMs ?? run?.ttftMs,
         tps: summary.tokensPerSec,
         protocol: proto,
+        truncated: summary.truncated,
       });
     } catch (err) {
       if (!mountedRef.current) return;
@@ -1640,6 +1645,7 @@ export function LLMDeployPage({
                         streaming={pinging}
                         thinkingDurationMs={pingThinkDurationMs}
                         aborted={pingAborted}
+                        truncated={pingTruncated}
                         zh={zh}
                       />
                       {pingMeta && (
@@ -1669,6 +1675,11 @@ export function LLMDeployPage({
                           ) : null}
                           <span>· {zh ? `总耗时 ${pingMeta.ms} ms` : `Total ${pingMeta.ms} ms`}</span>
                           {pingMeta.tps ? <span>· {pingMeta.tps.toFixed(1)} tok/s</span> : null}
+                          {pingMeta.truncated ? (
+                            <span style={{ color: 'var(--amber-text)' }}>
+                              · {zh ? '已达 max_tokens 截断' : 'truncated (max_tokens)'}
+                            </span>
+                          ) : null}
                         </div>
                       )}
                     </>
@@ -1740,7 +1751,7 @@ export function LLMDeployPage({
                 type="text"
                 value={customModelInput}
                 onChange={(e) => setCustomModelInput(e.target.value)}
-                placeholder="hf.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Q4_K"
+                placeholder="hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M"
                 className="w-full h-10 px-3 rounded-xl border border-line bg-surface-2 text-[13px] text-fg ch-num focus:outline-none focus:border-[var(--accent)]"
               />
               {customParsed && !customParsed.ok && (

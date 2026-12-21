@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/colabhive/colabhive/internal/browserbridge"
 	"github.com/colabhive/colabhive/internal/models"
 )
 
@@ -88,7 +89,7 @@ func computeGrabRequestFingerprint(req models.GPUGrabRequest) string {
 		idxParts[i] = fmt.Sprintf("%d", idx)
 	}
 	return fmt.Sprintf(
-		"acc=%s|prov=%s|sel=%s|pref=%s|sacc=%t|name=%s|holder=%s|cnt=%d|idx=%s|maxp=%.4f|strict=%t|fb=%t|extfb=%t|hm=%t|shared=%t|grp=%s|sticky=%s",
+		"acc=%s|prov=%s|sel=%s|pref=%s|sacc=%t|name=%s|holder=%s|cnt=%d|idx=%s|maxp=%.4f|strict=%t|fb=%t|extfb=%t|hm=%t|vram=%d|shared=%t|grp=%s|sticky=%s",
 		req.Accelerator,
 		req.Provider,
 		strings.ToLower(strings.TrimSpace(req.AccountSelector)),
@@ -103,6 +104,7 @@ func computeGrabRequestFingerprint(req models.GPUGrabRequest) string {
 		req.AutoFallback,
 		req.AllowExternalFallback,
 		req.HighMem,
+		req.MinVRAMGB,
 		req.SharedPool,
 		strings.ToLower(strings.TrimSpace(req.CallerGroup)),
 		strings.TrimSpace(req.StickyKey),
@@ -572,6 +574,14 @@ func isPermanentGrabError(err error) bool {
 	if errors.Is(err, context.Canceled) {
 		return false
 	}
+	if be, ok := asBrowserBridgeError(err); ok {
+		switch be.Code {
+		case browserbridge.CodeNotEligible, browserbridge.CodeBadRequest, browserbridge.CodeUnsupported:
+			return true
+		default:
+			return false
+		}
+	}
 	lower := strings.ToLower(err.Error())
 	// Temporary VM slot / concurrency saturation is RETRIABLE as soon as a slot frees (R09)!
 	for _, retriable := range []string{
@@ -758,6 +768,13 @@ func (e *Engine) SubmitGPUGrab(ctx context.Context, req models.GPUGrabRequest) (
 		return nil, false, err
 	}
 	req.Accelerator = normAcc
+	if req.MinVRAMGB < 0 || req.MinVRAMGB > 1024 {
+		return nil, false, fmt.Errorf("invalid min_vram_gb %d: must be between 0 and 1024", req.MinVRAMGB)
+	}
+	if req.Accelerator == models.AcceleratorA100 && req.MinVRAMGB > 40 {
+		// On Google Colab, A100-80GB is exclusively provisioned via shape=hm (HIGH_RAM).
+		req.HighMem = true
+	}
 
 	if rawProv := strings.TrimSpace(string(req.Provider)); rawProv != "" {
 		normProv := models.NormalizeProviderType(rawProv)
@@ -871,6 +888,8 @@ func (e *Engine) SubmitGPUGrab(ctx context.Context, req models.GPUGrabRequest) (
 		ID:                    ticketID,
 		Name:                  strings.TrimSpace(req.Name),
 		Accelerator:           req.Accelerator,
+		HighMem:               req.HighMem,
+		MinVRAMGB:             req.MinVRAMGB,
 		Provider:              req.Provider,
 		Strategy:              req.Strategy,
 		AccountSelector:       strings.TrimSpace(req.AccountSelector),
@@ -1152,6 +1171,113 @@ func (e *Engine) UnpinAllColabGrabTickets(_ context.Context, apiKeyID string) ([
 		q.nudge()
 	}
 	return updated, unpinnedCount
+}
+
+func isLargeVRAMFallbackUnlockableLocked(entry *grabTicketEntry) bool {
+	if entry == nil || entry.ticket == nil || !isGrabTicketActive(entry.ticket.Status) {
+		return false
+	}
+	if entry.req.Provider == models.ProviderSSH {
+		return false
+	}
+	if !isScarceWarmPoolGPU(entry.req.Accelerator) {
+		return false
+	}
+	if entry.req.StrictGPU || !entry.req.AutoFallback {
+		return true
+	}
+	return entry.req.Accelerator == models.AcceleratorA100 && entry.req.MinVRAMGB > 40
+}
+
+func enableLargeVRAMFallbackEntryLocked(entry *grabTicketEntry, now time.Time) bool {
+	if !isLargeVRAMFallbackUnlockableLocked(entry) {
+		return false
+	}
+	entry.req.StrictGPU = false
+	entry.req.AutoFallback = true
+	// Anchor MinVRAMGB at 40GB so RequireLargeVRAM=true keeps fallback strictly inside the
+	// flagship >=40GB pool (G4 / H100 / A100 80GB & 40GB) and NEVER drops down to L4/T4/CPU.
+	entry.req.MinVRAMGB = 40
+	entry.ticket.StrictGPU = false
+	entry.ticket.AutoFallback = true
+	entry.ticket.MinVRAMGB = 40
+	entry.fingerprint = computeGrabRequestFingerprint(entry.req)
+	entry.waitingInFlight = false
+	if entry.ticket.Status == models.GrabTicketQueued {
+		nextAt := now
+		entry.ticket.NextProbeAt = &nextAt
+		entry.ticket.StatusMessage = "Large-VRAM fallback enabled (G4/H100 <-> A100 >=40GB) — sweeping flagship pool"
+	}
+	entry.ticket.UpdatedAt = now
+	notifyEntryLocked(entry)
+	return true
+}
+
+// EnableLargeVRAMFallbackTicket unlocks an active locked flagship Colab ticket (G4 / H100 / A100-80GB)
+// in-place so it can automatically fall back across the >=40GB flagship pool (G4 / H100 / A100 80GB & 40GB)
+// without changing its ticket_id, lease_holder, or queue priority (and never dropping to L4/T4).
+func (e *Engine) EnableLargeVRAMFallbackTicket(_ context.Context, ticketID string, apiKeyID string) (*models.GPUGrabTicket, error) {
+	id := strings.TrimSpace(ticketID)
+	if id == "" {
+		return nil, ErrGrabTicketNotFound
+	}
+	q := e.ensureGrabQueue()
+	callerKey := strings.TrimSpace(apiKeyID)
+	now := grabQueueNow()
+
+	q.mu.Lock()
+	entry := q.tickets[id]
+	if entry == nil {
+		q.mu.Unlock()
+		return nil, ErrGrabTicketNotFound
+	}
+	if callerKey != "" && entry.ticket.APIKeyID != callerKey {
+		q.mu.Unlock()
+		return nil, ErrGrabTicketForbidden
+	}
+	changed := enableLargeVRAMFallbackEntryLocked(entry, now)
+	cp := cloneGrabTicket(entry.ticket, q.queuePositionLocked(id, entry.ticket.Accelerator), now)
+	q.mu.Unlock()
+
+	if changed {
+		e.persistGrabQueue(q)
+		q.nudge()
+		e.notifyGrabQueueWarmPoolReady()
+	}
+	return cp, nil
+}
+
+// EnableLargeVRAMFallbackAllTickets unlocks all active locked flagship Colab tickets (G4 / H100 / A100-80GB)
+// visible to apiKeyID (or all tickets for admin) in-place into >=40GB flagship fallback mode.
+func (e *Engine) EnableLargeVRAMFallbackAllTickets(_ context.Context, apiKeyID string) ([]*models.GPUGrabTicket, int) {
+	q := e.ensureGrabQueue()
+	callerKey := strings.TrimSpace(apiKeyID)
+	now := grabQueueNow()
+
+	q.mu.Lock()
+	updatedCount := 0
+	updated := make([]*models.GPUGrabTicket, 0)
+	for _, id := range q.order {
+		entry := q.tickets[id]
+		if entry == nil || entry.ticket == nil {
+			continue
+		}
+		if callerKey != "" && entry.ticket.APIKeyID != callerKey {
+			continue
+		}
+		if enableLargeVRAMFallbackEntryLocked(entry, now) {
+			updatedCount++
+			updated = append(updated, cloneGrabTicket(entry.ticket, q.queuePositionLocked(id, entry.ticket.Accelerator), now))
+		}
+	}
+	q.mu.Unlock()
+
+	if updatedCount > 0 {
+		e.persistGrabQueue(q)
+		q.nudge()
+		e.notifyGrabQueueWarmPoolReady()
+	}
+	return updated, updatedCount
 }
 
 func computeAccountFreeSlots(acc *models.Account) int {
@@ -1438,11 +1564,17 @@ func (e *Engine) hasWaitingGrabTicketForGPU(gpu models.AcceleratorType, apiKeyID
 	return false
 }
 
-// activeConsumerGrabSelectors snapshots the AccountSelector strings of all active (QUEUED or
-// PROBING, non-SharedPool) Colab grab tickets matching gpu and apiKeyID. Used by
+type activeGrabMatcher struct {
+	selector  string
+	minVRAMGB int
+}
+
+// activeConsumerGrabMatchers snapshots the AccountSelector & MinVRAMGB constraints of all active
+// (QUEUED or PROBING, non-SharedPool) Colab grab tickets matching gpu and apiKeyID. Used by
 // tryClaimWarmPoolSession to enforce per-session fair-queue protection without nesting grabMu
-// inside warmPoolMu, so tickets hard-pinned to other accounts never deadlock an open warm card.
-func (e *Engine) activeConsumerGrabSelectors(gpu models.AcceleratorType, apiKeyID string) []string {
+// inside warmPoolMu, so tickets hard-pinned to other accounts or requiring >=80GB VRAM never
+// deadlock an open 40GB warm card.
+func (e *Engine) activeConsumerGrabMatchers(gpu models.AcceleratorType, apiKeyID string) []activeGrabMatcher {
 	e.grabMu.Lock()
 	q := e.grabQueue
 	e.grabMu.Unlock()
@@ -1453,7 +1585,7 @@ func (e *Engine) activeConsumerGrabSelectors(gpu models.AcceleratorType, apiKeyI
 	now := grabQueueNow()
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	var selectors []string
+	var matchers []activeGrabMatcher
 	for _, id := range q.order {
 		entry := q.tickets[id]
 		if entry == nil || !isGrabTicketActive(entry.ticket.Status) {
@@ -1474,13 +1606,16 @@ func (e *Engine) activeConsumerGrabSelectors(gpu models.AcceleratorType, apiKeyI
 		if !now.Before(entry.ticket.ExpiresAt) {
 			continue
 		}
-		selectors = append(selectors, strings.TrimSpace(entry.req.AccountSelector))
+		matchers = append(matchers, activeGrabMatcher{
+			selector:  strings.TrimSpace(entry.req.AccountSelector),
+			minVRAMGB: entry.req.MinVRAMGB,
+		})
 	}
-	return selectors
+	return matchers
 }
 
 // hasCompatibleActiveGrabTicketForSession reports whether an active (QUEUED or PROBING) consumer
-// grab ticket matches sess's accelerator, tenant APIKeyID, Colab provider, and account selector.
+// grab ticket matches sess's accelerator, tenant APIKeyID, Colab provider, min_vram_gb, and account selector.
 func (e *Engine) hasCompatibleActiveGrabTicketForSession(sess *models.RuntimeSession, acc *models.Account) bool {
 	return e.hasCompatibleActiveGrabTicketForSessionWithOptions(sess, acc, false)
 }
@@ -1494,6 +1629,10 @@ func (e *Engine) hasCompatibleActiveGrabTicketForSessionWithOptions(sess *models
 	e.grabMu.Unlock()
 	if q == nil {
 		return false
+	}
+	var pol *models.RouterPolicy
+	if e.rtr != nil {
+		pol, _ = e.rtr.GetPolicy(context.Background())
 	}
 	wantKey := strings.TrimSpace(sess.APIKeyID)
 	now := grabQueueNow()
@@ -1510,7 +1649,8 @@ func (e *Engine) hasCompatibleActiveGrabTicketForSessionWithOptions(sess *models
 		if !now.Before(entry.ticket.ExpiresAt) {
 			continue
 		}
-		if entry.ticket.Accelerator != sess.Accelerator {
+		tiers := resolveGrabCandidateTiersWithPolicy(entry.req, pol)
+		if !containsAcceleratorRuntime(tiers, sess.Accelerator) {
 			continue
 		}
 		if strings.TrimSpace(entry.ticket.APIKeyID) != wantKey {
@@ -1520,6 +1660,9 @@ func (e *Engine) hasCompatibleActiveGrabTicketForSessionWithOptions(sess *models
 			continue
 		}
 		if !accountMatchesGrabSelector(acc, entry.req.AccountSelector) {
+			continue
+		}
+		if !warmSessionSatisfiesMinVRAM(sess, entry.req.MinVRAMGB) {
 			continue
 		}
 		return true
@@ -1547,11 +1690,16 @@ func (e *Engine) handoffWarmSessionToGrabQueueInternal(ctx context.Context, warm
 		return "", "", false
 	}
 	acc := e.lookupAccountBestEffort(ctx, warmSess.AccountID)
+	var pol *models.RouterPolicy
+	if e.rtr != nil {
+		pol, _ = e.rtr.GetPolicy(ctx)
+	}
 	now := grabQueueNow()
 
 	q.mu.Lock()
 	var bestID string
 	var bestEntry *grabTicketEntry
+	bestExactTier := false
 	for _, id := range q.order {
 		entry := q.tickets[id]
 		if entry == nil || entry.ticket.Status != models.GrabTicketQueued {
@@ -1563,8 +1711,12 @@ func (e *Engine) handoffWarmSessionToGrabQueueInternal(ctx context.Context, warm
 		if !now.Before(entry.ticket.ExpiresAt) {
 			continue
 		}
-		if entry.ticket.Accelerator != warmSess.Accelerator {
-			continue
+		exactTier := entry.ticket.Accelerator == warmSess.Accelerator
+		if !exactTier {
+			tiers := resolveGrabCandidateTiersWithPolicy(entry.req, pol)
+			if !containsAcceleratorRuntime(tiers, warmSess.Accelerator) {
+				continue
+			}
 		}
 		if strings.TrimSpace(entry.ticket.APIKeyID) != strings.TrimSpace(warmSess.APIKeyID) {
 			continue
@@ -1575,11 +1727,17 @@ func (e *Engine) handoffWarmSessionToGrabQueueInternal(ctx context.Context, warm
 		if !accountMatchesGrabSelector(acc, entry.req.AccountSelector) {
 			continue
 		}
+		if !warmSessionSatisfiesMinVRAM(warmSess, entry.req.MinVRAMGB) {
+			continue
+		}
 		if bestEntry == nil ||
-			(bestEntry.req.SharedPool && !entry.req.SharedPool) ||
-			(bestEntry.req.SharedPool == entry.req.SharedPool && grabTicketBeats(entry, bestEntry, q.groupLastServed)) {
+			(exactTier && !bestExactTier) ||
+			(exactTier == bestExactTier &&
+				((bestEntry.req.SharedPool && !entry.req.SharedPool) ||
+					(bestEntry.req.SharedPool == entry.req.SharedPool && grabTicketBeats(entry, bestEntry, q.groupLastServed)))) {
 			bestID = id
 			bestEntry = entry
+			bestExactTier = exactTier
 		}
 	}
 	if bestEntry == nil {
@@ -1598,26 +1756,28 @@ func (e *Engine) handoffWarmSessionToGrabQueueInternal(ctx context.Context, warm
 	defer handoffCancel()
 
 	allocReq := models.SessionAllocRequest{
-		Name:            firstNonEmpty(req.Name, warmSess.Name),
-		Accelerator:     req.Accelerator,
-		HighMem:         req.HighMem,
-		Strategy:        req.Strategy,
-		AccountSelector: req.AccountSelector,
-		AllowedGroups:   append([]string(nil), req.AllowedGroups...),
-		StickyKey:       req.StickyKey,
-		APIKeyID:        req.APIKeyID,
-		CallerName:      firstNonEmpty(req.CallerName, "grab-queue"),
-		LeaseHolder:     req.LeaseHolder,
-		LeaseTask:       req.LeaseTask,
-		LeaseTTLMin:     req.LeaseTTLMin,
-		FromGrabQueue:   true,
+		Name:             firstNonEmpty(req.Name, warmSess.Name),
+		Accelerator:      req.Accelerator,
+		HighMem:          req.HighMem,
+		MinVRAMGB:        req.MinVRAMGB,
+		RequireLargeVRAM: req.MinVRAMGB >= 40,
+		Strategy:         req.Strategy,
+		AccountSelector:  req.AccountSelector,
+		AllowedGroups:    append([]string(nil), req.AllowedGroups...),
+		StickyKey:        req.StickyKey,
+		APIKeyID:         req.APIKeyID,
+		CallerName:       firstNonEmpty(req.CallerName, "grab-queue"),
+		LeaseHolder:      req.LeaseHolder,
+		LeaseTask:        req.LeaseTask,
+		LeaseTTLMin:      req.LeaseTTLMin,
+		FromGrabQueue:    true,
 	}
 	if req.SharedPool {
 		allocReq.LeaseHolder = "grab-staging:" + bestID
 		allocReq.StickyKey = ""
 	}
 
-	claimed, ok, err := e.tryClaimSpecificWarmPoolSession(handoffCtx, allocReq, req.Accelerator, allocReq.Name, warmSess.ID)
+	claimed, ok, err := e.tryClaimSpecificWarmPoolSession(handoffCtx, allocReq, warmSess.Accelerator, allocReq.Name, warmSess.ID)
 	nowDone := grabQueueNow()
 	if err != nil || !ok || claimed == nil {
 		q.mu.Lock()
@@ -1895,6 +2055,10 @@ func (e *Engine) pickNextGrabTicket(q *gpuGrabQueue) (ticketID string, nextWait 
 // specific account (`account_selector`) that is already paused, at max concurrency (e.g. 2/2),
 // or inside an active cooldown window.
 func (e *Engine) checkTargetedAccountWait(ctx context.Context, req models.GPUGrabRequest, now time.Time) (selector string, waitDur time.Duration, reason string, shouldWait bool) {
+	return e.checkTargetedAccountWaitWithOccupancy(ctx, req, now, e.activeHighTierGPUAccountIDs(ctx))
+}
+
+func (e *Engine) checkTargetedAccountWaitWithOccupancy(ctx context.Context, req models.GPUGrabRequest, now time.Time, highTierOccupied map[string]int) (selector string, waitDur time.Duration, reason string, shouldWait bool) {
 	sel := strings.TrimSpace(req.AccountSelector)
 	if sel == "" || strings.EqualFold(sel, "all") {
 		return "", 0, "", false
@@ -1939,9 +2103,29 @@ func (e *Engine) checkTargetedAccountWait(ctx context.Context, req models.GPUGra
 		rem := matched.CooldownUntil.Sub(now) + 250*time.Millisecond
 		return sel, rem, fmt.Sprintf("Waiting: target account cooling down (%s, %ds left)", matched.Health, int(rem.Seconds())), true
 	}
-	if ent, ok := matched.GPUEntitlements[req.Accelerator]; ok && ent.Status == models.EntitlementCooldown && ent.CooldownUntil != nil && ent.CooldownUntil.After(now) {
-		rem := ent.CooldownUntil.Sub(now) + 250*time.Millisecond
-		return sel, rem, fmt.Sprintf("Waiting: %s cooling down on target account (%ds left)", req.Accelerator, int(rem.Seconds())), true
+	tiers := e.grabCandidateTiers(ctx, req)
+	// Do NOT permanently block pinned accounts that already hold 1 high-tier GPU: off-peak
+	// Google allows 2-5 concurrent A100s on AI Ultra, and if peak-hour Google returns HTTP 412
+	// the real HealthMaxConcurrency CooldownUntil check above handles waiting cleanly.
+	anyTierReady := false
+	var soonestTierCool time.Duration
+	for _, tier := range tiers {
+		ent, ok := matched.GPUEntitlements[tier]
+		if ok && ent.Status == models.EntitlementCooldown && ent.CooldownUntil != nil && ent.CooldownUntil.After(now) {
+			rem := ent.CooldownUntil.Sub(now) + 250*time.Millisecond
+			if soonestTierCool == 0 || rem < soonestTierCool {
+				soonestTierCool = rem
+			}
+			continue
+		}
+		if ok && (ent.Status == models.EntitlementIneligible || (ent.Status == models.EntitlementTierRestricted && (ent.CooldownUntil == nil || ent.CooldownUntil.After(now)))) {
+			continue
+		}
+		anyTierReady = true
+		break
+	}
+	if !anyTierReady && soonestTierCool > 0 {
+		return sel, soonestTierCool, fmt.Sprintf("Waiting: %s cooling down on target account (%ds left)", req.Accelerator, int(soonestTierCool.Seconds())), true
 	}
 	return sel, 0, "", false
 }
@@ -1964,11 +2148,12 @@ func (e *Engine) processGrabTicketOnce(ctx context.Context, q *gpuGrabQueue, tic
 		e.sweepExpiredGrabTickets(q)
 		return
 	}
+	highTierOccupied := e.activeHighTierGPUAccountIDs(ctx)
 
 	// Skip pointless Google network probes when a pinned target account is currently full/paused/cooling,
 	// EXCEPT always check 0ms Warm Pool reuse FIRST (a full pinned account may already hold an idle
 	// compatible warm-pool GPU that consumes zero additional concurrent slots!).
-	selector, waitDur, waitReason, shouldWait := e.checkTargetedAccountWait(ctx, req, nowPre)
+	selector, waitDur, waitReason, shouldWait := e.checkTargetedAccountWaitWithOccupancy(ctx, req, nowPre, highTierOccupied)
 	var preClaimedWarm *models.RuntimeSession
 	if shouldWait && !req.SharedPool && strings.TrimSpace(selector) != "" {
 		warmSessName := strings.TrimSpace(req.Name)
@@ -1979,22 +2164,24 @@ func (e *Engine) processGrabTicketOnce(ctx context.Context, q *gpuGrabQueue, tic
 			warmSessName = "ch-grab"
 		}
 		warmReq := models.SessionAllocRequest{
-			Name:            req.Name,
-			Accelerator:     req.Accelerator,
-			HighMem:         req.HighMem,
-			Strategy:        req.Strategy,
-			AccountSelector: selector,
-			AllowedGroups:   append([]string(nil), req.AllowedGroups...),
-			StickyKey:       req.StickyKey,
-			APIKeyID:        req.APIKeyID,
-			CallerName:      firstNonEmpty(req.CallerName, "grab-queue"),
-			Provider:        req.Provider,
-			GPUCount:        req.GPUCount,
-			GPUIndices:      append([]int(nil), req.GPUIndices...),
-			LeaseHolder:     req.LeaseHolder,
-			LeaseTask:       req.LeaseTask,
-			LeaseTTLMin:     req.LeaseTTLMin,
-			FromGrabQueue:   true,
+			Name:             req.Name,
+			Accelerator:      req.Accelerator,
+			HighMem:          req.HighMem,
+			MinVRAMGB:        req.MinVRAMGB,
+			RequireLargeVRAM: req.MinVRAMGB >= 40,
+			Strategy:         req.Strategy,
+			AccountSelector:  selector,
+			AllowedGroups:    append([]string(nil), req.AllowedGroups...),
+			StickyKey:        req.StickyKey,
+			APIKeyID:         req.APIKeyID,
+			CallerName:       firstNonEmpty(req.CallerName, "grab-queue"),
+			Provider:         req.Provider,
+			GPUCount:         req.GPUCount,
+			GPUIndices:       append([]int(nil), req.GPUIndices...),
+			LeaseHolder:      req.LeaseHolder,
+			LeaseTask:        req.LeaseTask,
+			LeaseTTLMin:      req.LeaseTTLMin,
+			FromGrabQueue:    true,
 		}
 		warmCtx, warmCancel := context.WithDeadline(ctx, expiresAt)
 		claimed, ok, cErr := e.tryClaimWarmPoolSession(warmCtx, warmReq, req.Accelerator, warmSessName)
@@ -2028,8 +2215,8 @@ func (e *Engine) processGrabTicketOnce(ctx context.Context, q *gpuGrabQueue, tic
 	// probed in-flight by sibling workers or cooling down across the pool. Always check 0ms Warm
 	// Pool reuse first so waiting consumer tickets can still claim a warm GPU immediately!
 	if preClaimedWarm == nil {
-		avail := e.inspectGrabPoolAvailabilityDetail(ctx, q, req, nowPre)
-		if !avail.hasDemoOrSSH && !avail.hasReady && (avail.inFlightEligible > 0 || avail.earliestCooldown > 0) {
+		avail := e.inspectGrabPoolAvailabilityDetailWithOccupancy(ctx, q, req, nowPre, highTierOccupied)
+		if !avail.hasDemoOrSSH && !avail.hasReady && (avail.inFlightEligible > 0 || avail.earliestCooldown > 0 || avail.highTierOccupied > 0) {
 			if !req.SharedPool {
 				warmSessName := strings.TrimSpace(req.Name)
 				if warmSessName != "" {
@@ -2039,22 +2226,24 @@ func (e *Engine) processGrabTicketOnce(ctx context.Context, q *gpuGrabQueue, tic
 					warmSessName = "ch-grab"
 				}
 				warmReq := models.SessionAllocRequest{
-					Name:            req.Name,
-					Accelerator:     req.Accelerator,
-					HighMem:         req.HighMem,
-					Strategy:        req.Strategy,
-					AccountSelector: selector,
-					AllowedGroups:   append([]string(nil), req.AllowedGroups...),
-					StickyKey:       req.StickyKey,
-					APIKeyID:        req.APIKeyID,
-					CallerName:      firstNonEmpty(req.CallerName, "grab-queue"),
-					Provider:        req.Provider,
-					GPUCount:        req.GPUCount,
-					GPUIndices:      append([]int(nil), req.GPUIndices...),
-					LeaseHolder:     req.LeaseHolder,
-					LeaseTask:       req.LeaseTask,
-					LeaseTTLMin:     req.LeaseTTLMin,
-					FromGrabQueue:   true,
+					Name:             req.Name,
+					Accelerator:      req.Accelerator,
+					HighMem:          req.HighMem,
+					MinVRAMGB:        req.MinVRAMGB,
+					RequireLargeVRAM: req.MinVRAMGB >= 40,
+					Strategy:         req.Strategy,
+					AccountSelector:  selector,
+					AllowedGroups:    append([]string(nil), req.AllowedGroups...),
+					StickyKey:        req.StickyKey,
+					APIKeyID:         req.APIKeyID,
+					CallerName:       firstNonEmpty(req.CallerName, "grab-queue"),
+					Provider:         req.Provider,
+					GPUCount:         req.GPUCount,
+					GPUIndices:       append([]int(nil), req.GPUIndices...),
+					LeaseHolder:      req.LeaseHolder,
+					LeaseTask:        req.LeaseTask,
+					LeaseTTLMin:      req.LeaseTTLMin,
+					FromGrabQueue:    true,
 				}
 				warmCtx, warmCancel := context.WithDeadline(ctx, expiresAt)
 				claimed, ok, cErr := e.tryClaimWarmPoolSession(warmCtx, warmReq, req.Accelerator, warmSessName)
@@ -2071,15 +2260,18 @@ func (e *Engine) processGrabTicketOnce(ctx context.Context, q *gpuGrabQueue, tic
 					waitInFlight = true
 					deferDur = 3 * time.Second
 					deferMsg = fmt.Sprintf("Sharing active %s pool sweep (%d account(s) probing); auto-resuming as soon as slot frees", req.Accelerator, avail.inFlightEligible)
-				} else {
+				} else if avail.earliestCooldown > 0 {
 					deferDur = avail.earliestCooldown + 300*time.Millisecond
 					if deferDur < 250*time.Millisecond {
 						deferDur = 250 * time.Millisecond
 					}
-					if deferDur > 60*time.Second {
-						deferDur = 60 * time.Second
+					if deferDur > 90*time.Second {
+						deferDur = 90 * time.Second
 					}
 					deferMsg = fmt.Sprintf("Waiting: all eligible accounts cooling down for %s (%ds left)", req.Accelerator, int(deferDur.Seconds()))
+				} else {
+					deferDur = 30 * time.Second
+					deferMsg = fmt.Sprintf("Waiting: all eligible accounts already hold an active high-tier GPU session (%d occupied; 1 per account cap)", avail.highTierOccupied)
 				}
 				q.mu.Lock()
 				if entry.ticket.Status == models.GrabTicketProbing && entry.attemptGen == myGen {
@@ -2113,16 +2305,42 @@ func (e *Engine) processGrabTicketOnce(ctx context.Context, q *gpuGrabQueue, tic
 	}
 	entry.waitingInFlight = false
 	entry.attemptCancel = probeCancel
+	prevLastErr := entry.ticket.LastError
 	entry.ticket.Attempts++
 	attempt := entry.ticket.Attempts
-	entry.ticket.StatusMessage = fmt.Sprintf("Probing %s across eligible pool (attempt #%d)", entry.ticket.Accelerator, attempt)
+	probeHighMem, switchedPool := effectiveGrabProbeHighMem(req, attempt, prevLastErr)
+	if switchedPool {
+		if req.Accelerator == models.AcceleratorG4 || req.Accelerator == models.AcceleratorH100 {
+			if probeHighMem {
+				entry.ticket.StatusMessage = fmt.Sprintf("Probing %s with A100 80GB HIGH_RAM fallback after 40GB capacity error (attempt #%d)", req.Accelerator, attempt)
+			} else {
+				entry.ticket.StatusMessage = fmt.Sprintf("Probing %s with A100 40GB STANDARD fallback after 80GB capacity error (attempt #%d)", req.Accelerator, attempt)
+			}
+		} else if probeHighMem {
+			entry.ticket.StatusMessage = fmt.Sprintf("Probing A100 80GB HIGH_RAM alternate pool after 40GB capacity error (attempt #%d)", attempt)
+		} else {
+			entry.ticket.StatusMessage = fmt.Sprintf("Probing A100 40GB STANDARD fallback pool after 80GB capacity error (attempt #%d)", attempt)
+		}
+	} else {
+		entry.ticket.StatusMessage = fmt.Sprintf("Probing %s across eligible pool (attempt #%d)", entry.ticket.Accelerator, attempt)
+	}
 	entry.ticket.UpdatedAt = nowPre
 	q.mu.Unlock()
 
+	maxSlowAttempts := 1
+	if req.AutoFallback && !req.StrictGPU &&
+		(req.Accelerator == models.AcceleratorG4 || req.Accelerator == models.AcceleratorH100) {
+		// Browser-like G4/H100 -> A100 80GB fallback: allow the primary slow failure
+		// plus one slow fallback-tier probe in the same account turn instead of aborting
+		// after G4 alone.
+		maxSlowAttempts = 2
+	}
 	allocReq := models.SessionAllocRequest{
 		Name:                  req.Name,
 		Accelerator:           req.Accelerator,
-		HighMem:               req.HighMem,
+		HighMem:               probeHighMem,
+		MinVRAMGB:             req.MinVRAMGB,
+		RequireLargeVRAM:      req.MinVRAMGB >= 40,
 		Strategy:              req.Strategy,
 		AccountSelector:       selector,
 		AllowedGroups:         append([]string(nil), req.AllowedGroups...),
@@ -2140,7 +2358,7 @@ func (e *Engine) processGrabTicketOnce(ctx context.Context, q *gpuGrabQueue, tic
 		LeaseTTLMin:           req.LeaseTTLMin,
 		FromGrabQueue:         true,
 		SkipWarmPool:          req.SharedPool,
-		MaxSlowAttempts:       1, // Probe 1 slow account per turn so parallel workers sweep the pool 3x faster!
+		MaxSlowAttempts:       maxSlowAttempts,
 	}
 	if req.SharedPool {
 		// Use a short internal staging lease during acquisition so concurrent callers cannot touch
@@ -2150,6 +2368,19 @@ func (e *Engine) processGrabTicketOnce(ctx context.Context, q *gpuGrabQueue, tic
 		if reservedIDs := e.collectConsumerPinnedAccountIDs(ctx, q, req.Accelerator, nowPre); len(reservedIDs) > 0 {
 			for accID := range reservedIDs {
 				allocReq.ExcludedAccountIDs = appendUniqueStr(allocReq.ExcludedAccountIDs, accID)
+			}
+		}
+	}
+	if len(highTierOccupied) > 0 {
+		// Soft idle-first deprioritization: while at least one non-high-tier-occupied account is
+		// ready right now, exclude high-tier-occupied accounts so idle accounts always go first
+		// without risking peak-hour HTTP 412s. When NO idle account is ready (e.g. all accounts
+		// hold 1 A100 off-peak), leave HighTierOccupiedAccountIDs empty so uncooled accounts can
+		// probe for a 2nd GPU or enter real HTTP 412 cooldown.
+		availPre := e.inspectGrabPoolAvailabilityDetailWithOccupancy(ctx, q, req, nowPre, highTierOccupied)
+		if availPre.hasIdleReady {
+			for accID := range highTierOccupied {
+				allocReq.HighTierOccupiedAccountIDs = appendUniqueStr(allocReq.HighTierOccupiedAccountIDs, accID)
 			}
 		}
 	}
@@ -2385,8 +2616,10 @@ func (e *Engine) processGrabTicketOnce(ctx context.Context, q *gpuGrabQueue, tic
 	}
 	lowerErr := strings.ToLower(errMsg)
 	inFlightCollision := strings.Contains(lowerErr, "grab probe already in flight")
-	// Don't clobber a real upstream failure reason (e.g. HTTP 503) with transient sibling in-flight noise.
-	if !inFlightCollision || strings.TrimSpace(entry.ticket.LastError) == "" {
+	is412Noise := isConcurrencyLimitGrabErr(err)
+	// Don't clobber a real upstream capacity failure reason (e.g. HTTP 503) with transient sibling
+	// in-flight noise or a full-account HTTP 412 (preserving A100 80GB<->40GB dual-pool alternation).
+	if (!inFlightCollision && !is412Noise) || strings.TrimSpace(entry.ticket.LastError) == "" {
 		entry.ticket.LastError = errMsg
 	}
 	entry.ticket.UpdatedAt = now
@@ -2462,6 +2695,43 @@ func (e *Engine) processGrabTicketOnce(ctx context.Context, q *gpuGrabQueue, tic
 	e.wakeInFlightWaiters(q, req.Accelerator, hasReadyOther)
 }
 
+// effectiveGrabProbeHighMem implements bidirectional A100 dual-pool probing:
+// Google Colab maintains separate capacity pools for A100 80GB (shape=hm) and A100 40GB (shape="").
+// When an A100 ticket — or a G4/H100 auto-fallback ticket that accepts <=40GB — gets a
+// 503/capacity/timeout error, even attempts alternate to the opposite A100 pool (80GB <-> 40GB)
+// so neither pool's stockout starves the ticket (G4/H100 themselves omit shape=hm unconditionally).
+// Tickets with MinVRAMGB > 40 remain strictly locked to 80GB HIGH_RAM.
+func effectiveGrabProbeHighMem(req models.GPUGrabRequest, attempt int, prevLastErr string) (probeHighMem bool, switched bool) {
+	isA100Capable := req.Accelerator == models.AcceleratorA100 ||
+		((req.Accelerator == models.AcceleratorG4 || req.Accelerator == models.AcceleratorH100) && req.AutoFallback && !req.StrictGPU)
+	if !isA100Capable || req.MinVRAMGB > 40 {
+		return req.HighMem, false
+	}
+	if req.Provider == models.ProviderSSH {
+		return req.HighMem, false
+	}
+	if attempt < 2 || attempt%2 != 0 {
+		return req.HighMem, false
+	}
+	lower := strings.ToLower(prevLastErr)
+	if strings.Contains(lower, "503") ||
+		strings.Contains(lower, "unavailable") ||
+		strings.Contains(lower, "capacity") ||
+		strings.Contains(lower, "stockout") ||
+		strings.Contains(lower, "no eligible") ||
+		strings.Contains(lower, "timed out") ||
+		strings.Contains(lower, "timeout") ||
+		strings.Contains(lower, "deadline") {
+		return !req.HighMem, true
+	}
+	return req.HighMem, false
+}
+
+func shouldProbeA100StandardFallback(req models.GPUGrabRequest, attempt int, prevLastErr string) bool {
+	probeHighMem, switched := effectiveGrabProbeHighMem(req, attempt, prevLastErr)
+	return switched && !probeHighMem
+}
+
 func (e *Engine) destroyCanceledGrabSession(sess *models.RuntimeSession, expectedLeaseID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -2477,6 +2747,57 @@ func (e *Engine) destroyCanceledGrabSession(sess *models.RuntimeSession, expecte
 	}
 }
 
+// isHighTierGPUAccelerator reports whether tier is one of the scarce flagship GPUs that
+// Google Colab caps at one active assignment per account (at peak hours a second request
+// gets HTTP 412 TooManyAssignments even when the account's nominal MaxConcurrentVMs is 5).
+func isHighTierGPUAccelerator(tier models.AcceleratorType) bool {
+	switch tier {
+	case models.AcceleratorG4, models.AcceleratorH100, models.AcceleratorA100:
+		return true
+	default:
+		return false
+	}
+}
+
+func isActiveHighTierSession(sess *models.RuntimeSession) bool {
+	if sess == nil || sess.AccountID == "" {
+		return false
+	}
+	switch sess.Status {
+	case models.SessionProvisioning, models.SessionIdle, models.SessionBusy, models.SessionReconnecting, models.SessionDraining:
+	default:
+		return false
+	}
+	accel := sess.Accelerator
+	if strings.TrimSpace(string(accel)) == "" {
+		accel = sess.RequestedAccelerator
+	}
+	return isHighTierGPUAccelerator(accel)
+}
+
+// activeHighTierGPUAccountIDs returns accounts currently holding at least one live
+// G4/H100/A100 session. Those accounts must not be probed for another high-tier GPU:
+// Google's per-account high-tier cap is 1 at peak, so extra probes only return 412.
+func (e *Engine) activeHighTierGPUAccountIDs(ctx context.Context) map[string]int {
+	if e == nil || e.st == nil {
+		return nil
+	}
+	sessions, err := e.st.ListSessions(ctx)
+	if err != nil || len(sessions) == 0 {
+		return nil
+	}
+	out := make(map[string]int)
+	for _, sess := range sessions {
+		if isActiveHighTierSession(sess) {
+			out[sess.AccountID]++
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // evaluateGrabAccountEligibility checks whether acc can realistically serve `tier` right now
 // (or returns a remaining cooldown duration if it is temporarily cooling down). Shared by both
 // inspectGrabPoolAvailability and planSlidingGrabSweep so pre-filtering matches router.go rules
@@ -2486,6 +2807,16 @@ func evaluateGrabAccountEligibility(
 	tier models.AcceleratorType,
 	allowedGroups map[string]bool,
 	now time.Time,
+) (ready bool, neverCool bool, coolRemaining time.Duration) {
+	return evaluateGrabAccountEligibilityWithOccupancy(acc, tier, allowedGroups, now, false)
+}
+
+func evaluateGrabAccountEligibilityWithOccupancy(
+	acc *models.Account,
+	tier models.AcceleratorType,
+	allowedGroups map[string]bool,
+	now time.Time,
+	highTierOccupied bool,
 ) (ready bool, neverCool bool, coolRemaining time.Duration) {
 	if acc == nil || !acc.Enabled || acc.ID == "" {
 		return false, false, 0
@@ -2568,7 +2899,109 @@ func evaluateGrabAccountEligibility(
 			neverCool = false
 		}
 	}
+	if highTierOccupied && isHighTierGPUAccelerator(tier) {
+		// Account already holds a live G4/H100/A100 session; Google caps high-tier GPUs at
+		// 1 per account at peak, so probing another high-tier tier would only return 412.
+		return false, false, 0
+	}
 	return true, neverCool, 0
+}
+
+func resolveGrabCandidateTiersWithPolicy(req models.GPUGrabRequest, pol *models.RouterPolicy) []models.AcceleratorType {
+	autoFallback := req.AutoFallback && !req.StrictGPU
+	if !autoFallback {
+		return []models.AcceleratorType{req.Accelerator}
+	}
+	var chain []models.AcceleratorType
+	var largeChain []models.AcceleratorType
+	if pol != nil {
+		if !pol.AutoFallbackEnabled {
+			return []models.AcceleratorType{req.Accelerator}
+		}
+		largeChain = pol.LargeVRAMFallbackChain
+		if req.MinVRAMGB >= 40 {
+			chain = pol.LargeVRAMFallbackChain
+		} else {
+			chain = pol.FallbackChain
+		}
+	} else {
+		largeChain = models.LargeVRAMFallbackChain
+		if req.MinVRAMGB >= 40 {
+			chain = models.LargeVRAMFallbackChain
+		} else {
+			chain = models.DefaultGPUFallbackChain
+		}
+	}
+	tiers := models.FallbackCandidatesFrom(req.Accelerator, true, chain)
+	if req.MinVRAMGB < 40 && len(tiers) == 1 && len(largeChain) > 0 &&
+		!containsAcceleratorRuntime(chain, req.Accelerator) &&
+		containsAcceleratorRuntime(largeChain, req.Accelerator) {
+		tiers = models.FallbackCandidatesFrom(req.Accelerator, true, largeChain)
+	}
+	if len(tiers) == 0 {
+		return []models.AcceleratorType{req.Accelerator}
+	}
+	return tiers
+}
+
+func (e *Engine) grabCandidateTiers(ctx context.Context, req models.GPUGrabRequest) []models.AcceleratorType {
+	if !req.AutoFallback || req.StrictGPU {
+		return []models.AcceleratorType{req.Accelerator}
+	}
+	var pol *models.RouterPolicy
+	if e.rtr != nil {
+		pol, _ = e.rtr.GetPolicy(ctx)
+	}
+	return resolveGrabCandidateTiersWithPolicy(req, pol)
+}
+
+func evaluateGrabAccountEligibilityAcrossTiers(
+	acc *models.Account,
+	tiers []models.AcceleratorType,
+	allowedGroups map[string]bool,
+	now time.Time,
+) (ready bool, neverCool bool, soonestCool time.Duration) {
+	return evaluateGrabAccountEligibilityAcrossTiersWithOccupancy(acc, tiers, allowedGroups, now, false)
+}
+
+func tiersContainHighTier(tiers []models.AcceleratorType) bool {
+	for _, tier := range tiers {
+		if isHighTierGPUAccelerator(tier) {
+			return true
+		}
+	}
+	return false
+}
+
+func evaluateGrabAccountEligibilityAcrossTiersWithOccupancy(
+	acc *models.Account,
+	tiers []models.AcceleratorType,
+	allowedGroups map[string]bool,
+	now time.Time,
+	highTierOccupied bool,
+) (ready bool, neverCool bool, soonestCool time.Duration) {
+	if len(tiers) == 0 {
+		return false, false, 0
+	}
+	// Evaluate each tier individually so high-tier occupancy only defers high-tier slots
+	// (G4/H100/A100) while NEVER blocking legitimate L4/T4 fallback on the same account!
+	for _, tier := range tiers {
+		r, nc, cool := evaluateGrabAccountEligibilityWithOccupancy(acc, tier, allowedGroups, now, highTierOccupied)
+		if r {
+			ready = true
+			if nc {
+				neverCool = true
+			}
+			continue
+		}
+		if cool > 0 && (soonestCool == 0 || cool < soonestCool) {
+			soonestCool = cool
+		}
+	}
+	if ready {
+		return true, neverCool, 0
+	}
+	return false, false, soonestCool
 }
 
 // collectConsumerPinnedAccountIDs returns Colab account IDs currently targeted by active
@@ -2646,8 +3079,10 @@ func matchConsumerPinnedAccounts(accs []*models.Account, selectors []string) map
 
 type grabPoolAvailability struct {
 	hasReady         bool
+	hasIdleReady     bool
 	inFlightEligible int
 	earliestCooldown time.Duration
+	highTierOccupied int
 	hasDemoOrSSH     bool
 }
 
@@ -2689,6 +3124,10 @@ func (e *Engine) inspectGrabPoolAvailability(ctx context.Context, req models.GPU
 }
 
 func (e *Engine) inspectGrabPoolAvailabilityDetail(ctx context.Context, q *gpuGrabQueue, req models.GPUGrabRequest, now time.Time) grabPoolAvailability {
+	return e.inspectGrabPoolAvailabilityDetailWithOccupancy(ctx, q, req, now, e.activeHighTierGPUAccountIDs(ctx))
+}
+
+func (e *Engine) inspectGrabPoolAvailabilityDetailWithOccupancy(ctx context.Context, q *gpuGrabQueue, req models.GPUGrabRequest, now time.Time, highTierOccupied map[string]int) grabPoolAvailability {
 	var out grabPoolAvailability
 	if e.opts.DemoMode || req.Provider == models.ProviderSSH || req.AllowExternalFallback {
 		out.hasDemoOrSSH = true
@@ -2734,6 +3173,8 @@ func (e *Engine) inspectGrabPoolAvailabilityDetail(ctx context.Context, q *gpuGr
 		}
 	}
 
+	tiers := e.grabCandidateTiers(ctx, req)
+
 	for _, acc := range accs {
 		if acc == nil || !acc.Enabled {
 			continue
@@ -2754,8 +3195,25 @@ func (e *Engine) inspectGrabPoolAvailabilityDetail(ctx context.Context, q *gpuGr
 		if e.isDemoSession(acc, nil) || prov == models.ProviderSSH {
 			out.hasDemoOrSSH = true
 		}
-		ready, _, coolRem := evaluateGrabAccountEligibility(acc, req.Accelerator, allowedGroups, now)
-		if ready {
+		occupied := highTierOccupied[acc.ID] > 0
+		idleReady, _, coolRem := evaluateGrabAccountEligibilityAcrossTiersWithOccupancy(acc, tiers, allowedGroups, now, occupied)
+		rawReady := idleReady
+		if !idleReady && occupied {
+			rawReady, _, coolRem = evaluateGrabAccountEligibilityAcrossTiersWithOccupancy(acc, tiers, allowedGroups, now, false)
+			if rawReady {
+				out.highTierOccupied++
+			}
+		}
+		if idleReady {
+			if inFlight[acc.ID] > 0 || hedged[acc.ID] > 0 {
+				out.inFlightEligible++
+				continue
+			}
+			out.hasIdleReady = true
+			out.hasReady = true
+			continue
+		}
+		if rawReady {
 			if inFlight[acc.ID] > 0 || hedged[acc.ID] > 0 {
 				out.inFlightEligible++
 				continue
@@ -2779,13 +3237,33 @@ func truncateGrabReason(s string, maxLen int) string {
 }
 
 type scoredGrabCandidate struct {
-	id         string
-	proxyKey   string
-	freeSlots  int
-	cu         float64
-	neverCool  bool
-	tierWeight int
-	preferred  bool
+	id          string
+	proxyKey    string
+	freeSlots   int
+	activeVMs   int
+	wasMaxConc  bool
+	cu          float64
+	neverCool   bool
+	tierWeight  int
+	preferred   bool
+	browserConn bool
+}
+
+func isConcurrencyLimitGrabErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if be, ok := asBrowserBridgeError(err); ok {
+		switch be.Code {
+		case browserbridge.CodeTooManySessions, browserbridge.CodeAccountBusy:
+			return true
+		}
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "http 412") ||
+		strings.Contains(lower, "error 412") ||
+		strings.Contains(lower, "toomanyassignments") ||
+		strings.Contains(lower, "max_concurrency")
 }
 
 // interleaveGrabCandidatesByProxy spreads candidates round-robin across distinct proxy / exit-IP
@@ -2858,6 +3336,8 @@ func (e *Engine) planSlidingGrabSweep(ctx context.Context, q *gpuGrabQueue, req 
 	e.inFlightMu.Unlock()
 
 	throttled := e.isRateLimitThrottled(now)
+	tiers := e.grabCandidateTiers(ctx, req)
+	highTierOccupied := e.activeHighTierGPUAccountIDs(ctx)
 
 	q.mu.Lock()
 	activeGPUTiers := make(map[models.AcceleratorType]struct{}, 4)
@@ -2929,7 +3409,8 @@ func (e *Engine) planSlidingGrabSweep(ctx context.Context, q *gpuGrabQueue, req 
 		yieldedPinned = matchConsumerPinnedAccounts(accs, selectors)
 	}
 
-	cands := make([]scoredGrabCandidate, 0, len(accs))
+	idleCands := make([]scoredGrabCandidate, 0, len(accs))
+	occupiedCands := make([]scoredGrabCandidate, 0, len(accs))
 	for _, acc := range accs {
 		if acc == nil || !acc.Enabled || acc.ID == "" {
 			continue
@@ -2946,8 +3427,13 @@ func (e *Engine) planSlidingGrabSweep(ctx context.Context, q *gpuGrabQueue, req 
 		if inFlight[acc.ID] > 0 || q.hedgedInFlight[acc.ID] > 0 {
 			continue
 		}
-		ready, neverCool, _ := evaluateGrabAccountEligibility(acc, req.Accelerator, allowedGroups, now)
-		if !ready {
+		occupied := highTierOccupied[acc.ID] > 0
+		idleReady, neverCool, _ := evaluateGrabAccountEligibilityAcrossTiersWithOccupancy(acc, tiers, allowedGroups, now, occupied)
+		rawReady := idleReady
+		if !idleReady && occupied {
+			rawReady, neverCool, _ = evaluateGrabAccountEligibilityAcrossTiersWithOccupancy(acc, tiers, allowedGroups, now, false)
+		}
+		if !idleReady && !rawReady {
 			continue
 		}
 		freeSlots := computeAccountFreeSlots(acc)
@@ -2968,18 +3454,46 @@ func (e *Engine) planSlidingGrabSweep(ctx context.Context, q *gpuGrabQueue, req 
 			proxyKey = "direct"
 		}
 		prefMatch := strings.TrimSpace(req.PreferredAccount) != "" && accountMatchesGrabSelector(acc, req.PreferredAccount)
-		cands = append(cands, scoredGrabCandidate{
-			id:         acc.ID,
-			proxyKey:   proxyKey,
-			freeSlots:  freeSlots,
-			cu:         acc.SchedulableCU,
-			neverCool:  neverCool,
-			tierWeight: tierWeight,
-			preferred:  prefMatch,
-		})
+		wasMaxConc := acc.Health == models.HealthMaxConcurrency ||
+			strings.Contains(strings.ToLower(acc.HealthReason), "412") ||
+			strings.Contains(strings.ToLower(acc.HealthReason), "toomanyassignments")
+		browserConn := false
+		if e.opts.BrowserAllocator != nil && e.opts.BrowserAllocator.Connected(acc.ID) {
+			for _, t := range tiers {
+				if isBrowserBridgeTier(t) {
+					browserConn = true
+					break
+				}
+			}
+		}
+		cand := scoredGrabCandidate{
+			id:          acc.ID,
+			proxyKey:    proxyKey,
+			freeSlots:   freeSlots,
+			activeVMs:   acc.ActiveAssignments,
+			wasMaxConc:  wasMaxConc,
+			cu:          acc.SchedulableCU,
+			neverCool:   neverCool,
+			tierWeight:  tierWeight,
+			preferred:   prefMatch,
+			browserConn: browserConn,
+		}
+		if idleReady {
+			idleCands = append(idleCands, cand)
+		} else {
+			occupiedCands = append(occupiedCands, cand)
+		}
 	}
 	q.mu.Unlock()
 
+	// Idle-first soft deprioritization: while ANY non-high-tier-occupied account is ready,
+	// sweep ONLY those accounts so we never waste peak-hour probes on already-occupied accounts.
+	// When no idle account is ready (e.g. off-peak multi-GPU expansion), fall back to occupiedCands
+	// so uncooled accounts can win a 2nd GPU or enter real HTTP 412 cooldown.
+	cands := idleCands
+	if len(cands) == 0 {
+		cands = occupiedCands
+	}
 	if len(cands) < 2 {
 		return nil, 0, 0
 	}
@@ -2987,6 +3501,17 @@ func (e *Engine) planSlidingGrabSweep(ctx context.Context, q *gpuGrabQueue, req 
 	sort.Slice(cands, func(i, j int) bool {
 		if cands[i].preferred != cands[j].preferred {
 			return cands[i].preferred
+		}
+		if cands[i].wasMaxConc != cands[j].wasMaxConc {
+			return !cands[i].wasMaxConc
+		}
+		idleI := cands[i].activeVMs == 0
+		idleJ := cands[j].activeVMs == 0
+		if idleI != idleJ {
+			return idleI
+		}
+		if cands[i].browserConn != cands[j].browserConn {
+			return cands[i].browserConn
 		}
 		if cands[i].neverCool != cands[j].neverCool {
 			return cands[i].neverCool
@@ -3004,8 +3529,10 @@ func (e *Engine) planSlidingGrabSweep(ctx context.Context, q *gpuGrabQueue, req 
 	})
 
 	// Spread probes across distinct proxy/regional POPs first, then rotate by attempt so every
-	// account in the pool gets fair coverage across consecutive sweeps. If a soft PreferredAccount
-	// is ready, pin it to position 0 ahead of rotation while keeping all other accounts behind it!
+	// idle account in the pool gets fair coverage across consecutive sweeps. Keep soft PreferredAccount
+	// and live Browser-Bridge-connected idle accounts at the front (exempt from rotation, because the
+	// real browser gRPC channel succeeds far more reliably than OAuth), and keep already-busy /
+	// recently-412 accounts strictly behind 0-VM idle accounts!
 	cands = interleaveGrabCandidatesByProxy(cands)
 	offset := 0
 	if attempt > 1 && len(cands) > 1 {
@@ -3013,17 +3540,26 @@ func (e *Engine) planSlidingGrabSweep(ctx context.Context, q *gpuGrabQueue, req 
 	}
 	candIDs = make([]string, 0, len(cands))
 	var prefIDs []string
-	var otherIDs []string
+	var browserIdleIDs []string
+	var idleIDs []string
+	var busyOr412IDs []string
 	for i := 0; i < len(cands); i++ {
 		c := cands[(offset+i)%len(cands)]
-		if c.preferred {
+		switch {
+		case c.preferred:
 			prefIDs = append(prefIDs, c.id)
-		} else {
-			otherIDs = append(otherIDs, c.id)
+		case c.activeVMs > 0 || c.wasMaxConc:
+			busyOr412IDs = append(busyOr412IDs, c.id)
+		case c.browserConn:
+			browserIdleIDs = append(browserIdleIDs, c.id)
+		default:
+			idleIDs = append(idleIDs, c.id)
 		}
 	}
 	candIDs = append(candIDs, prefIDs...)
-	candIDs = append(candIDs, otherIDs...)
+	candIDs = append(candIDs, browserIdleIDs...)
+	candIDs = append(candIDs, idleIDs...)
+	candIDs = append(candIDs, busyOr412IDs...)
 	if windowCap > len(candIDs) {
 		windowCap = len(candIDs)
 	}
@@ -3102,8 +3638,10 @@ func (e *Engine) probeGrabWithHedging(
 	if sessName == "" {
 		sessName = "ch-grab"
 	}
-	if claimed, ok, claimErr := e.tryClaimWarmPoolSession(ctx, allocReq, allocReq.Accelerator, sessName); claimErr == nil && ok && claimed != nil {
-		return claimed, nil
+	for _, warmTier := range e.grabCandidateTiers(ctx, req) {
+		if claimed, ok, claimErr := e.tryClaimWarmPoolSession(ctx, allocReq, warmTier, sessName); claimErr == nil && ok && claimed != nil {
+			return claimed, nil
+		}
 	}
 
 	// 2. Plan a proxy-interleaved sliding-window sweep across eligible uncooled Colab accounts.
@@ -3159,10 +3697,13 @@ func (e *Engine) probeGrabWithHedging(
 
 			legReq := allocReq
 			legReq.AccountSelector = "id:" + accID
-			legReq.MaxSlowAttempts = 1
+			if legReq.MaxSlowAttempts < 1 {
+				legReq.MaxSlowAttempts = 1
+			}
 			// Deep-copy mutable exclusion slices so concurrent hedged legs never race on shared backing arrays.
 			legReq.ExcludedAccountIDs = append([]string(nil), allocReq.ExcludedAccountIDs...)
 			legReq.ExcludedAccountTiers = append([]string(nil), allocReq.ExcludedAccountTiers...)
+			legReq.HighTierOccupiedAccountIDs = append([]string(nil), allocReq.HighTierOccupiedAccountIDs...)
 			legReq.AllowedGroups = append([]string(nil), allocReq.AllowedGroups...)
 			legReq.GPUIndices = append([]int(nil), allocReq.GPUIndices...)
 
@@ -3235,7 +3776,11 @@ func (e *Engine) probeGrabWithHedging(
 		}
 		if res.err != nil && !errors.Is(res.err, context.Canceled) {
 			if !isPermanentGrabError(res.err) {
-				transientErr = res.err
+				// Prefer genuine capacity/503 errors over full-account HTTP 412 noise so a 412 sibling leg
+				// never masks a 503 error or disrupts A100 dual-pool alternation.
+				if transientErr == nil || !isConcurrencyLimitGrabErr(res.err) || isConcurrencyLimitGrabErr(transientErr) {
+					transientErr = res.err
+				}
 			} else if fallbackErr == nil {
 				fallbackErr = res.err
 			}

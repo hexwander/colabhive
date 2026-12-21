@@ -516,21 +516,21 @@ func (s *Server) handleGetHealth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, models.DaemonHealthStatus{
-		Healthy:               true,
-		Version:               s.cfg.Version,
-		DeploymentMode:        mode,
-		AuthRequired:          authReq,
-		PublicURL:             publicURL,
-		UptimeSec:             int64(time.Since(s.startedAt).Seconds()),
-		KeepaliveLoopSec:      s.cfg.KeepaliveIntervalSec,
-		ResourcePollSec:       s.cfg.ResourcePollSec,
+		Healthy:                 true,
+		Version:                 s.cfg.Version,
+		DeploymentMode:          mode,
+		AuthRequired:            authReq,
+		PublicURL:               publicURL,
+		UptimeSec:               int64(time.Since(s.startedAt).Seconds()),
+		KeepaliveLoopSec:        s.cfg.KeepaliveIntervalSec,
+		ResourcePollSec:         s.cfg.ResourcePollSec,
 		AntiZombieArmed:         true,
 		ContributorFirewallOn:   true,
 		SupportsAppSessionReuse: true,
 		ActiveSessions:          activeSess,
-		ActiveExperiments:     activeExps,
-		ConnectedWSClients:    wsClients,
-		Timestamp:             time.Now().UTC(),
+		ActiveExperiments:       activeExps,
+		ConnectedWSClients:      wsClients,
+		Timestamp:               time.Now().UTC(),
 	})
 }
 
@@ -2019,6 +2019,21 @@ func (s *Server) handleStartOAuth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, pending)
 }
 
+func (s *Server) syncSingleAccountBestEffort(ctx context.Context, accountID string) {
+	if s.cfg.DemoMode || s.runtime == nil || strings.TrimSpace(accountID) == "" {
+		return
+	}
+	if singleSyncer, ok := s.runtime.(interface {
+		SyncAccountAssignments(ctx context.Context, accountID string) (int, error)
+	}); ok {
+		syncCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_, _ = singleSyncer.SyncAccountAssignments(syncCtx, accountID)
+		cancel()
+		return
+	}
+	s.triggerAsyncSessionSync()
+}
+
 func (s *Server) handleCompleteOAuth(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		State    string `json:"state"`
@@ -2042,7 +2057,12 @@ func (s *Server) handleCompleteOAuth(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, mapServiceErrorStatus(err), err.Error())
 		return
 	}
-	s.triggerAsyncSessionSync()
+	// Synchronously adopt any already-running browser Colab VMs on this newly added account BEFORE
+	// returning so the UI shows them immediately and background grab probes don't race into 412.
+	s.syncSingleAccountBestEffort(r.Context(), acc.ID)
+	if fresh, fErr := s.pool.GetAccount(r.Context(), acc.ID); fErr == nil && fresh != nil {
+		acc = fresh
+	}
 	writeJSON(w, http.StatusOK, acc)
 }
 
@@ -2210,7 +2230,12 @@ func (s *Server) handleImportCredentials(w http.ResponseWriter, r *http.Request)
 	if imported == nil {
 		imported = []*models.Account{}
 	}
-	if len(imported) > 0 {
+	if len(imported) == 1 && imported[0] != nil {
+		s.syncSingleAccountBestEffort(r.Context(), imported[0].ID)
+		if fresh, fErr := s.pool.GetAccount(r.Context(), imported[0].ID); fErr == nil && fresh != nil {
+			imported[0] = fresh
+		}
+	} else if len(imported) > 0 {
 		s.triggerAsyncSessionSync()
 	}
 	writeJSON(w, http.StatusOK, imported)
@@ -2496,6 +2521,14 @@ type sessionWarmPoolReleaser interface {
 	ReleaseToWarmPool(ctx context.Context, idOrName string, ttl time.Duration) (*models.RuntimeSession, error)
 }
 
+type sessionWarmPoolExtender interface {
+	ExtendWarmPoolTTL(ctx context.Context, idOrName string, addTTL time.Duration) (*models.RuntimeSession, error)
+}
+
+type sessionExternalAdopter interface {
+	AdoptExternalSessionToManaged(ctx context.Context, idOrName string, holdWarmMin int) (*models.RuntimeSession, error)
+}
+
 func isTruthyQueryParam(raw string) bool {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "1", "true", "yes":
@@ -2587,6 +2620,91 @@ func (s *Server) handleReleaseSessionToWarmPool(w http.ResponseWriter, r *http.R
 			status = http.StatusNotFound
 		}
 		writeJSONError(w, status, msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.prepareSessionForResponse(r, updated))
+}
+
+func (s *Server) handleExtendSessionWarmPool(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, status, err := s.authorizeSessionForAPIKey(r.Context(), r, id); err != nil {
+		writeJSONError(w, status, err.Error())
+		return
+	}
+	var body struct {
+		AddMin int `json:"add_min"`
+		TTLMin int `json:"ttl_min"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	addMin := body.AddMin
+	if addMin == 0 && body.TTLMin != 0 {
+		addMin = body.TTLMin
+	}
+	if addMin < 0 || addMin > 360 {
+		writeJSONError(w, http.StatusBadRequest, "add_min must be between 0 and 360")
+		return
+	}
+	extender, ok := s.runtime.(sessionWarmPoolExtender)
+	if !ok {
+		writeJSONError(w, http.StatusNotImplemented, "warm pool extend is unavailable on this runtime engine")
+		return
+	}
+	var addTTL time.Duration
+	if addMin > 0 {
+		addTTL = time.Duration(addMin) * time.Minute
+	}
+	updated, err := extender.ExtendWarmPoolTTL(r.Context(), id, addTTL)
+	if err != nil {
+		msg := err.Error()
+		if s.requestAPIKey(r) != nil {
+			msg = redactEmailsInServerText(msg, "")
+		}
+		status := mapServiceErrorStatus(err)
+		if errors.Is(err, runtime.ErrWarmPoolIneligible) {
+			status = http.StatusBadRequest
+		} else if errors.Is(err, runtime.ErrSessionNotFound) || errors.Is(err, models.ErrSessionNotFound) {
+			status = http.StatusNotFound
+		}
+		writeJSONError(w, status, msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.prepareSessionForResponse(r, updated))
+}
+
+func (s *Server) handleAdoptSessionToManaged(w http.ResponseWriter, r *http.Request) {
+	if s.requestAPIKey(r) != nil {
+		writeJSONError(w, http.StatusForbidden, "adopting external browser sessions requires owner access")
+		return
+	}
+	id := r.PathValue("id")
+	var body struct {
+		HoldWarmMin int `json:"hold_warm_min"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if body.HoldWarmMin < 0 || body.HoldWarmMin > 360 {
+		writeJSONError(w, http.StatusBadRequest, "hold_warm_min must be between 0 and 360")
+		return
+	}
+	adopter, ok := s.runtime.(sessionExternalAdopter)
+	if !ok {
+		writeJSONError(w, http.StatusNotImplemented, "managed adoption is unavailable on this runtime engine")
+		return
+	}
+	updated, err := adopter.AdoptExternalSessionToManaged(r.Context(), id, body.HoldWarmMin)
+	if err != nil {
+		status := mapServiceErrorStatus(err)
+		if errors.Is(err, runtime.ErrWarmPoolIneligible) {
+			status = http.StatusBadRequest
+		} else if errors.Is(err, runtime.ErrSessionNotFound) || errors.Is(err, models.ErrSessionNotFound) {
+			status = http.StatusNotFound
+		}
+		writeJSONError(w, status, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, s.prepareSessionForResponse(r, updated))

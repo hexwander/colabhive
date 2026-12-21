@@ -4,6 +4,23 @@ All notable changes to **ColabHive** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-21
+
+### Added
+- **Standalone Single-File Desktop Binaries (Windows & macOS)**: Embedded the full Web UI (`web/dist`), Chrome/Edge MV3 browser extension (`browser-extension/` with 1-click desktop export & folder reveal), and multi-resolution Windows app icon resources (`.syso`) directly into standalone executables — download and launch a single binary on Windows (`ColabHive_Windows_amd64.exe` / `arm64.exe`) or macOS (`ColabHive_macOS_arm64` / `amd64` + `.dmg`) with zero sidecar directories.
+- **Multi-Account Browser Bridge (Real-Browser GPU Grab Channel)**:
+  - Companion Chrome/Edge MV3 extension (`v1.2.0`) supporting simultaneous multi-account WebSocket sessions, automatic background Colab tab lifecycle, `?authuser=N` account alignment, and 1-click local connect (cookies never leave the browser; only runtime endpoint and proxy token are returned, with automatic OAuth fallback).
+  - Multi-instance desktop CDP browser host (`colabhive browser-host` & Account Pool UI) with isolated per-account Chrome/Edge profiles and live job telemetry (`recent_jobs`).
+  - Browser-first queue scheduling prioritizing online Browser Bridge accounts ahead of OAuth-only probes for `G4` / `H100` / `A100`.
+- **Uncensored Qwen4-35B-A3B & Manual Warm-Pool Extension**:
+  - Verified **Qwen4-35B-A3B Uncensored** (`Q4_K_M` & lossless `Q8_0`) presets in the 1-click LLM catalog with Qwen4 `reasoning_effort` normalization and thinking capability exposure.
+  - Manual warm-pool protection extension (`+30m` / `+1h`, up to 6h) via API and Workbench card/header controls, plus 1-click Large-VRAM fallback unlock (`G4 / H100 → A100`) on queued tickets.
+
+### Improved & Fixed
+- **High-Tier GPU Grabbing & Dual-Pool Alternation**: Skips accounts already holding a live `G4` / `H100` / `A100` for new high-tier probes, alternates A100 80GB High-RAM and A100 40GB Standard pools on capacity shortages (respecting `min_vram_gb`), hardens `colab-page-agent.js` (`v1.1.0`) against `重新连接` false positives and schema shifts without dropping healthy VMs, and accelerates OAuth VM sync + external VM keepalive takeover.
+- **LLM Gateway `/v1/responses` & SSE Reliability**: Normalizes Ollama `/v1/responses` `max_output_tokens` truncation to spec-compliant `response.incomplete` (`reason: "max_output_tokens"`), strips null item statuses, and emits protocol-native error frames (`response.failed` / `error`) if an upstream stream disconnects mid-generation.
+- **Account Pool Visibility**: Keeps enabled accounts visible with clear scheduling-count badges (`enabled/total`) and syncs Workbench GPU header counts accurately.
+
 ## [1.3.0] - 2026-12-04
 
 ### Added
@@ -87,6 +104,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Zero-Drive External Contributor Portal (`/contribute/:code`)**: Least-privilege `colaboratory`-only OAuth scope, WebSocket Drive-mount firewall, personal `min_reserve_cu` floor, and 1-click self-service revocation receipts.
 - **Native Windows Desktop & System Tray App (`colabhive-desktop.exe`)** + **macOS `ColabHive.app` Menu Bar** + **Drop-in `colab` CLI & Zero-Dependency Python SDK** + **Docker Cloud Server Stack**.
 
+[1.4.0]: https://github.com/hexwander/colabhive/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/hexwander/colabhive/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/hexwander/colabhive/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/hexwander/colabhive/compare/v1.0.0...v1.1.0

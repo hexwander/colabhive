@@ -2284,9 +2284,9 @@ export function AppStorePage({
                 <p className="text-[12.5px] leading-relaxed text-fg-secondary max-w-2xl">
                   {zh
                     ? builtinChatTemplate?.description_zh ||
-                      '精选 DeepSeek-V4.1-Flash-1017、GLM-5.3-Flash、Qwen3.8-Flash-Next、Qwen3.8-27B 与 Gemma 4 等 2026 年 11 月最热 Heretic / Abliterated 无审查 GGUF 模型（支持任意 hf.co 链接），一键部署并吐出本机 /v1 接口直连 SillyTavern 酒馆、Cherry Studio 与 Cursor。'
+                      '精选最新 Qwen4-35B-A3B、DeepSeek-V4.1-Flash、GLM-5.3-Flash、Qwen3.8-27B 与 Gemma 4 等 2026 年 12 月最热 Heretic / Abliterated 无审查 GGUF 模型（支持任意 hf.co 链接），一键部署并吐出本机 /v1 接口直连 SillyTavern 酒馆、Cherry Studio 与 Cursor。'
                     : builtinChatTemplate?.description ||
-                      'Deploy top Nov 2026 uncensored GGUFs (DeepSeek-V4.1-Flash-1017, GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen3.8-27B, Gemma 4, or any hf.co repo) onto pooled Colab GPUs and connect SillyTavern, Cherry Studio, or Cursor to localhost /v1.'}
+                      'Deploy top Dec 2026 uncensored GGUFs (Qwen4-35B-A3B, DeepSeek-V4.1-Flash, GLM-5.3-Flash, Qwen3.8-27B, Gemma 4, or any hf.co repo) onto pooled Colab GPUs and connect SillyTavern, Cherry Studio, or Cursor to localhost /v1.'}
                 </p>
               </div>
             </div>

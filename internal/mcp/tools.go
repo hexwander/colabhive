@@ -116,7 +116,8 @@ func (s *Server) registerAllTools() {
 				"name":                    map[string]any{"type": "string", "description": "Optional human-readable runtime/session name."},
 				"accelerator":             map[string]any{"type": "string", "enum": []string{"G4", "H100", "A100", "L4", "T4", "V6E1", "V5E1", "CPU"}, "default": "G4"},
 				"gpu":                     map[string]any{"type": "string", "enum": []string{"G4", "H100", "A100", "L4", "T4"}},
-				"high_mem":                map[string]any{"type": "boolean", "default": true},
+				"high_mem":                map[string]any{"type": "boolean", "default": true, "description": "Request high-RAM VM shape (default true). On Colab A100: true targets the A100-80GB / 167GB RAM pool (~13.1 CU/h), while false targets the separate A100-40GB / 83.5GB RAM pool (~9.6 CU/h, often faster during 80GB 503 shortages)."},
+				"min_vram_gb":             map[string]any{"type": "integer", "minimum": 0, "maximum": 1024, "description": "Optional minimum GPU VRAM in GB (e.g. 40 or 80). Setting >40 on Colab A100 enforces 80GB shape=hm and prevents Warm Pool handoff of 40GB STANDARD A100s."},
 				"strategy":                map[string]any{"type": "string", "enum": []string{"free-first", "waste-zero", "max-balance", "sticky-session", "round-robin", "free-opportunistic"}},
 				"account":                 map[string]any{"type": "string", "description": "Optional account ID, email, or tag:<name>."},
 				"strict_gpu":              map[string]any{"type": "boolean", "description": "Prevent silent GPU downgrade (defaults to true whenever G4/H100/A100 is explicitly requested without auto_fallback=true)."},
@@ -180,7 +181,8 @@ func (s *Server) registerAllTools() {
 				"session":                 map[string]any{"type": "string", "description": "Target session ID/name (defaults to sticky session)."},
 				"gpu":                     map[string]any{"type": "string", "enum": []string{"T4", "L4", "G4", "A100", "H100"}},
 				"accelerator":             map[string]any{"type": "string", "enum": []string{"G4", "H100", "A100", "L4", "T4", "V6E1", "V5E1", "CPU"}},
-				"high_mem":                map[string]any{"type": "boolean", "default": true},
+				"high_mem":                map[string]any{"type": "boolean", "default": true, "description": "Request high-RAM VM shape (default true). On Colab A100: true targets the A100-80GB / 167GB RAM pool (~13.1 CU/h), while false targets the separate A100-40GB / 83.5GB RAM pool (~9.6 CU/h, often faster during 80GB 503 shortages)."},
+				"min_vram_gb":             map[string]any{"type": "integer", "minimum": 0, "maximum": 1024, "description": "Optional minimum GPU VRAM in GB (e.g. 40 or 80). Setting >40 on Colab A100 enforces 80GB shape=hm and prevents Warm Pool handoff of 40GB STANDARD A100s."},
 				"strategy":                map[string]any{"type": "string", "enum": []string{"free-first", "waste-zero", "max-balance", "sticky-session", "round-robin", "free-opportunistic"}},
 				"account":                 map[string]any{"type": "string", "description": "Optional account ID, email, or tag:<name>."},
 				"strict_gpu":              map[string]any{"type": "boolean", "description": "Prevent silent GPU downgrade (defaults to true whenever G4/H100/A100 is explicitly requested without auto_fallback=true)."},
@@ -309,7 +311,8 @@ func (s *Server) registerAllTools() {
 				"gpu":                     map[string]any{"type": "string", "enum": []string{"G4", "A100", "H100", "L4", "T4"}},
 				"tpu":                     map[string]any{"type": "string", "enum": []string{"v6e1", "v5e1"}},
 				"accelerator":             map[string]any{"type": "string", "enum": []string{"G4", "H100", "A100", "L4", "T4", "V6E1", "V5E1", "CPU"}},
-				"high_mem":                map[string]any{"type": "boolean", "default": true},
+				"high_mem":                map[string]any{"type": "boolean", "default": true, "description": "Request high-RAM VM shape (default true). On Colab A100: true targets the A100-80GB / 167GB RAM pool (~13.1 CU/h), while false targets the separate A100-40GB / 83.5GB RAM pool (~9.6 CU/h, often faster during 80GB 503 shortages)."},
+				"min_vram_gb":             map[string]any{"type": "integer", "minimum": 0, "maximum": 1024, "description": "Optional minimum GPU VRAM in GB (e.g. 40 or 80). Setting >40 on Colab A100 enforces 80GB shape=hm and prevents Warm Pool handoff of 40GB STANDARD A100s."},
 				"strategy":                map[string]any{"type": "string", "default": "waste-zero"},
 				"account":                 map[string]any{"type": "string"},
 				"strict_gpu":              map[string]any{"type": "boolean", "description": "Prevent silent GPU downgrade (defaults to true whenever G4/H100/A100 is explicitly requested without auto_fallback=true)."},
@@ -401,7 +404,8 @@ func (s *Server) registerAllTools() {
 				"gpu":                     map[string]any{"type": "string", "enum": []string{"G4", "A100", "H100", "L4", "T4"}},
 				"tpu":                     map[string]any{"type": "string", "enum": []string{"v6e1", "v5e1"}},
 				"accelerator":             map[string]any{"type": "string", "enum": []string{"G4", "H100", "A100", "L4", "T4", "V6E1", "V5E1", "CPU"}},
-				"high_mem":                map[string]any{"type": "boolean", "default": true},
+				"high_mem":                map[string]any{"type": "boolean", "default": true, "description": "Request high-RAM VM shape (default true). On Colab A100: true targets the A100-80GB / 167GB RAM pool (~13.1 CU/h), while false targets the separate A100-40GB / 83.5GB RAM pool (~9.6 CU/h, often faster during 80GB 503 shortages)."},
+				"min_vram_gb":             map[string]any{"type": "integer", "minimum": 0, "maximum": 1024, "description": "Optional minimum GPU VRAM in GB (e.g. 40 or 80). Setting >40 on Colab A100 enforces 80GB shape=hm and prevents Warm Pool handoff of 40GB STANDARD A100s."},
 				"strategy":                map[string]any{"type": "string", "enum": []string{"free-first", "waste-zero", "max-balance", "sticky-session", "round-robin", "free-opportunistic"}},
 				"account":                 map[string]any{"type": "string"},
 				"strict_gpu":              map[string]any{"type": "boolean", "description": "Prevent silent GPU downgrade (defaults to true whenever G4/H100/A100 is explicitly requested without auto_fallback=true)."},
@@ -1115,6 +1119,9 @@ func resolveStrictAndFallback(explicitGPU bool, accel models.AcceleratorType, ar
 		return true, false
 	case hasStrict && !strictArg:
 		return false, true
+	case explicitGPU && accel == models.AcceleratorG4:
+		// Browser parity: explicit G4 defaults to auto-fallback (G4 -> A100 High-RAM).
+		return false, true
 	case explicitGPU && isFlagshipGPU(accel):
 		return true, false
 	default:
@@ -1287,11 +1294,24 @@ func parseGrabberRequest(
 	}
 
 	allowExt := argBool(args, "allow_external_fallback", false)
+	minVRAMGB, vramErr := argStrictInt(args, "min_vram_gb", 0)
+	if vramErr != nil {
+		return models.SessionAllocRequest{}, explicitGPU, 0, vramErr
+	}
+	if minVRAMGB < 0 || minVRAMGB > 1024 {
+		return models.SessionAllocRequest{}, explicitGPU, 0, fmt.Errorf("invalid min_vram_gb %d: must be between 0 and 1024", minVRAMGB)
+	}
+	highMem := argBool(args, "high_mem", true)
+	if accel == models.AcceleratorA100 && minVRAMGB > 40 {
+		highMem = true
+	}
 
 	allocReq = models.SessionAllocRequest{
 		Name:                  sessionName,
 		Accelerator:           accel,
-		HighMem:               argBool(args, "high_mem", true),
+		HighMem:               highMem,
+		MinVRAMGB:             minVRAMGB,
+		RequireLargeVRAM:      minVRAMGB >= 40,
 		Strategy:              cctx.effectiveStrategy(argStr(args, "strategy")),
 		AccountSelector:       cctx.effectiveAccount(argStr(args, "account")),
 		AllowedGroups:         cctx.allowedGroups(),

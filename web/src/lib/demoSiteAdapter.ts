@@ -2908,6 +2908,36 @@ export async function handleDemoApiRequest<T>(
     return { ...updated } as unknown as T;
   }
 
+  const extendWarmMatch = pathname.match(/^\/api\/v1\/sessions\/([^/]+)\/extend-warm$/);
+  if (extendWarmMatch && method === 'POST') {
+    const sessId = decodeURIComponent(extendWarmMatch[1]);
+    const body = parseJsonBody<{ add_min?: number; ttl_min?: number }>(init.body);
+    await delay(90);
+    const target = store.sessions.find((s) => s.id === sessId);
+    if (!target) {
+      throw new Error('session not found');
+    }
+    if (!target.warm_pool_held) {
+      throw new Error('session is not currently held in warm pool');
+    }
+    const rawAdd = body.add_min && body.add_min > 0 ? body.add_min : body.ttl_min && body.ttl_min > 0 ? body.ttl_min : 30;
+    const addMin = Math.max(1, Math.min(360, Math.round(rawAdd)));
+    const now = Date.now();
+    const curUntilMs = target.warm_pool_until ? Date.parse(target.warm_pool_until) : NaN;
+    const baseMs = !Number.isNaN(curUntilMs) && curUntilMs > now ? curUntilMs : now;
+    const nextMs = Math.min(now + 360 * 60_000, baseMs + addMin * 60_000);
+    const updated: RuntimeSession = {
+      ...target,
+      warm_pool_held: true,
+      warm_pool_until: new Date(nextMs).toISOString(),
+      status_message: `Warm pool protection extended (+${addMin}m)`,
+      updated_at: new Date(now).toISOString(),
+    };
+    store.sessions = store.sessions.map((s) => (s.id === sessId ? updated : s));
+    notifyStateChanged();
+    return { ...updated } as unknown as T;
+  }
+
   const singleSessMatch = pathname.match(/^\/api\/v1\/sessions\/([^/]+)$/);
   if (singleSessMatch) {
     const sessId = decodeURIComponent(singleSessMatch[1]);
@@ -3242,6 +3272,57 @@ export async function handleDemoApiRequest<T>(
       autostart: store.autostart,
       autostart_enabled: store.autostart,
     } as unknown as T;
+  }
+
+  // 9b. Browser Bridge (interactive onboarding preview in the static demo sandbox)
+  if (pathname === '/api/v1/browser-bridge/status' && method === 'GET') {
+    return {
+      enabled: true,
+      protocol_version: 1,
+      connections: [],
+      pending_pairings: 0,
+      pending_jobs: 0,
+    } as unknown as T;
+  }
+
+  if (pathname === '/api/v1/browser-bridge/pairing' && method === 'POST') {
+    await delay(120);
+    const body = parseJsonBody<{ account_id?: string; account_email?: string }>(init.body);
+    const account = store.accounts.find(
+      (a) => a.id === body.account_id || a.email === body.account_email,
+    );
+    if (!account) throw new Error('account not found');
+    const code = `bbp_demo_${Math.random().toString(36).slice(2, 12)}`;
+    return {
+      code,
+      ws_url: '',
+      expires_at: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+      expires_in_sec: 300,
+      account_id: account.id,
+      connector: '',
+    } as unknown as T;
+  }
+
+  if (pathname === '/api/v1/browser-bridge/disconnect' && method === 'POST') {
+    return { disconnected: true } as unknown as T;
+  }
+
+  if (pathname === '/api/v1/browser-bridge/desktop/status' && method === 'GET') {
+    return {
+      available: false,
+      browser_installed: false,
+      running: false,
+      last_log: 'Static demo sandbox — use the extension or CLI on a real ColabHive host.',
+    } as unknown as T;
+  }
+
+  if (
+    (pathname === '/api/v1/browser-bridge/desktop/launch' ||
+      pathname === '/api/v1/browser-bridge/desktop/stop' ||
+      pathname === '/api/v1/browser-bridge/extension/export') &&
+    method === 'POST'
+  ) {
+    throw new Error('Local browser/extension export is unavailable in the static demo sandbox.');
   }
 
   // 10. v1.1 Savings Receipt

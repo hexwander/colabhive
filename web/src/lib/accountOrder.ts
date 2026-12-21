@@ -26,7 +26,20 @@ export function isSSHRentalExpired(acc: Account, nowMs: number = Date.now()): bo
 }
 
 /**
- * Returns true when an account is actively participating in scheduling:
+ * Returns true when an account's scheduling toggle is ON (`acc.enabled === true`).
+ *
+ * Enabled accounts ALWAYS remain in the primary Account Pool partition and are
+ * never hidden by "Hide non-scheduling accounts" — even when temporarily reporting
+ * full load (`MAX_CONCURRENCY`), rate-limit cooldown, proxy errors (`PROXY_ERROR`),
+ * or sign-in expiration (`AUTH_EXPIRED`), so users can immediately see and resolve
+ * issues rather than having active accounts disappear from view.
+ */
+export function isAccountEnabledInPool(acc: Account): boolean {
+  return Boolean(acc.enabled);
+}
+
+/**
+ * Returns true when an account is currently healthy & ready to accept new scheduling probes:
  * - Enabled switch is ON (`acc.enabled === true`)
  * - Not manually/cap/window paused
  * - Not in a critical error health state (expired/revoked/quarantined/unreachable/etc.)
@@ -136,7 +149,7 @@ export function partitionAndSortAccounts(
   const scheduling: Account[] = [];
   const nonScheduling: Account[] = [];
   for (const acc of accounts) {
-    if (isAccountScheduling(acc)) {
+    if (isAccountEnabledInPool(acc)) {
       scheduling.push(acc);
     } else {
       nonScheduling.push(acc);

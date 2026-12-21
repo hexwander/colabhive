@@ -182,6 +182,55 @@ func (s *Server) handleUnpinAllGrabTickets(w http.ResponseWriter, r *http.Reques
 	})
 }
 
+type httpGPUGrabFallbackUnlocker interface {
+	EnableLargeVRAMFallbackTicket(ctx context.Context, ticketID string, apiKeyID string) (*models.GPUGrabTicket, error)
+	EnableLargeVRAMFallbackAllTickets(ctx context.Context, apiKeyID string) ([]*models.GPUGrabTicket, int)
+}
+
+func (s *Server) handleEnableFallbackGrabTicket(w http.ResponseWriter, r *http.Request) {
+	unlocker, ok := s.runtime.(httpGPUGrabFallbackUnlocker)
+	if !ok || unlocker == nil {
+		writeJSONError(w, http.StatusNotImplemented, "GPU grab queue fallback unlock is unavailable on this runtime engine")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	keyID := ""
+	if k := s.requestAPIKey(r); k != nil {
+		keyID = k.ID
+	}
+	ticket, err := unlocker.EnableLargeVRAMFallbackTicket(r.Context(), id, keyID)
+	if err != nil {
+		if errors.Is(err, runtime.ErrGrabTicketForbidden) {
+			writeJSONError(w, http.StatusForbidden, "forbidden: GPU grab ticket belongs to another principal")
+			return
+		}
+		if errors.Is(err, runtime.ErrGrabTicketNotFound) {
+			writeJSONError(w, http.StatusNotFound, "GPU grab ticket not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ticket": ticket})
+}
+
+func (s *Server) handleEnableFallbackAllGrabTickets(w http.ResponseWriter, r *http.Request) {
+	unlocker, ok := s.runtime.(httpGPUGrabFallbackUnlocker)
+	if !ok || unlocker == nil {
+		writeJSONError(w, http.StatusNotImplemented, "GPU grab queue fallback unlock is unavailable on this runtime engine")
+		return
+	}
+	keyID := ""
+	if k := s.requestAPIKey(r); k != nil {
+		keyID = k.ID
+	}
+	tickets, count := unlocker.EnableLargeVRAMFallbackAllTickets(r.Context(), keyID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tickets":        tickets,
+		"unlocked_count": count,
+	})
+}
+
 type httpLeaseManager interface {
 	ForceUnlockSessionLease(ctx context.Context, idOrName string) (*models.RuntimeSession, error)
 	ReleaseSessionLease(ctx context.Context, idOrName, callerHolder string, forceSteal bool, warmTTL time.Duration) (*runtime.LeaseReleaseResult, error)

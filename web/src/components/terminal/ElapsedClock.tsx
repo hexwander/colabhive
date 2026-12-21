@@ -77,6 +77,7 @@ export function WarmPoolCountdownLabel({
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
     if (!untilIso || typeof window === 'undefined') return;
+    setNowMs(Date.now());
     const id = window.setInterval(() => {
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
         setNowMs(Date.now());

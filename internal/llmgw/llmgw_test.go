@@ -169,8 +169,8 @@ func TestCatalogListingAndSpecMetadata(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&specs); err != nil {
 		t.Fatalf("decode catalog: %v", err)
 	}
-	if len(specs) != 9 {
-		t.Fatalf("expected 9 curated LLM specs, got %d", len(specs))
+	if len(specs) != 11 {
+		t.Fatalf("expected 11 curated LLM specs, got %d", len(specs))
 	}
 
 	wantOrder := []struct {
@@ -183,6 +183,8 @@ func TestCatalogListingAndSpecMetadata(t *testing.T) {
 	}{
 		{"qwen3.5-9b-heretic", true, 8, models.AcceleratorT4, "hf.co/mradermacher/Huihui-Qwen3.5-9B-abliterated-GGUF:Q4_K_M", "免费卡极速无审查"},
 		{"gemma4-12b-heretic", true, 10, models.AcceleratorT4, "hf.co/culturerevolt/gemma-4-12b-heretic-abliterated-GGUF:Q4_K_M", "免费卡文笔与酒馆首选"},
+		{"qwen4-35b-a3b-uncensored", false, 36, models.AcceleratorA100, "hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M", "2026.12 最新无审查旗舰"},
+		{"qwen4-35b-a3b-uncensored-q8", false, 60, models.AcceleratorG4, "hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q8_0", "满血无损 8-bit 单卡旗舰"},
 		{"qwen3.8-27b-abliterated", false, 20, models.AcceleratorL4, "hf.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Q4_K_M", "450万下载社区口碑王"},
 		{"qwen3.8-27b-heretic-coder", false, 20, models.AcceleratorL4, "hf.co/DavidAU/Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensored-NEO-CODER-MAX-MTP-GGUF:Q4_K_M", "4.2K点赞编程与创作神作"},
 		{"gemma4-31b-heretic", false, 24, models.AcceleratorA100, "hf.co/mradermacher/gemma-4-31B-it-ARA-heretic-GGUF:Q4_K_M", "酒馆角色扮演与小说王者"},
@@ -365,7 +367,7 @@ func TestOpenAIGatewayStreamingAndNonStreaming(t *testing.T) {
 	}
 	_ = json.NewDecoder(catRes.Body).Decode(&catList)
 	_ = catRes.Body.Close()
-	if catList.Object != "list" || len(catList.Data) != 9 {
+	if catList.Object != "list" || len(catList.Data) != 11 {
 		t.Fatalf("unexpected /v1/models?catalog=1 response: %+v", catList)
 	}
 
@@ -607,7 +609,7 @@ func TestOllamaNativeTagsChatAndGenerate(t *testing.T) {
 	}
 	_ = json.NewDecoder(tagsCatRes.Body).Decode(&tagsCatPayload)
 	_ = tagsCatRes.Body.Close()
-	if len(tagsCatPayload.Models) != 9 || tagsCatPayload.Models[0].Name != "hf.co/mradermacher/Huihui-Qwen3.5-9B-abliterated-GGUF:Q4_K_M" {
+	if len(tagsCatPayload.Models) != 11 || tagsCatPayload.Models[0].Name != "hf.co/mradermacher/Huihui-Qwen3.5-9B-abliterated-GGUF:Q4_K_M" {
 		t.Fatalf("unexpected /api/tags?catalog=1 payload: %+v", tagsCatPayload)
 	}
 
@@ -2340,7 +2342,7 @@ func TestCatalogHotReloadFromJSONFile(t *testing.T) {
 		t.Fatalf("corrupt llm_catalog.json: %v", err)
 	}
 	fallback := svc.Catalog()
-	if len(fallback) != 9 || fallback[0].ID != llmgw.DefaultModelID {
+	if len(fallback) != 11 || fallback[0].ID != llmgw.DefaultModelID {
 		t.Fatalf("expected safe fallback to built-in catalog on invalid JSON, got %+v", fallback)
 	}
 }

@@ -204,6 +204,8 @@ export interface ReasoningOutputBoxProps {
   thinkingDurationMs?: number;
   /** True if the user manually stopped generation mid-stream */
   aborted?: boolean;
+  /** True if upstream generation ended early due to max_tokens / length */
+  truncated?: boolean;
   zh: boolean;
   waitingText?: string;
 }
@@ -214,6 +216,7 @@ export function ReasoningOutputBox({
   streaming,
   thinkingDurationMs,
   aborted = false,
+  truncated = false,
   zh,
   waitingText,
 }: ReasoningOutputBoxProps) {
@@ -257,7 +260,10 @@ export function ReasoningOutputBox({
     }
   }, [parsed.thinking, isActivelyThinking]);
 
-  const isExpanded = userToggled !== null ? userToggled : isActivelyThinking;
+  const isExpanded =
+    userToggled !== null
+      ? userToggled
+      : isActivelyThinking || (truncated && !parsed.answer && parsed.hasThinking);
 
   const formattedThinkSec =
     typeof thinkingDurationMs === 'number' && thinkingDurationMs >= 100
@@ -381,6 +387,19 @@ export function ReasoningOutputBox({
           {zh
             ? '已在思考阶段手动停止输出（未进入正文回答）。'
             : 'Generation stopped manually during reasoning phase.'}
+        </div>
+      ) : truncated && parsed.hasThinking ? (
+        <div
+          className="rounded-lg border px-2.5 py-2 text-[11.5px] leading-relaxed"
+          style={{
+            backgroundColor: 'var(--amber-soft)',
+            borderColor: 'var(--amber-border)',
+            color: 'var(--amber-text)',
+          }}
+        >
+          {zh
+            ? '输出已达到 max_tokens 上限，在深度思考阶段即已截断（尚未进入正文输出）。可关闭上方「深度思考」直接吐出正文，或在客户端调高 max_tokens。'
+            : 'Response hit max_tokens during reasoning before reaching the final answer. Disable Thinking above for direct output or increase max_tokens.'}
         </div>
       ) : null}
     </div>

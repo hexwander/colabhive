@@ -43,7 +43,7 @@ import {
   isAccountHealthCritical,
   isSSHAccount,
 } from '../lib/providers';
-import { isAccountScheduling } from '../lib/accountOrder';
+import { isAccountEnabledInPool } from '../lib/accountOrder';
 import { getSSHNodeDisplayState } from '../lib/sshNodeState';
 import {
   computeAccountCycleMax,
@@ -265,7 +265,7 @@ export function ObservatoryPage({
     [accounts],
   );
   const schedulingAccounts = useMemo(
-    () => supportedAccounts.filter((a) => isAccountScheduling(a) || a.active_assignments > 0),
+    () => supportedAccounts.filter((a) => isAccountEnabledInPool(a) || a.active_assignments > 0),
     [supportedAccounts],
   );
   const hiddenNonSchedulingCount = Math.max(0, supportedAccounts.length - schedulingAccounts.length);

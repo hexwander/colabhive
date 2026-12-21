@@ -26,6 +26,11 @@ const (
 	// IdleReclaimThreshold is the conservative idle/low-GPU window used when attributing
 	// an unexpected upstream VM disappearance to idle timeout vs capacity preemption.
 	IdleReclaimThreshold = 40 * time.Minute
+
+	// HardLifetimeReapGrace is the safety margin past Google Colab's hard 12h/24h VM ceiling
+	// (14h / 26h total wall-clock age) after which Google has 100% guaranteed recycled the VM,
+	// allowing stuck DRAINING or un-syncable AUTH_EXPIRED/REVOKED sessions to archive cleanly.
+	HardLifetimeReapGrace = 2 * time.Hour
 )
 
 // EstimateSessionMaxLifetimeSec returns the expected hard VM lifetime ceiling in seconds
@@ -147,6 +152,32 @@ func hasSufficientWarmPoolLifetime(sess *models.RuntimeSession, acc *models.Acco
 		return true
 	}
 	return cp.RemainingLifetimeSec >= int64(MinWarmPoolRemainingLifetime/time.Second)
+}
+
+// isColabSessionPastHardLifetime reports whether a Google Colab session has exceeded Google's
+// hard wall-clock runtime ceiling (12h Standard/Pro or 24h Pro+/Ultra) by at least
+// HardLifetimeReapGrace (2h), guaranteeing Google has already recycled the VM upstream.
+// Persistent SSH hosts without an explicit rental expiry always return false.
+func isColabSessionPastHardLifetime(sess *models.RuntimeSession, acc *models.Account, now time.Time) bool {
+	if sess == nil || sess.CreatedAt.IsZero() {
+		return false
+	}
+	if effectiveSessionProvider(sess, acc) != models.ProviderColab {
+		return false
+	}
+	maxSec := EstimateSessionMaxLifetimeSec(sess, acc)
+	if maxSec <= 0 {
+		return false
+	}
+	hardEnd := sess.CreatedAt.Add(time.Duration(maxSec)*time.Second + HardLifetimeReapGrace)
+	return now.After(hardEnd)
+}
+
+func isAccountUnsyncableForColab(acc *models.Account) bool {
+	if acc == nil || !acc.Enabled {
+		return true
+	}
+	return acc.Health == models.HealthAuthExpired || acc.Health == models.HealthRevokedByUser
 }
 
 // ClassifyUpstreamReclaim attributes why an active session disappeared from Google's

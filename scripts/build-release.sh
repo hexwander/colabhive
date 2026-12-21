@@ -22,7 +22,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
-VERSION="${COLABHIVE_VERSION:-1.0.0}"
+VERSION="${COLABHIVE_VERSION:-1.4.0}"
 OUT_DIR="bin"
 SKIP_WEB=0
 SKIP_DESKTOP=0

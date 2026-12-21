@@ -1,31 +1,31 @@
 <div align="center">
 
-<img src="./docs/assets/logo.svg" width="80" height="80" alt="ColabHive Logo" />
+<img src="./docs/assets/logo.svg" width="84" height="84" alt="ColabHive Logo" />
 
 # ColabHive
 
-**把 Google Colab 这座全球最强的云端算力平台（`A100 80GB` / `96GB Blackwell G4` / `H100` / `L4` / 免费 `T4`）与你手头的 SSH 显卡服务器直接接入本地主机——告别繁琐难懂的 Colab 网页配置，让本机脚本、多个 AI 编程助手（MCP）、实验室团队和本地 AI 应用一键直调云端大显卡。**
+**把多个 Google Colab 账号（`96GB Blackwell G4` / `A100 80GB` / `H100` / `L4` / 免费 `T4`）与你的实验室/自有 SSH 显卡服务器融合成一座本机统一算力网关——告别折腾网页 Notebook，让本地脚本、多个 AI 编程助手（MCP）、科研团队和本地 AI 工具直调云端顶级显卡。**
 
 <p>
   <a href="https://hexwander.github.io/colabhive/"><b>🎮 在线沙盒体验（免安装）</b></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/hexwander/colabhive/releases/latest"><b>🖥 下载桌面版 (Win / macOS)</b></a>
+  <a href="https://github.com/hexwander/colabhive/releases/latest"><b>⬇️ 单文件桌面版下载 (Win / macOS)</b></a>
   &nbsp;·&nbsp;
-  <a href="#colabhive-帮你解决什么问题"><b>✨ 核心场景</b></a>
+  <a href="#核心能力"><b>✨ 核心能力</b></a>
   &nbsp;·&nbsp;
-  <a href="#30-秒安装上手"><b>⚡ 快速安装</b></a>
+  <a href="#单文件下载与快速上手"><b>⚡ 快速上手</b></a>
   &nbsp;·&nbsp;
-  <a href="./docs/PLUGIN_PLATFORM_V2.md"><b>🧩 插件平台 v2</b></a>
+  <a href="./docs/PLUGIN_PLATFORM_V2.md"><b>🧩 插件平台</b></a>
   &nbsp;·&nbsp;
   <a href="./README.md"><b>English</b></a>
 </p>
 
 <p>
-  <a href="https://github.com/hexwander/colabhive/releases/latest"><img src="https://img.shields.io/badge/release-v1.3.0-F59E0B?style=flat-square" alt="v1.3.0" /></a>
+  <a href="https://github.com/hexwander/colabhive/releases/latest"><img src="https://img.shields.io/badge/release-v1.4.0-F59E0B?style=flat-square" alt="v1.4.0" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-10B981?style=flat-square" alt="Apache-2.0" /></a>
-  <a href="./go.mod"><img src="https://img.shields.io/badge/Go-1.26_单文件运行-0284C7?style=flat-square" alt="Go 1.26" /></a>
+  <a href="https://github.com/hexwander/colabhive/releases/latest"><img src="https://img.shields.io/badge/分发形态-单文件免安装直启-0284C7?style=flat-square" alt="单文件免安装直启" /></a>
   <a href="#原生桌面与系统托盘"><img src="https://img.shields.io/badge/Desktop-Windows_托盘_%2B_macOS_菜单栏-18181B?style=flat-square" alt="Desktop" /></a>
-  <a href="#接入-ai-编程助手mcp与命令行"><img src="https://img.shields.io/badge/MCP-HTTP_%2B_SSE_%2B_stdio-2563EB?style=flat-square" alt="MCP" /></a>
+  <a href="#接入-ai-编程助手mcp命令行与-python-sdk"><img src="https://img.shields.io/badge/MCP-HTTP_%2B_SSE_%2B_stdio-2563EB?style=flat-square" alt="MCP" /></a>
 </p>
 
 <br />
@@ -42,39 +42,70 @@
 
 ---
 
-## ✨ ColabHive 帮你解决什么问题？
+## ✨ 核心能力
 
-Google Colab 是全球最容易拿到顶级显卡（`96GB G4`、`A100 80GB`、`H100`、`L4` 以及大量免费 `T4`）的云端算力平台，但真拿它干活其实很折腾：网页 Notebook 配置繁琐、多账号来回切换麻烦、传大文件费劲、页面一断就丢环境，根本没法顺畅接进本地开发流和 AI Agent。
+Google Colab 坐拥性价比极高的顶级云端显卡（`96GB Blackwell G4`、`A100 80GB`、`H100`、`L4` 与免费 `T4`），但在真实工程和科研里直接用网页极度割裂：多号切换繁琐、高峰期手动刷 `503`、页面一断就丢环境，更没法和本机 AI Agent 或实验室显卡机协同。
 
-**ColabHive 就是架在云端显卡与你本机之间的一座统一算力网关**——把多个 Google Colab 账号和实验室/自有 SSH 显卡服务器全部接管进来，变成你本机随手可调的 GPU 算力池：
+**ColabHive 将所有云端与本地算力收拢进你电脑里的一个单文件控制平面**，统一提供原生桌面端、MCP 路由、命令行与本地 OpenAI / Anthropic 接口：
 
-### 1. 免去折腾 Colab 网页，让本机直接调用谷歌顶级云端显卡
-不用再开一堆浏览器标签点来点去，也不用操心账号过期额度、环境断线或抢卡刷 `503`：
-- **多号聚合 + 多卡并行分片**：把 AI Ultra、Pro+、Pro 和免费 `T4` 账号合进同一个池子，本地脚本一行命令就能把实验拆到 4 张卡上并行跑（4 张卡跑 1 小时 = 1 张卡跑 4 小时的费用，速度翻 4 倍）；
-- **抢到好卡不轻易丢，缺卡自动礼貌排队**：A100 / G4 / H100 默认开启 **20 分钟热池保活**，跑完先热着等你下一轮或直接转给隔壁任务；没卡时后台多账号错峰排队（排队 **0 消耗**、重启也不丢队）；默认锁卡加 **≥80GB 大显存保护（只在 A100 / G4 / H100 间兜底）**，不会偷偷给你换成小显存 T4 跑爆。
+### 1. 混合算力池：Google Colab 多账号 + 实验室 SSH 显卡机统一调度
+- **一池统管所有显卡**：将 AI Ultra、Pro+、Pro、按量计费和免费 `T4` 账号，与实验室或自购的 **SSH 显卡服务器**（RTX 4090/5090、A100/H100，支持密码、私钥或读取本机 `~/.ssh`）放进同一看板调度。
+- **精细化运维能力**：拖拽自定义优先级、每号独立绑定 SOCKS5/HTTP 代理并自动故障切换、多卡 SSH 服务器精确选槽位，支持 AES-256-GCM 加密 `.chvault` 一键备份迁移。
+- **多卡并行分片提速**：本地一行命令即可把实验拆到 4 张卡并行跑——4 张卡跑 1 小时与 1 张卡跑 4 小时花费完全相同的额度，**4 倍速出结果**。
 
-### 2. 高校实验室 / 小团队共用几台显卡机，告别“微信群吼排卡”
-很多高校实验室一共就几台 4090 / A100 服务器，外加大家各自充了额度的 Colab 账号。以前轮流排卡全靠群里喊“3 号卡谁在用？啥时候空？”——有人跑完忘了停、有人占着卡改代码实际 GPU 负载 0%、凌晨两点卡空出来也没人接上，大量闲置算力白白浪费。
+### 2. 多账号真实浏览器抢卡、零消耗排队与 `0ms` 热池交接
+- **多账号 Browser Bridge 通道**：针对稀缺的 `G4 / H100 / A100`，优先走真实登录的 Google Colab 页面通道抢卡——桌面端内置多账号 Chrome/Edge 扩展（应用内一键导出，无需另行下载），也支持一键拉起多账号隔离的本地浏览器实例。**Google Cookie 全程留在你自己的浏览器内，绝不上传**，未连浏览器时自动回退 OAuth 通道。
+- **后台防封排队（排队 `0 CU` 消耗）**：浏览器通道优先调度、自动跳过已持有高配卡的账号、缺卡时在 A100 80GB 大内存与 40GB 标准池间自动交替探测、默认严格锁住旗舰卡型并开启 `≥80GB` 大显存保护（支持一键解锁 `G4/H100 → A100` 互降级），队列持久化不因重启丢失。
+- **好卡保活与 `0ms` 过户**：旗舰卡跑完默认进入 **20 分钟热池保护**（可随时手动续期至 6 小时），搭配静默内核保活防 Google 误回收；释放时自动清干净残留显存与后台 `nohup` 进程，**0 毫秒无缝交接给队列下一位任务**。
 
-接入 ColabHive 后，把实验室的 **SSH 显卡机**（支持密码、上传/粘贴私钥、直接读本机 `~/.ssh`）和大家的 **Colab 账号**统一放进一个池子调度：看板直接展示每张卡的**真实计算负载、显存占用和当前持有者**；只要前一个人一释放或解锁，系统自动把残留显存和后台 `nohup` 进程清干净，**0 毫秒直接交接给队列里下一位**，把闲置算力用到极致。
+### 3. 多 AI Agent 协同网关（MCP）——并发跑实验互不踩脚
+- **8 大 AI IDE 一键接入**：自动写入配置并保留 `.bak` 备份，支持 **Claude Code、Codex、Antigravity、Cursor、Gemini CLI、Windsurf、OpenCode、Claude Desktop**（Streamable HTTP / SSE / `stdio`）。
+- **原子加锁与全局可见**：每张显卡的实时算力负载（`SM%`）、显存占用、实例寿命倒计时与独占锁持有者实时同步给所有 Agent——彻底告别死循环 `nvidia-smi` 轮询和两个窗口撞在同一张卡双双 OOM。
 
-### 3. 本机同时开好几个 AI Agent，告别死循环轮询和人肉传话
-现在很多人一台电脑同时开着 Claude Code、Codex、Antigravity、Cursor 并行跑多组实验。以前每个 Agent 各干各的，要么写脚本每隔几分钟去 `nvidia-smi` 轮询目标服务器有没有空卡，要么靠你在几个对话框之间人肉传话“别动 2 号卡，隔壁正在训”，一不留神两个 Agent 撞到同一张卡双双 OOM。
-
-现在把所有 Agent 统一接入本机这一个 ColabHive 算力网关（MCP）：**哪张卡被谁锁着、在跑什么任务、还剩多少时长，实时同步给每一个 Agent**，互不踩脚；暂时没卡时 Agent 丢一张后台抢卡单即可继续干别的，卡一腾出来系统自动清完显存秒级派发。
-
-### 4. 同一个算力池，顺手把本地 AI 创作与大模型也打通
-跑实验之外，同一个池子里的云端显卡也能直接服务日常 AI 工具：
-- **0ms 本地多模态创作台**：纯本地 React 界面秒开，告别 23 MB 远程卡顿 Gradio，支持文生图（7.2s）、图生图、文生视频、图生视频（17.2s 热启）和中文 TTS，出图后立刻释卡，作品永久存在本地硬盘；
-- **直连官方 ComfyUI Desktop & 一键无审查大模型 `/v1`**：通过自研高速隧道映射本机独立地址，零 ngrok、零本机显存直连 ComfyUI Desktop / Krita，或一键起无审查开源大模型提供 OpenAI / Anthropic / Ollama 接口接酒馆和 IDE；内置 Unsloth 零代码微调与免输 Token 的 JupyterLab。
+### 4. 同一个算力池，直接驱动你的本地 AI 工作站
+- **一键无审查开源大模型（本地 `/v1` 接口）**：内置社区热门无审查（Heretic / Abliterated）模型——**Qwen4-35B-A3B（`Q4_K_M` 与满血 `Q8_0`）、Qwen3、Gemma 4、DeepSeek、GLM**，也可贴任意 `hf.co/...` GGUF 链接并 0 秒复用已有显卡。在本机 `127.0.0.1:7860` 同时提供 **OpenAI `/v1`（完整支持 `/v1/chat/completions` 与 `/v1/responses` 结构化深度思考）、Anthropic `/v1/messages`、Ollama `/api/chat`**，直接接入 **Cherry Studio、SillyTavern（酒馆）、Cursor 与 Claude Code**。
+- **0ms 本地多模态创作台（Powered by WanGP）**：纯本地轻量 React 界面秒开（替代 23 MB 远程卡顿 Gradio），实时流式回传云端去噪预览，完整支持 **文生图（7.2s）、图生图、文生视频、图生视频（17.2s 热显存）和中文 TTS**；出完即释卡省额度，作品永久落盘本地画廊。
+- **官方 ComfyUI Desktop 直连、Unsloth 与 JupyterLab**：自研高速私有隧道映射独立本地回环地址，零 ngrok、零本机显存直连官方 **ComfyUI Desktop** 与 **Krita**；同时内置 **Unsloth** 零代码微调、一键免输 Token 的 **JupyterLab**、社区单文件插件以及零隐私脱敏的 **2× 高清省钱账单海报**。
 
 ---
 
-## 🖼️ 界面与核心功能一览
+## ⚡ 单文件下载与快速上手
+
+ColabHive 已将 **算力控制平面、完整前端界面、原生桌面/托盘外壳、高清应用图标与多账号 Chrome/Edge 浏览器扩展** 全部打包进**单个可执行文件**——下载即用，无需解压，不依赖额外目录。
+
+### Windows —— 下载单个 `.exe`，双击即用
+1. 前往 [**GitHub Releases**](https://github.com/hexwander/colabhive/releases/latest) 下载 **`ColabHive_Windows_amd64.exe`**（ARM64 设备选 **`ColabHive_Windows_arm64.exe`**）。
+2. 直接双击启动原生无边框桌面与系统托盘（浏览器扩展可在 **账号与算力池 → Browser Bridge** 一键导出安装）。
+
+*（如果希望同时把 `colabhive` / `colab` 命令行加入 PATH，可用一行 PowerShell 安装：）*
+```powershell
+irm https://raw.githubusercontent.com/hexwander/colabhive/main/scripts/install.ps1 | iex
+```
+
+### macOS —— 单文件直启或 `.dmg` 拖入应用程序（Apple Silicon & Intel）
+- **图形化安装（推荐）**：在 [**GitHub Releases**](https://github.com/hexwander/colabhive/releases/latest) 下载 **`ColabHive_macOS_arm64.dmg`**（M 系列芯片）或 **`ColabHive_macOS_amd64.dmg`**（Intel），打开拖入 `Applications` 即可。
+- **单文件直接运行**：下载 **`ColabHive_macOS_arm64`**（或 **`ColabHive_macOS_amd64`**），赋权后直接启动原生窗口与菜单栏：
+```bash
+chmod +x ./ColabHive_macOS_arm64 && ./ColabHive_macOS_arm64
+```
+
+*（macOS / Linux 一行脚本安装应用与命令行：）*
+```bash
+curl -fsSL https://raw.githubusercontent.com/hexwander/colabhive/main/scripts/install.sh | sh
+```
+
+### 实验室 / 团队共享服务器部署（Docker + 自动 HTTPS）
+```bash
+cp .env.cloud.example .env.cloud && chmod 600 .env.cloud
+docker compose -f docker-compose.cloud.yml --env-file .env.cloud --profile caddy up -d
+```
+
+---
+
+## 🖼️ 界面与核心模块一览
 
 ### 1. 8 大 AI 编程助手算力网关 & 多卡科研工作台（`/router` · `/exp`）
-
-一键同步 **Claude Code、Codex、Antigravity、Cursor、Gemini CLI、Windsurf、OpenCode、Claude Desktop**。拓扑图里一眼看清每张显卡的实时负载、显存与锁持有者；工作台支持多卡分片并行、左侧扑克叠牌查看后台抢卡队列、实时终端日志与每 8 秒自动清理僵尸进程。
+一键同步 8 款主流 AI IDE，实时拓扑图直观展示每张卡的负载、显存与锁持有者；工作台支持多卡分片并行、左侧扑克叠牌查看后台抢卡队列、手动续期热池保护、实时终端日志与自动清理僵尸进程。
 
 <p align="center">
   <img src="./docs/assets/zh/router.png" width="100%" alt="AI 编程助手算力网关与拓扑图" />
@@ -86,9 +117,8 @@ Google Colab 是全球最容易拿到顶级显卡（`96GB G4`、`A100 80GB`、`H
 
 <br />
 
-### 2. 混合算力池：Colab 多账号 + 实验室 SSH 显卡机（`/pool`）
-
-把手里不同余额的 **Google Colab（AI Ultra / Pro+ / Pro / 免费 T4）** 和 **自有或实验室的 SSH 显卡服务器** 放进同一个页面管理：支持拖拽自定义顺序、停用账号自动沉底并可一键隐藏、每号独立绑定 SOCKS5/HTTP 代理、加密 `.chvault` 一键迁移，也支持直接在界面里挑 SSH 多卡服务器上的具体 GPU 槽位。
+### 2. 混合算力池 & 多账号 Browser Bridge（`/pool`）
+同屏管理 Google Colab（AI Ultra / Pro+ / Pro / 免费 T4）与实验室 SSH 显卡机：拖拽排序、独立代理自动容灾、加密 `.chvault` 迁移、SSH 多卡槽位直选，并内置 **Browser Bridge**（一键导出多账号扩展或拉起独立浏览器实例，零 Cookie 上传，抢高配卡更稳更快）。
 
 <p align="center">
   <img src="./docs/assets/zh/pool.png" width="100%" alt="混合算力池管理" />
@@ -97,8 +127,7 @@ Google Colab 是全球最容易拿到顶级显卡（`96GB G4`、`A100 80GB`、`H
 <br />
 
 ### 3. 一键部署无审查开源大模型（`/apps/llm` · 本机 `/v1`）
-
-内置热门无审查（Heretic / Abliterated）模型——**Qwen3、Gemma 4、DeepSeek、GLM**，也可以贴任意 `hf.co/...` 的 GGUF 链接，跑在 Colab 或 SSH 显卡机上（支持 0 秒复用已有显卡会话）。启动后在本机 `127.0.0.1:7860` 同时提供 **OpenAI `/v1`、Anthropic `/v1/messages`、Ollama `/api/chat`**，直接接 **SillyTavern（酒馆）、Cherry Studio、Cursor 或 Claude Code**。
+原生支持 **Qwen4-35B-A3B 无审查旗舰（`Q4_K_M` / `Q8_0`）、Qwen3、Gemma 4、DeepSeek、GLM** 及任意 Hugging Face GGUF，0 秒复用已有显卡会话；在 `127.0.0.1:7860` 完整提供 OpenAI Chat、OpenAI Responses、Anthropic Messages 与 Ollama 流式思考/工具调用接口。
 
 <p align="center">
   <img src="./docs/assets/zh/llm-deploy.png" width="100%" alt="一键部署大模型与本机 /v1 接口" />
@@ -106,9 +135,8 @@ Google Colab 是全球最容易拿到顶级显卡（`96GB G4`、`A100 80GB`、`H
 
 <br />
 
-### 4. AI 应用商店、ComfyUI Desktop 直连 & 后台防封抢卡（`/apps`）
-
-一键启动 **ComfyUI（自动拉齐 Z-Image Turbo / Qwen-Image FP8 / FLUX.2 Dev FP8 完整三件套，本地独立回环地址直连官方 ComfyUI Desktop 和 Krita）、Unsloth 零代码微调、JupyterLab 一键免登** 以及单文件 `colabhive-app.json` 社区插件；支持 0 秒复用已有会话、缺卡后台排队（0 消耗）与顺延换卡（`A100 → G4 → H100 → L4 → T4`）。
+### 4. AI 应用商店、ComfyUI Desktop 直连 & 后台安全抢卡（`/apps`）
+一键拉起 **ComfyUI**（自动配齐 Z-Image Turbo / Qwen-Image FP8 / FLUX.2 Dev FP8 三件套，本地独立回环地址直连官方 ComfyUI Desktop 和 Krita）、**Unsloth 零代码微调**、**JupyterLab 免登**与社区 `colabhive-app.json` 插件，支持 0 秒复用已有会话与 0 消耗后台排队。
 
 <p align="center">
   <img src="./docs/assets/zh/launch-waitlist.png" width="100%" alt="ComfyUI 启动抽屉与后台安全抢卡" />
@@ -116,22 +144,20 @@ Google Colab 是全球最容易拿到顶级显卡（`96GB G4`、`A100 80GB`、`H
 
 <br />
 
-### 5. 算力省钱账单海报（`/savings` · 零隐私脱敏）
-
-自动统计累计显卡运行小时、闲置自动关机帮你省下的额度，一键生成不含任何邮箱和密钥的 2× 高清 PNG 账单海报。
+### 5. 0ms 本地多模态创作台（Powered by WanGP）+ 永久本地画廊（`/studio/media`）
+本地 React 界面秒开，云端只跑轻量无头引擎并实时流式回传去噪预览，覆盖 **文生图、图生图、文生视频、图生视频与中文 TTS**；作品连同提示词与血缘信息永久保存在本地硬盘，并支持按 [`docs/PLUGIN_PLATFORM_V2.md`](./docs/PLUGIN_PLATFORM_V2.md) 自由扩展社区 UI 插件。
 
 <p align="center">
-  <img src="./docs/assets/zh/savings.png" width="100%" alt="算力省钱账单海报" />
+  <img src="./docs/assets/zh/studio-demo.gif" width="100%" alt="0ms 本地多模态创作台演示" />
 </p>
 
 <br />
 
-### 6. 0ms 本地多模态创作台（Powered by WanGP）+ 永久本地画廊（`/studio/media`）
-
-前端纯本地运行 0ms 打开，云端只跑轻量无头引擎并实时流式回传去噪预览。96GB G4 实测跑通 **文生图（7.2s）、图生图、文生视频、图生视频（17.2s 热启）和中文 TTS**——出完图立刻关机省额度，作品永久留在你本地硬盘里，还能按 [`PLUGIN_PLATFORM_V2.md`](./docs/PLUGIN_PLATFORM_V2.md) 自由替换社区 UI 插件。
+### 6. 算力省钱账单海报（`/savings` · 零隐私脱敏）
+自动汇总累计 GPU 小时数、闲置自动关机省下的额度与折合云厂商账单，一键导出不含任何邮箱与密钥的 2× 高清 PNG 海报。
 
 <p align="center">
-  <img src="./docs/assets/zh/studio-demo.gif" width="100%" alt="0ms 本地多模态创作台演示" />
+  <img src="./docs/assets/zh/savings.png" width="100%" alt="算力省钱账单海报" />
 </p>
 
 <details>
@@ -142,10 +168,10 @@ Google Colab 是全球最容易拿到顶级显卡（`96GB G4`、`A100 80GB`、`H
 **算力总览与可用时长折算（`/`）**
 <p align="center"><img src="./docs/assets/zh/overview.png" width="100%" alt="算力总览" /></p>
 
-**5 大内置 AI 应用商店（`/apps`）**
+**内置 AI 应用商店（`/apps`）**
 <p align="center"><img src="./docs/assets/zh/app-store.png" width="100%" alt="AI 应用商店" /></p>
 
-**本地多模态创作台静态高清图（`/studio/media`）**
+**本地多模态创作台高清界面（`/studio/media`）**
 <p align="center"><img src="./docs/assets/zh/media-studio.png" width="100%" alt="本地多模态创作台" /></p>
 
 </details>
@@ -159,10 +185,10 @@ Google Colab 是全球最容易拿到顶级显卡（`96GB G4`、`A100 80GB`、`H
     <td width="58%" valign="middle">
       <h3>常驻托盘，一键即达，关掉窗口也不掉卡</h3>
       <p>
-        致敬 <b>Magpie</b> 与 <b>cc-switch</b>，Windows（<code>colabhive-desktop.exe</code>）与 macOS（<code>ColabHive.app</code>）均提供原生无边框窗口与 4 标签系统托盘。关闭主窗口自动退居托盘，云端显卡隧道、SSH 转发与后台抢卡队列完全不断线。
+        Windows（Win32 + WebView2）与 macOS（Cocoa + WKWebView）均提供原生无边框主窗口与 4 标签托盘/菜单栏快捷面板。关闭主窗口自动退居托盘，云端显卡隧道、SSH 转发与后台抢卡队列完全不断线。
       </p>
       <ul>
-        <li><b><code>Agent · 8 大 IDE</code></b>：一键开关自动改配置并保留 <code>.bak</code> 备份，本机零密钥即插即用。</li>
+        <li><b><code>Agent · 8 大 IDE</code></b>：一键开关同步配置并自动生成 <code>.bak</code> 备份，本机零密钥即插即用。</li>
         <li><b><code>Quota · 算力池</code></b>：把 Colab 余额和 SSH 显卡汇总成直观的 A100 / G4 / L4 可用小时。</li>
         <li><b><code>VMs · 实时显卡</code></b>：随时看清谁在用卡、显存占了多少，一键跳回对应终端。</li>
         <li><b><code>Router · 实时追踪</code></b>：实时查看各个 Agent 的调用链路，支持开机自启。</li>
@@ -177,32 +203,11 @@ Google Colab 是全球最容易拿到顶级显卡（`96GB G4`、`A100 80GB`、`H
 
 ---
 
-## ⚡ 30 秒安装上手
+## 📊 实测数据与系统架构
 
-### Windows 原生桌面 + 托盘（一行命令）
-```powershell
-irm https://raw.githubusercontent.com/hexwander/colabhive/main/scripts/install.ps1 | iex
-```
-> 也可以直接去 [**GitHub Releases**](https://github.com/hexwander/colabhive/releases/latest) 下压缩包，解压双击 `colabhive-desktop.exe` 即用。
-
-### macOS (`ColabHive.app` 菜单栏 + CLI) & Linux
-```bash
-curl -fsSL https://raw.githubusercontent.com/hexwander/colabhive/main/scripts/install.sh | sh
-```
-
-### 实验室 / 团队共享服务器部署（Docker + 自动 HTTPS）
-```bash
-cp .env.cloud.example .env.cloud && chmod 600 .env.cloud
-docker compose -f docker-compose.cloud.yml --env-file .env.cloud --profile caddy up -d
-```
-
----
-
-## 📊 实测数据与工作方式
-
-| 场景 | 实测环境 | 实测结果 | 直观体验 |
+| 场景 | 实测环境 | 实测结果 | 核心价值 |
 | :--- | :---: | :---: | :--- |
-| **热池释放 → 下一位排队任务接手** | `A100` / `G4` / `L4` / `T4` | **`0 ms`** | 自动清干净显存和 `nohup` 进程，直接热交接不重排 |
+| **热池释放 → 下一位排队任务接手** | `A100` / `G4` / `L4` / `T4` | **`0 ms`** | 自动清干净显存与 `nohup` 进程，直接热交接不重排 |
 | **本地多模态创作台冷启动** | 本地 React (`40 KB` gzip) | **`0 ms`** | 替代 23.3 MB 远程 Gradio，关了显卡画廊随时看 |
 | **文生图 (`Z-Image NitroFusion2`)** | 96GB Blackwell `G4` | **`7.2 秒`** | 实时看去噪过程，出图自动存本地硬盘 |
 | **图生视频 (`LTX-2 Distilled 19B`)** | 96GB Blackwell `G4` | **`17.2 秒`** *(热显存)* | 画廊图片一键送去做视频，帧数精准对齐 |
@@ -213,13 +218,13 @@ docker compose -f docker-compose.cloud.yml --env-file .env.cloud --profile caddy
 
 ```mermaid
 flowchart LR
-    subgraph Local["你的电脑 / 实验室网关（本机运行，不暴露公网）"]
+    subgraph Local["你的电脑 / 实验室网关（本机运行 · 单文件直启）"]
         AGENTS["多个 AI Agent（Claude Code / Codex / Antigravity / Cursor）"]
-        APPS["本地客户端（ComfyUI Desktop · 酒馆 · 浏览器工作台）"]
-        GW["ColabHive 算力网关\n统一看卡 · 独占加锁 · 排队抢卡 · 20 分钟热池交接"]
+        APPS["本地客户端（Cherry Studio · ComfyUI Desktop · 酒馆 · 工作台）"]
+        GW["ColabHive 控制平面\nBrowser Bridge · 独占锁同步 · 后台抢卡 · 0ms 热池交接"]
     end
     subgraph Pool["统一算力池"]
-        COLAB["多账号 Google Colab（A100 80GB · 96G G4 · H100 · L4 · T4）"]
+        COLAB["多账号 Google Colab（96G G4 · A100 80GB · H100 · L4 · T4）"]
         SSH["实验室 / 自有 SSH 显卡机（4090 / 5090 / A100 / H100）"]
     end
     AGENTS & APPS --> GW
@@ -228,7 +233,7 @@ flowchart LR
 
 ---
 
-## 🔌 接入 AI 编程助手（MCP）与命令行
+## 🔌 接入 AI 编程助手（MCP）、命令行与 Python SDK
 
 <details open>
 <summary><b>Antigravity / Cursor / Windsurf / Claude Code / Codex / Gemini CLI</b></summary>
@@ -244,10 +249,10 @@ flowchart LR
 ```
 *(Claude Code 一行命令：`claude mcp add --transport http colabhive http://127.0.0.1:7860/mcp`；本机直接用不用配密钥，团队服务器模式支持给每位成员发独立权限的 `ch_sk_live_...` 子密钥。)*
 
-常用协同工具：
-- 没卡时后台排队：`colab_grab_gpu` / `colab_grab_status` / `colab_grab_cancel`（排队 0 消耗，默认锁住旗舰卡型号）；
-- 用完把卡干净交出去：`colab_release_gpu` / `colab_lease_renew`（释放自动清显存，有人在排直接 0ms 过户）；
-- 自由指定算力来源：在 `create_runtime` / `colab_session_create` 中传 `provider`（`colab` / `ssh` / `auto`），默认不静默切外网付费机。
+常用多 Agent 协同工具：
+- **零消耗后台排队**：`colab_grab_gpu` / `colab_grab_status` / `colab_grab_cancel`（默认锁住旗舰卡型，浏览器通道优先）；
+- **干净 `0ms` 过户**：`colab_release_gpu` / `colab_lease_renew`（释放自动清显存，有人在排直接零等待交接）；
+- **显式指定算力来源**：通过 `provider`（`colab` / `ssh` / `auto`）控制调度范围，默认不静默切外网付费机。
 </details>
 
 <details>
@@ -273,7 +278,7 @@ with client.session(gpu="A100") as sess:
 
 ---
 
-## 📚 文档、更新日志与致谢
+## 📚 文档与致谢
 
 - **详细文档**：[`CHANGELOG.md`](./CHANGELOG.md) · [`docs/PLUGIN_PLATFORM_V2.md`](./docs/PLUGIN_PLATFORM_V2.md) · [`docs/PLUGIN_SDK.md`](./docs/PLUGIN_SDK.md) · [`docs/LAUNCH_PLAYBOOK.md`](./docs/LAUNCH_PLAYBOOK.md) · [`SECURITY.md`](./SECURITY.md)
 - **从源码编译**：Windows `.\scripts\build-release.ps1` ｜ macOS / Linux `./scripts/build-release.sh`

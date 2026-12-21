@@ -408,14 +408,14 @@ func TestPinnedConsumerNotStarvedBySharedPoolTickets(t *testing.T) {
 }
 
 func TestProxyAwareGrabTimeoutsAndProxyErrorCooldownRecovery(t *testing.T) {
-	// 1. Direct grab uses 8s Step 1 + 25s Step 2 (covering 15-24s peak-hour A100 allocations);
-	//    proxied grab gets 15s Step 1 + 30s Step 2 headroom.
+	// 1. Direct grab uses 8s Step 1 + 45s Step 2 (covering 25-40s peak-hour G4/A100 allocations);
+	//    proxied grab gets 15s Step 1 + 50s Step 2 headroom.
 	s1Direct, s2Direct := effectiveGrabStepTimeouts(true, false, 90*time.Second, 0)
-	if s1Direct != 8*time.Second || s2Direct != 25*time.Second {
+	if s1Direct != 8*time.Second || s2Direct != 45*time.Second {
 		t.Fatalf("unexpected direct grab timeouts: step1=%s step2=%s", s1Direct, s2Direct)
 	}
-	s1Proxy, s2Proxy := effectiveGrabStepTimeouts(true, true, 90*time.Second, 25*time.Second)
-	if s1Proxy != 15*time.Second || s2Proxy != 30*time.Second {
+	s1Proxy, s2Proxy := effectiveGrabStepTimeouts(true, true, 90*time.Second, 45*time.Second)
+	if s1Proxy != 15*time.Second || s2Proxy != 50*time.Second {
 		t.Fatalf("unexpected proxied grab timeouts: step1=%s step2=%s", s1Proxy, s2Proxy)
 	}
 	// Tiny unit-test timeouts (<5s) must remain untouched even when hasProxy=true.

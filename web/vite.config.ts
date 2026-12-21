@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
@@ -15,7 +17,21 @@ export default defineConfig(({ mode }) => {
           'import.meta.env.VITE_DEMO_SITE': JSON.stringify('true'),
         }
       : undefined,
-    plugins: [react(), tailwindcss()],
+    plugins: [
+      react(),
+      tailwindcss(),
+      {
+        name: 'preserve-web-dist-gitkeep',
+        closeBundle() {
+          if (!isPages) {
+            const distDir = path.resolve(__dirname, 'dist');
+            fs.mkdirSync(distDir, { recursive: true });
+            const keep = path.join(distDir, '.gitkeep');
+            if (!fs.existsSync(keep)) fs.writeFileSync(keep, '');
+          }
+        },
+      },
+    ],
     resolve: {
       alias: {
         '@': '/src',
@@ -28,6 +44,7 @@ export default defineConfig(({ mode }) => {
         '/api': {
           target: backendTarget,
           changeOrigin: true,
+          ws: true,
         },
         '/mcp': {
           target: backendTarget,

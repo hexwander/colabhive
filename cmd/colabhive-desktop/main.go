@@ -19,16 +19,17 @@ import (
 )
 
 var (
-	version   = "1.3.0"
+	version   = "1.4.0"
 	commit    = "dev"
 	buildDate = "unknown"
 )
 
 type cliToolFlags struct {
-	showVersion bool
-	writeICNS   string
-	writePNG    string
-	iconSize    int
+	showVersion   bool
+	writeICNS     string
+	writePNG      string
+	writeWinSyso  string
+	iconSize      int
 }
 
 func main() {
@@ -61,6 +62,13 @@ func runDesktopMain(ctx context.Context, args []string, out io.Writer, errOut io
 	if strings.TrimSpace(toolFlags.writePNG) != "" {
 		if err := writePNGFile(toolFlags.writePNG, toolFlags.iconSize); err != nil {
 			_, _ = fmt.Fprintf(errOut, "[colabhive-desktop] write-png failed: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+	if strings.TrimSpace(toolFlags.writeWinSyso) != "" {
+		if err := desktop.WriteColabHiveWindowsSysoFiles(toolFlags.writeWinSyso); err != nil {
+			_, _ = fmt.Fprintf(errOut, "[colabhive-desktop] write-win-syso failed: %v\n", err)
 			return 1
 		}
 		return 0
@@ -135,11 +143,12 @@ func parseDesktopFlagsWithTools(args []string, errOut io.Writer) (desktop.Config
 	fs.StringVar(&cfg.MasterKey, "master-key", envOrDefault("COLABHIVE_MASTER_KEY", ""), "Optional AES-256-GCM master secret for OAuth vault")
 	fs.StringVar(&cfg.DefaultStrategy, "strategy", envOrDefault("COLABHIVE_DEFAULT_STRATEGY", ""), "Optional explicit override for pool routing strategy (defaults to persisted DB policy, or waste-zero on fresh DB)")
 	fs.IntVar(&cfg.KeepaliveSec, "keepalive-sec", envIntOrDefault("COLABHIVE_KEEPALIVE_INTERVAL_SEC", 8), "Keepalive loop cadence in seconds")
-	fs.IntVar(&cfg.FallbackProbeSec, "fallback-probe-sec", envIntOrDefault("COLABHIVE_FALLBACK_ASSIGN_TIMEOUT_SEC", 28), "Single-tier out-of-stock /tun/m/assign probe timeout in seconds during auto_fallback")
+	fs.IntVar(&cfg.FallbackProbeSec, "fallback-probe-sec", envIntOrDefault("COLABHIVE_FALLBACK_ASSIGN_TIMEOUT_SEC", 38), "Single-tier out-of-stock /tun/m/assign probe timeout in seconds during auto_fallback")
 	fs.BoolVar(&cfg.Demo, "demo", defaultDemo, "Launch interactive in-memory Demo Cluster")
 	fs.BoolVar(&tools.showVersion, "version", false, "Print version metadata and exit")
 	fs.StringVar(&tools.writeICNS, "write-icns", "", "Generate macOS AppIcon.icns bundle icon at path and exit")
 	fs.StringVar(&tools.writePNG, "write-png", "", "Generate PNG app icon at path and exit")
+	fs.StringVar(&tools.writeWinSyso, "write-win-syso", "", "Generate Windows rsrc_windows_{amd64,arm64}.syso icon/manifest resources into directory and exit")
 	fs.IntVar(&tools.iconSize, "icon-size", 512, "PNG dimension when --write-png is used")
 
 	if err := fs.Parse(args); err != nil {

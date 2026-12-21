@@ -724,6 +724,8 @@ export interface GPUGrabTicket {
   id: string;
   name?: string;
   accelerator: AcceleratorType;
+  high_mem?: boolean;
+  min_vram_gb?: number;
   provider?: import('./v12').ProviderType;
   strategy?: RoutingStrategy;
   account_selector?: string;
@@ -765,6 +767,7 @@ export interface GPUGrabRequest {
   accelerator: AcceleratorType;
   name?: string;
   high_mem?: boolean;
+  min_vram_gb?: number;
   max_wait_min?: number;
   hold_warm_min?: number;
   strict_gpu?: boolean;
@@ -1176,6 +1179,84 @@ export interface SystemSelfTestResult {
   checked_at: string;
   steps: VerifyStepResult[];
   discovered_local_count: number;
+}
+
+// ============================================================================
+// Browser Bridge (companion extension / desktop CDP browser host)
+// ============================================================================
+
+export interface BrowserBridgeCapabilities {
+  accelerators?: string[];
+  a100_shapes?: string[];
+}
+
+export interface BrowserBridgeConnection {
+  connection_id: string;
+  account_id: string;
+  account_email: string;
+  connector: string;
+  version?: string;
+  page_url?: string;
+  capabilities?: BrowserBridgeCapabilities;
+  connected_at: string;
+  last_seen_at: string;
+  busy: boolean;
+  current_job_id?: string;
+}
+
+export interface BrowserBridgeStatus {
+  enabled: boolean;
+  protocol_version: number;
+  connections: BrowserBridgeConnection[];
+  pending_pairings: number;
+  pending_jobs: number;
+}
+
+export interface BrowserBridgePairingRequest {
+  account_id?: string;
+  account_email?: string;
+  connector?: 'extension' | 'desktop_cdp' | 'any';
+  ttl_sec?: number;
+}
+
+export interface BrowserBridgePairingInfo {
+  code: string;
+  ws_url: string;
+  pairing_url?: string;
+  expires_at: string;
+  expires_in_sec: number;
+  account_id?: string;
+  connector?: string;
+}
+
+export interface BrowserBridgeDesktopInstanceStatus {
+  account_id: string;
+  account_email?: string;
+  running: boolean;
+  started_at?: string;
+  last_error?: string;
+  last_log?: string;
+}
+
+export interface BrowserBridgeDesktopStatus {
+  available: boolean;
+  browser_installed: boolean;
+  running: boolean;
+  running_count?: number;
+  account_id?: string;
+  account_email?: string;
+  started_at?: string;
+  last_error?: string;
+  last_log?: string;
+  instances?: BrowserBridgeDesktopInstanceStatus[];
+}
+
+export interface BrowserBridgeExtensionExportResult {
+  path: string;
+  version: string;
+  files: string[];
+  total_bytes: number;
+  opened: boolean;
 }
 
 export * from './v11';
