@@ -14,56 +14,6 @@ extern void colabhiveDarwinOnStateChanged(int mainVisible, int trayVisible);
 @interface ColabHiveScriptBridge : NSObject <WKScriptMessageHandler>
 @property (nonatomic, weak) ColabHiveCocoaController *owner;
 @property (nonatomic, assign) BOOL isTray;
-// WKUIDelegate — support JS alert(), confirm(), and <input type="file"> pickers inside WKWebView
-- (void)webView:(WKWebView *)webView
-runJavaScriptAlertPanelWithMessage:(NSString *)message
-initiatedByFrame:(WKFrameInfo *)frame
-completionHandler:(void (^)(void))completionHandler {
-	(void)webView;
-	(void)frame;
-	NSAlert *alert = [[NSAlert alloc] init];
-	alert.messageText = @"ColabHive";
-	alert.informativeText = message ?: @"";
-	[alert addButtonWithTitle:@"好"];
-	[alert runModal];
-	if (completionHandler != nil) {
-		completionHandler();
-	}
-}
-
-- (void)webView:(WKWebView *)webView
-runJavaScriptConfirmPanelWithMessage:(NSString *)message
-initiatedByFrame:(WKFrameInfo *)frame
-completionHandler:(void (^)(BOOL result))completionHandler {
-	(void)webView;
-	(void)frame;
-	NSAlert *alert = [[NSAlert alloc] init];
-	alert.messageText = @"ColabHive";
-	alert.informativeText = message ?: @"";
-	[alert addButtonWithTitle:@"确认"];
-	[alert addButtonWithTitle:@"取消"];
-	NSModalResponse resp = [alert runModal];
-	if (completionHandler != nil) {
-		completionHandler(resp == NSAlertFirstButtonReturn);
-	}
-}
-
-- (void)webView:(WKWebView *)webView
-runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters
-initiatedByFrame:(WKFrameInfo *)frame
-completionHandler:(void (^)(NSArray<NSURL *> * _Nullable URLs))completionHandler {
-	(void)webView;
-	(void)frame;
-	NSOpenPanel *panel = [NSOpenPanel openPanel];
-	panel.canChooseFiles = YES;
-	panel.canChooseDirectories = parameters.allowsDirectories;
-	panel.allowsMultipleSelection = parameters.allowsMultipleSelection;
-	NSModalResponse resp = [panel runModal];
-	if (completionHandler != nil) {
-		completionHandler(resp == NSModalResponseOK ? panel.URLs : nil);
-	}
-}
-
 @end
 
 @interface ColabHiveCocoaController : NSObject <NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate, WKNavigationDelegate, WKUIDelegate>
@@ -100,56 +50,6 @@ completionHandler:(void (^)(NSArray<NSURL *> * _Nullable URLs))completionHandler
 - (void)evalTrayJS:(NSString *)js;
 - (void)updateTelemetryTooltip:(NSString *)tip poolLabel:(NSString *)pool autostart:(BOOL)autoOn;
 - (void)performGracefulQuit;
-// WKUIDelegate — support JS alert(), confirm(), and <input type="file"> pickers inside WKWebView
-- (void)webView:(WKWebView *)webView
-runJavaScriptAlertPanelWithMessage:(NSString *)message
-initiatedByFrame:(WKFrameInfo *)frame
-completionHandler:(void (^)(void))completionHandler {
-	(void)webView;
-	(void)frame;
-	NSAlert *alert = [[NSAlert alloc] init];
-	alert.messageText = @"ColabHive";
-	alert.informativeText = message ?: @"";
-	[alert addButtonWithTitle:@"好"];
-	[alert runModal];
-	if (completionHandler != nil) {
-		completionHandler();
-	}
-}
-
-- (void)webView:(WKWebView *)webView
-runJavaScriptConfirmPanelWithMessage:(NSString *)message
-initiatedByFrame:(WKFrameInfo *)frame
-completionHandler:(void (^)(BOOL result))completionHandler {
-	(void)webView;
-	(void)frame;
-	NSAlert *alert = [[NSAlert alloc] init];
-	alert.messageText = @"ColabHive";
-	alert.informativeText = message ?: @"";
-	[alert addButtonWithTitle:@"确认"];
-	[alert addButtonWithTitle:@"取消"];
-	NSModalResponse resp = [alert runModal];
-	if (completionHandler != nil) {
-		completionHandler(resp == NSAlertFirstButtonReturn);
-	}
-}
-
-- (void)webView:(WKWebView *)webView
-runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters
-initiatedByFrame:(WKFrameInfo *)frame
-completionHandler:(void (^)(NSArray<NSURL *> * _Nullable URLs))completionHandler {
-	(void)webView;
-	(void)frame;
-	NSOpenPanel *panel = [NSOpenPanel openPanel];
-	panel.canChooseFiles = YES;
-	panel.canChooseDirectories = parameters.allowsDirectories;
-	panel.allowsMultipleSelection = parameters.allowsMultipleSelection;
-	NSModalResponse resp = [panel runModal];
-	if (completionHandler != nil) {
-		completionHandler(resp == NSModalResponseOK ? panel.URLs : nil);
-	}
-}
-
 @end
 
 @implementation ColabHiveScriptBridge
@@ -158,56 +58,6 @@ completionHandler:(void (^)(NSArray<NSURL *> * _Nullable URLs))completionHandler
 	(void)userContentController;
 	[self.owner handleScriptMessage:message fromTray:self.isTray];
 }
-// WKUIDelegate — support JS alert(), confirm(), and <input type="file"> pickers inside WKWebView
-- (void)webView:(WKWebView *)webView
-runJavaScriptAlertPanelWithMessage:(NSString *)message
-initiatedByFrame:(WKFrameInfo *)frame
-completionHandler:(void (^)(void))completionHandler {
-	(void)webView;
-	(void)frame;
-	NSAlert *alert = [[NSAlert alloc] init];
-	alert.messageText = @"ColabHive";
-	alert.informativeText = message ?: @"";
-	[alert addButtonWithTitle:@"好"];
-	[alert runModal];
-	if (completionHandler != nil) {
-		completionHandler();
-	}
-}
-
-- (void)webView:(WKWebView *)webView
-runJavaScriptConfirmPanelWithMessage:(NSString *)message
-initiatedByFrame:(WKFrameInfo *)frame
-completionHandler:(void (^)(BOOL result))completionHandler {
-	(void)webView;
-	(void)frame;
-	NSAlert *alert = [[NSAlert alloc] init];
-	alert.messageText = @"ColabHive";
-	alert.informativeText = message ?: @"";
-	[alert addButtonWithTitle:@"确认"];
-	[alert addButtonWithTitle:@"取消"];
-	NSModalResponse resp = [alert runModal];
-	if (completionHandler != nil) {
-		completionHandler(resp == NSAlertFirstButtonReturn);
-	}
-}
-
-- (void)webView:(WKWebView *)webView
-runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters
-initiatedByFrame:(WKFrameInfo *)frame
-completionHandler:(void (^)(NSArray<NSURL *> * _Nullable URLs))completionHandler {
-	(void)webView;
-	(void)frame;
-	NSOpenPanel *panel = [NSOpenPanel openPanel];
-	panel.canChooseFiles = YES;
-	panel.canChooseDirectories = parameters.allowsDirectories;
-	panel.allowsMultipleSelection = parameters.allowsMultipleSelection;
-	NSModalResponse resp = [panel runModal];
-	if (completionHandler != nil) {
-		completionHandler(resp == NSModalResponseOK ? panel.URLs : nil);
-	}
-}
-
 @end
 
 static ColabHiveCocoaController *gColabHiveController = nil;
