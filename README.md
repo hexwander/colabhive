@@ -53,9 +53,10 @@ Google Colab offers unmatched cloud GPU horsepower (`96GB Blackwell G4`, `A100 8
 - **Smart multi-account operations**: Drag-and-drop priority ordering, per-account SOCKS5/HTTP proxy pinning with self-healing failover, direct GPU-slot selection on multi-GPU SSH servers, and AES-256-GCM encrypted `.chvault` backup & migration.
 - **Parallel sharding at zero extra cost**: Split an evaluation or sweep across 4 GPUs from a single local command — 4 GPUs for 1 hour costs the exact same Compute Units as 1 GPU for 4 hours, **4× faster**.
 
-### 2. Real-Browser GPU Grabbing, Polite Queuing & `0ms` Warm-Pool Handoff
-- **Multi-Account Browser Bridge**: Acquire scarce `G4`, `H100`, and `A100` GPUs directly through real signed-in Google Colab pages using the built-in multi-account Chrome/Edge MV3 extension (1-click export right inside ColabHive) or isolated multi-instance desktop browser profiles. **Google cookies never leave your browser**; OAuth remains an automatic fallback.
-- **Anti-Ban Background Grab Queue (`0 CU` while waiting)**: Browser-first scheduling, occupancy awareness (skips accounts already holding a flagship GPU), automatic A100 80GB High-RAM / 40GB Standard dual-pool alternation, strict flagship GPU locking, and `≥80GB` large-VRAM protection with 1-click `G4/H100 → A100` fallback unlock — persisted across restarts.
+### 2. Official VS Code v2 Async Channel, Multi-Account Browser Bridge & `0ms` Warm-Pool Handoff
+- **Official VS Code v2 Async Protocol (`colaboratory.googleapis.com/v1beta/runtimes`)**: Prioritizes Google's official async runtime API with up to **200s server-side allocation waits**, bypassing the legacy `/tun/m/assign` ~30s `503` cutoff for dramatically higher `G4 / A100` hit rates. Automatically initializes 1:1 free GCP quota projects (zero billing, no credit card, CU still billed to each Colab account), and lets any 1 ToS-accepted host (even a paused free Gmail) unlock OAuth-only accounts in 1:1 isolation without browser login.
+- **Multi-Account Browser Bridge**: Optional real-browser grab channel using the built-in multi-account Chrome/Edge MV3 extension (1-click export right inside ColabHive) or isolated multi-instance desktop browser profiles. **Google cookies never leave your browser**.
+- **Anti-Ban Background Grab Queue (`0 CU` while waiting)**: Occupancy awareness (skips accounts already holding a flagship GPU), automatic A100 80GB High-RAM / 40GB Standard dual-pool alternation, **strict GPU locking with automatic release & retry on silent Google downgrades**, `≥80GB` large-VRAM protection (with 1-click `G4/H100 → A100` fallback unlock), and background orphan-VM reconciliation on canceled or timed-out allocations — persisted across restarts.
 - **Keep Hard-Won GPUs Alive**: Flagship GPUs enter a **20-minute warm pool** after finishing (extendable manually up to 6 hours) with silent kernel keepalive. On release, ColabHive scrubs leftover VRAM and stray `nohup` processes and **hands the clean GPU to the next queued job in `0ms`**.
 
 ### 3. Multi-Agent MCP Gateway — Zero GPU Collisions Across IDEs
@@ -117,8 +118,8 @@ Sync 8 AI IDEs in one click, inspect real GPU compute/VRAM/lock owners on the li
 
 <br />
 
-### 2. Hybrid GPU Pool & Multi-Account Browser Bridge (`/pool`)
-Manage Google Colab (`AI Ultra / Pro+ / Pro / Free T4`) and lab SSH GPU hosts in one view — with drag-and-drop ordering, per-account proxy failover, encrypted `.chvault` migration, multi-GPU SSH slot picking, and **Browser Bridge** (1-click extension export + multi-account concurrent real-browser grabber with zero cookie upload).
+### 2. Hybrid GPU Pool, Official VS Code v2 Channel & Browser Bridge (`/pool`)
+Manage Google Colab (`AI Ultra / Pro+ / Pro / Free T4`) and lab SSH GPU hosts in one view — with drag-and-drop ordering, per-account proxy failover, encrypted `.chvault` migration, multi-GPU SSH slot picking, **Official VS Code v2 Protocol** (zero-click background activation + 1:1 free quota host delegation for OAuth-only accounts), and **Browser Bridge** (1-click extension export + multi-account real-browser grabber with zero cookie upload).
 
 <p align="center">
   <img src="./docs/assets/en/pool.png" width="100%" alt="Unified Colab and SSH GPU Pool" />
@@ -221,7 +222,7 @@ flowchart LR
     subgraph Local["Your Machine / Lab Gateway (Local-First · Single Binary)"]
         AGENTS["Parallel AI Agents (Claude Code · Codex · Antigravity · Cursor)"]
         APPS["Local Tools (Cherry Studio · ComfyUI Desktop · SillyTavern · Workbench)"]
-        GW["ColabHive Control Plane\nBrowser Bridge · Lock Sync · Grab Queue · 0ms Warm-Pool Handoff"]
+        GW["ColabHive Control Plane\nVS Code v2 Async · Browser Bridge · Lock Sync · 0ms Warm-Pool Handoff"]
     end
     subgraph Pool["Unified GPU Pool"]
         COLAB["Google Colab Accounts (96GB G4 · A100 80GB · H100 · L4 · T4)"]

@@ -53,9 +53,10 @@ Google Colab 坐拥性价比极高的顶级云端显卡（`96GB Blackwell G4`、
 - **精细化运维能力**：拖拽自定义优先级、每号独立绑定 SOCKS5/HTTP 代理并自动故障切换、多卡 SSH 服务器精确选槽位，支持 AES-256-GCM 加密 `.chvault` 一键备份迁移。
 - **多卡并行分片提速**：本地一行命令即可把实验拆到 4 张卡并行跑——4 张卡跑 1 小时与 1 张卡跑 4 小时花费完全相同的额度，**4 倍速出结果**。
 
-### 2. 多账号真实浏览器抢卡、零消耗排队与 `0ms` 热池交接
-- **多账号 Browser Bridge 通道**：针对稀缺的 `G4 / H100 / A100`，优先走真实登录的 Google Colab 页面通道抢卡——桌面端内置多账号 Chrome/Edge 扩展（应用内一键导出，无需另行下载），也支持一键拉起多账号隔离的本地浏览器实例。**Google Cookie 全程留在你自己的浏览器内，绝不上传**，未连浏览器时自动回退 OAuth 通道。
-- **后台防封排队（排队 `0 CU` 消耗）**：浏览器通道优先调度、自动跳过已持有高配卡的账号、缺卡时在 A100 80GB 大内存与 40GB 标准池间自动交替探测、默认严格锁住旗舰卡型并开启 `≥80GB` 大显存保护（支持一键解锁 `G4/H100 → A100` 互降级），队列持久化不因重启丢失。
+### 2. 官方 VS Code v2 异步抢卡、Browser Bridge 与 `0ms` 热池交接
+- **官方 VS Code v2 异步抢卡通道（推荐优先）**：接入 Google 官方 `colaboratory.googleapis.com/v1beta/runtimes` 异步建卡协议，支持最长 **200 秒服务端异步等卡**，绕开旧 `/tun/m/assign` 接口约 30 秒必报 `503` 的限制，大幅提升 `G4 / A100` 抢卡成功率。后台自动完成 1 对 1 免费 GCP 配额项目开通（零费用、免绑卡，算力仍完全走各 Colab 账号余额），纯 OAuth 授权号也可借任意 1 个免费 Gmail 宿主免登录 1 对 1 解锁。
+- **多账号 Browser Bridge 通道**：同时支持真实登录的 Google Colab 页面通道——桌面端内置多账号 Chrome/Edge 扩展（应用内一键导出，无需另行下载），也可拉起多账号隔离的本地浏览器实例。**Google Cookie 全程留在你自己的浏览器内，绝不上传**。
+- **后台防封排队（排队 `0 CU` 消耗）**：自动跳过已持有高配卡的账号、缺卡时在 A100 80GB 大内存与 40GB 标准池间自动交替探测；支持**严格锁卡防静默降级**（Google 偷偷降级成其他卡型时自动退卡重抢）、`≥80GB` 大显存保护（支持一键解锁 `G4/H100 → A100` 互降级），以及取消/超时边界孤儿卡后台自动回收，队列持久化不因重启丢失。
 - **好卡保活与 `0ms` 过户**：旗舰卡跑完默认进入 **20 分钟热池保护**（可随时手动续期至 6 小时），搭配静默内核保活防 Google 误回收；释放时自动清干净残留显存与后台 `nohup` 进程，**0 毫秒无缝交接给队列下一位任务**。
 
 ### 3. 多 AI Agent 协同网关（MCP）——并发跑实验互不踩脚
@@ -117,8 +118,8 @@ docker compose -f docker-compose.cloud.yml --env-file .env.cloud --profile caddy
 
 <br />
 
-### 2. 混合算力池 & 多账号 Browser Bridge（`/pool`）
-同屏管理 Google Colab（AI Ultra / Pro+ / Pro / 免费 T4）与实验室 SSH 显卡机：拖拽排序、独立代理自动容灾、加密 `.chvault` 迁移、SSH 多卡槽位直选，并内置 **Browser Bridge**（一键导出多账号扩展或拉起独立浏览器实例，零 Cookie 上传，抢高配卡更稳更快）。
+### 2. 混合算力池、官方 VS Code v2 通道 & Browser Bridge（`/pool`）
+同屏管理 Google Colab（AI Ultra / Pro+ / Pro / 免费 T4）与实验室 SSH 显卡机：拖拽排序、独立代理自动容灾、加密 `.chvault` 迁移、SSH 多卡槽位直选，并内置 **VS Code v2 官方新协议面板**（零点击后台自动识别开通 + 免费宿主 1 对 1 免登录解锁纯 OAuth 账号）与 **Browser Bridge**（一键导出多账号扩展或拉起独立浏览器实例，零 Cookie 上传）。
 
 <p align="center">
   <img src="./docs/assets/zh/pool.png" width="100%" alt="混合算力池管理" />
@@ -221,7 +222,7 @@ flowchart LR
     subgraph Local["你的电脑 / 实验室网关（本机运行 · 单文件直启）"]
         AGENTS["多个 AI Agent（Claude Code / Codex / Antigravity / Cursor）"]
         APPS["本地客户端（Cherry Studio · ComfyUI Desktop · 酒馆 · 工作台）"]
-        GW["ColabHive 控制平面\nBrowser Bridge · 独占锁同步 · 后台抢卡 · 0ms 热池交接"]
+        GW["ColabHive 控制平面\nVS Code v2 异步抢卡 · Browser Bridge · 独占锁同步 · 0ms 热池交接"]
     end
     subgraph Pool["统一算力池"]
         COLAB["多账号 Google Colab（96G G4 · A100 80GB · H100 · L4 · T4）"]
