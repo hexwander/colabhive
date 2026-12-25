@@ -37,6 +37,12 @@ import type {
   ProxyImportResponse,
   ProxyProbeResult,
   ProxyTestAllResponse,
+  PublicAPIAutoInitStatus,
+  PublicAPIBatchInitRequest,
+  PublicAPIBatchInitResult,
+  PublicAPICheckResult,
+  PublicAPIInitResult,
+  PublicAPIShareResult,
   QuotaSummary,
   RemoteFileEntry,
   RouteBinding,
@@ -246,6 +252,29 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(req ?? {}),
     }),
+  checkAccountPublicAPI: (id: string): Promise<PublicAPICheckResult> =>
+    request<PublicAPICheckResult>(`/api/v1/accounts/${encodeURIComponent(id)}/public-api-check`),
+  initAccountPublicAPI: (id: string, projectId?: string): Promise<PublicAPIInitResult> =>
+    request<PublicAPIInitResult>(`/api/v1/accounts/${encodeURIComponent(id)}/init-public-api`, {
+      method: 'POST',
+      body: JSON.stringify(projectId ? { project_id: projectId.trim() } : {}),
+    }),
+  shareAccountPublicAPI: (
+    hostId: string,
+    targetAccountIds: string[],
+    mode: 'dedicated' | 'shared' = 'dedicated',
+  ): Promise<PublicAPIShareResult> =>
+    request<PublicAPIShareResult>(`/api/v1/accounts/${encodeURIComponent(hostId)}/share-public-api`, {
+      method: 'POST',
+      body: JSON.stringify({ target_account_ids: targetAccountIds, mode }),
+    }),
+  batchInitPublicAPI: (req: PublicAPIBatchInitRequest): Promise<PublicAPIBatchInitResult> =>
+    request<PublicAPIBatchInitResult>('/api/v1/accounts/public-api/batch-init', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    }),
+  getPublicAPIAutoStatus: (): Promise<PublicAPIAutoInitStatus> =>
+    request<PublicAPIAutoInitStatus>('/api/v1/accounts/public-api/status'),
 
   // v1.2 SSH GPU Machine Onboarding, Local ~/.ssh Discovery & Privacy Wipe
   discoverLocalSSH: (): Promise<LocalSSHDiscovery> =>

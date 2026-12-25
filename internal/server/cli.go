@@ -226,8 +226,20 @@ func RunDaemonCLI(
 func extractGlobalCLIFlags(args []string) (cliGlobalOpts, []string) {
 	var g cliGlobalOpts
 	var rest []string
+	subcmd := ""
+	runScriptSeen := false
+	passAll := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		if passAll || runScriptSeen {
+			rest = append(rest, a)
+			continue
+		}
+		if a == "--" {
+			passAll = true
+			rest = append(rest, a)
+			continue
+		}
 		nextVal := func() string {
 			if idx := strings.IndexByte(a, '='); idx >= 0 {
 				return a[idx+1:]
@@ -237,6 +249,17 @@ func extractGlobalCLIFlags(args []string) (cliGlobalOpts, []string) {
 				return args[i]
 			}
 			return ""
+		}
+		// Only consume legacy global `-c` / `--config` / `--auth` BEFORE a subcommand so
+		// `colab exec -c "print(1)"` and `colab run script.py --config a.yaml` are never swallowed.
+		if subcmd == "" {
+			switch {
+			case a == "--config" || strings.HasPrefix(a, "--config="),
+				a == "--auth" || strings.HasPrefix(a, "--auth="),
+				a == "-c" || a == "--client-oauth-config" || strings.HasPrefix(a, "--client-oauth-config="):
+				_ = nextVal()
+				continue
+			}
 		}
 		switch {
 		case a == "--server" || strings.HasPrefix(a, "--server="):
@@ -258,12 +281,24 @@ func extractGlobalCLIFlags(args []string) (cliGlobalOpts, []string) {
 			g.JSON = true
 		case a == "--logtostderr":
 			// Accepted for colab v0.8.0 flag compatibility
-		case a == "--config" || strings.HasPrefix(a, "--config="),
-			a == "--auth" || strings.HasPrefix(a, "--auth="),
-			a == "-c" || a == "--client-oauth-config" || strings.HasPrefix(a, "--client-oauth-config="):
-			_ = nextVal()
 		default:
 			rest = append(rest, a)
+			if subcmd == "" && !strings.HasPrefix(a, "-") {
+				subcmd = strings.ToLower(strings.TrimSpace(a))
+			} else if subcmd == "run" {
+				// Skip known `run` flags that take a separate value argument before recognizing scriptPath.
+				switch a {
+				case "-s", "--session", "--gpu", "--tpu", "--timeout", "--env":
+					if i+1 < len(args) {
+						i++
+						rest = append(rest, args[i])
+					}
+				default:
+					if !strings.HasPrefix(a, "-") {
+						runScriptSeen = true
+					}
+				}
+			}
 		}
 	}
 	return g, rest
@@ -444,6 +479,19 @@ func cliCmdExec(ctx context.Context, client *daemonHTTPClient, _ cliGlobalOpts, 
 			_ = os.WriteFile(outImgPath, imgBytes, 0o644)
 			_, _ = fmt.Fprintf(out, "[Image saved to: %s]\n", outImgPath)
 		}
+	}
+	if res.ExecutionError != nil {
+		if res.ExecutionError.Name == "SystemExit" && res.ExecutionError.ExitCode != nil {
+			return *res.ExecutionError.ExitCode
+		}
+		if len(res.ExecutionError.Traceback) > 0 {
+			for _, tb := range res.ExecutionError.Traceback {
+				_, _ = fmt.Fprintln(errOut, tb)
+			}
+		} else if res.ExecutionError.Name != "" || res.ExecutionError.Value != "" {
+			_, _ = fmt.Fprintf(errOut, "%s: %s\n", res.ExecutionError.Name, res.ExecutionError.Value)
+		}
+		return 1
 	}
 	return 0
 }

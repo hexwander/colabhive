@@ -727,6 +727,18 @@ export function LLMDeployPage({
     }
     if (!effectiveModelId) return;
 
+    const rawPriceCap = String(maxPriceUsdHr ?? '').trim();
+    const parsedCap = Number(rawPriceCap);
+    if (!isReuseMode && allowExternalFallback && rawPriceCap !== '' && (!Number.isFinite(parsedCap) || parsedCap <= 0)) {
+      setFeedback({
+        tone: 'coral',
+        text: zh
+          ? '每小时价格上限必须大于 0（或清空表示使用池默认上限）；已取消提交以防无限预算消费'
+          : 'Max hourly price cap must be a positive number (or leave empty for default); launch cancelled',
+      });
+      return;
+    }
+
     stopRequestedRef.current = false;
     setBusyAction('start');
     setDeployStartedAtMs(Date.now());
@@ -739,9 +751,9 @@ export function LLMDeployPage({
       const pickedProvider = selectedAccount ? getAccountProvider(selectedAccount) : undefined;
       const useManualIndices =
         pickedProvider === 'ssh' && sshSlotMode === 'manual' && selectedGpuIndices.length > 0;
-      const parsedCap = Number(maxPriceUsdHr);
       const effectiveCap =
         allowExternalFallback &&
+        rawPriceCap !== '' &&
         Number.isFinite(parsedCap) &&
         parsedCap > 0
           ? parsedCap

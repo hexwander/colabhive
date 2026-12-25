@@ -4,6 +4,21 @@ All notable changes to **ColabHive** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-25
+
+### Added
+- **Official VS Code v2 Public API Channel (`colaboratory.googleapis.com/v1beta/runtimes`, `internal/runtime/public_api_v2.go`)**:
+  - Full async runtime provisioning (`POST /v1beta/runtimes?requestId=...` + `GET /v1/operations/{id}:wait?timeout=200s`), bypassing `/tun/m/assign`'s ~30s GFE cutoff with 1:1 per-account free GCP Quota Project auto-provisioning (`x-goog-user-project`), 1:1 dedicated host delegation for OAuth-only accounts, zero-click background auto-init on startup & OAuth import, and Account Pool v2 management panel (`PublicAPIV2Panel`).
+  - Strict GPU locking & silent-downgrade auto-release + retry across v2 Public API, Browser Bridge, and legacy tunnel, plus dual-channel `ProxyURL` deduplication across `/v1beta/runtimes` and `/tun/m/assignments`, v2 keepalive & token refresh, and gentle 2-way staggered v2 grab sweeps.
+- **Anti-Abuse `outcome: 5` Circuit Breaker & Calibrated Safety Budgets (`engine.go`, `grab_queue.go`)**:
+  - Parses `outcome: 5` (`DENYLISTED`) and `p: true` (reCAPTCHA) even on HTTP 503 responses, quarantining denylisted accounts persistently in SQLite and pausing CAPTCHA-challenged accounts for 60m.
+  - Calibrated per-channel high-tier budgets & positive-jitter backoff (`v2: 30/h · 240/d, 45s→3m`; `legacy /tun/m/assign: 12/h · 60/d, 2m→12m`), 15m post-release cooldown, and boundary orphan-VM reconciliation.
+
+### Fixed & Hardened
+- **Runtime & v2 Lifecycle Reliability**: Fixed premature context cancellation before reading v2 HTTP response bodies and 60s `http.Client.Timeout` truncation of 200s `waitOperation`; added detached reconciler for canceled/timed-out v2 LROs so abandoned allocations never leak; strictly separated v2 `DELETE /v1beta/runtimes/{id}` vs legacy `/tun/m/unassign` teardown routing (including `pendingUnassign` sweeps); hardened orphan reclaim with `ProxyURL` dedup & DB-error fail-closed guard; stopped transient v2 token-refresh errors from marking live VMs `LOST`; prevented auto-init from mutating unrelated user GCP projects.
+- **Security & Isolation**: Enforced canonical MIME whitelisting + `Content-Security-Policy: sandbox` + `Content-Disposition: attachment` fallback on Plugin Asset Vault `/sdk/v1/assets/{id}/file`; isolated `/api/v1/browser-bridge/ws` handshake rate limiting from loopback control-plane auth limiter; stopped LLM gateway `/v1/messages` pass-through from forwarding control-plane `x-api-key` to remote hosts; hardened SSH `UploadBytes` with unique temp files + remote byte-count verification and removed unsafe `|| rm -rf` fallback from `WipeWorkspace`.
+- **Browser Bridge, Desktop, CLI, AppStore & Web UI**: Fixed `AppShell` React Hooks-after-early-return crash under auth gate/lock screen; persisted MV3 extension tab-account bindings in `chrome.storage.session`; aligned `browserhost` `agentStatus` camelCase JSON & fractional VRAM decoding (`79.6`/`95.6` GiB); added macOS `WKUIDelegate` (alert/confirm/file picker) & `NSTerminateLater` clean logout; added Windows GUI startup error dialog + log; fixed `colab exec` non-zero Python error exit codes and `colab exec -c` / `colab run script.py` flag forwarding; prevented oversized AppStore checkpoints from blocking idle GPU shutdown forever; restricted frontend mock fallbacks strictly to `isDemoSiteMode()`, fixed `PublicAPIV2Panel` polling/re-check/host promotion, preserved re-queue VRAM/lock flags, and narrowed CI workflow permissions to least privilege.
+
 ## [1.4.0] - 2026-12-21
 
 ### Added
@@ -104,6 +119,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Zero-Drive External Contributor Portal (`/contribute/:code`)**: Least-privilege `colaboratory`-only OAuth scope, WebSocket Drive-mount firewall, personal `min_reserve_cu` floor, and 1-click self-service revocation receipts.
 - **Native Windows Desktop & System Tray App (`colabhive-desktop.exe`)** + **macOS `ColabHive.app` Menu Bar** + **Drop-in `colab` CLI & Zero-Dependency Python SDK** + **Docker Cloud Server Stack**.
 
+[1.5.0]: https://github.com/hexwander/colabhive/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/hexwander/colabhive/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/hexwander/colabhive/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/hexwander/colabhive/compare/v1.1.0...v1.2.0

@@ -88,6 +88,7 @@ export function RemoteFileExplorer({
   const [loadingFiles, setLoadingFiles] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [downloadingPath, setDownloadingPath] = useState<string | null>(null);
+  const [pendingDeletePath, setPendingDeletePath] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [statusBanner, setStatusBanner] = useState<{
     kind: 'ok' | 'err';
@@ -100,12 +101,24 @@ export function RemoteFileExplorer({
   const [installResult, setInstallResult] = useState<KernelExecResult | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const loadSeqRef = useRef(0);
+  const activeSessionRef = useRef(sessionId);
+  activeSessionRef.current = sessionId;
 
-  // Reset directory & clear stale file list whenever the active session changes (P2-14).
+  // Auto-disarm 2-step delete confirmation after 4s so stray clicks never delete files unexpectedly.
   useEffect(() => {
+    if (!pendingDeletePath) return;
+    const id = window.setTimeout(() => setPendingDeletePath(null), 4000);
+    return () => window.clearTimeout(id);
+  }, [pendingDeletePath]);
+
+  // Reset directory & invalidate in-flight directory fetches whenever the active session changes (P2-14).
+  useEffect(() => {
+    loadSeqRef.current += 1;
     setCurrentPath(defaultRootPath);
     setEntries(useDemoFiles ? DEMO_REMOTE_FILES : []);
     setStatusBanner(null);
+    setPendingDeletePath(null);
   }, [sessionId, defaultRootPath, useDemoFiles]);
 
   const loadDirectory = useCallback(
@@ -151,16 +164,22 @@ export function RemoteFileExplorer({
         return;
       }
 
+      const seq = ++loadSeqRef.current;
+      const reqSessionId = sessionId;
       setLoadingFiles(true);
       try {
-        const list = await api.listFiles(sessionId, targetPath);
+        const list = await api.listFiles(reqSessionId, targetPath);
+        if (seq !== loadSeqRef.current || activeSessionRef.current !== reqSessionId) return;
         setEntries(Array.isArray(list) ? list : []);
       } catch (err) {
+        if (seq !== loadSeqRef.current || activeSessionRef.current !== reqSessionId) return;
         setEntries([]);
         const msg = err instanceof Error ? err.message : String(err);
         setStatusBanner({ kind: 'err', message: msg });
       } finally {
-        setLoadingFiles(false);
+        if (seq === loadSeqRef.current && activeSessionRef.current === reqSessionId) {
+          setLoadingFiles(false);
+        }
       }
     },
     [sessionId, useDemoFiles],
@@ -262,15 +281,24 @@ export function RemoteFileExplorer({
   };
 
   const handleDeleteEntry = async (entry: RemoteFileEntry) => {
+    if (pendingDeletePath !== entry.path) {
+      setPendingDeletePath(entry.path);
+      return;
+    }
+    setPendingDeletePath(null);
+    const reqSessionId = sessionId;
     try {
-      if (!sessionId || isOfflineDemo) {
+      if (!reqSessionId || isOfflineDemo) {
         setEntries((prev) => prev.filter((item) => item.path !== entry.path));
       } else {
-        await api.deleteFile(sessionId, entry.path);
-        await loadDirectory(currentPath);
+        await api.deleteFile(reqSessionId, entry.path);
+        if (activeSessionRef.current === reqSessionId) {
+          await loadDirectory(currentPath);
+        }
       }
       onPushStreamText?.('colab', `[rm] Deleted remote path ${entry.path}`);
     } catch (err) {
+      if (activeSessionRef.current !== reqSessionId) return;
       const msg = err instanceof Error ? err.message : String(err);
       setStatusBanner({ kind: 'err', message: msg });
     }
@@ -518,14 +546,29 @@ export function RemoteFileExplorer({
                       </button>
                     )}
 
-                    <IconButton
-                      size="sm"
-                      label={isZh ? '删除云端文件' : 'Delete cloud file'}
-                      onClick={() => void handleDeleteEntry(entry)}
-                      className="hover:text-[var(--coral-text)]"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </IconButton>
+                    {pendingDeletePath === entry.path ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteEntry(entry)}
+                        className="ui-btn ui-btn-xs font-semibold"
+                        style={{
+                          backgroundColor: 'var(--coral-soft)',
+                          color: 'var(--coral-text)',
+                          borderColor: 'color-mix(in srgb, var(--coral) 35%, transparent)',
+                        }}
+                      >
+                        {isZh ? '确认删除？' : 'Confirm?'}
+                      </button>
+                    ) : (
+                      <IconButton
+                        size="sm"
+                        label={isZh ? '删除云端文件' : 'Delete cloud file'}
+                        onClick={() => void handleDeleteEntry(entry)}
+                        className="hover:text-[var(--coral-text)]"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </IconButton>
+                    )}
                   </div>
                 </div>
               );

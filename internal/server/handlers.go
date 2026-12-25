@@ -1423,6 +1423,195 @@ func (s *Server) runAccountKernelSmoke(
 	}, stdout
 }
 
+func (s *Server) handleCheckAccountPublicAPI(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "account id required")
+		return
+	}
+	var acc *models.Account
+	var err error
+	if s.pool != nil {
+		acc, err = s.pool.GetAccount(ctx, id)
+	} else if s.st != nil {
+		acc, err = s.st.GetAccount(ctx, id)
+	}
+	if err != nil || acc == nil {
+		writeJSONError(w, http.StatusNotFound, "account not found")
+		return
+	}
+	checker, ok := s.runtime.(interface {
+		CheckPublicAPIAccess(ctx context.Context, accountID string) (bool, int, string, string)
+	})
+	if !ok {
+		writeJSONError(w, http.StatusNotImplemented, "runtime engine does not support v2 public API check")
+		return
+	}
+	supported, httpStatus, detail, quotaProject := checker.CheckPublicAPIAccess(ctx, acc.ID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"account_id":           acc.ID,
+		"email":                acc.Email,
+		"quota_project":        quotaProject,
+		"public_api_supported": supported,
+		"http_status":          httpStatus,
+		"detail":               detail,
+		"endpoint":             models.ColabPublicAPIDomain + "/v1beta/runtimes",
+	})
+}
+
+func (s *Server) handleInitAccountPublicAPI(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "account id required")
+		return
+	}
+	var req struct {
+		ProjectID    string `json:"project_id"`
+		QuotaProject string `json:"quota_project"`
+	}
+	if r.Body != nil {
+		raw, rErr := io.ReadAll(io.LimitReader(r.Body, 16<<10))
+		if rErr != nil {
+			writeJSONError(w, http.StatusBadRequest, "failed to read request body: "+rErr.Error())
+			return
+		}
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			if err := json.Unmarshal(raw, &req); err != nil {
+				writeJSONError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+				return
+			}
+		}
+	}
+	projectID := strings.TrimSpace(req.ProjectID)
+	if projectID == "" {
+		projectID = strings.TrimSpace(req.QuotaProject)
+	}
+	initializer, ok := s.runtime.(interface {
+		InitPublicAPIForAccount(ctx context.Context, accountID string, existingProjectID string) (*runtime.PublicAPIInitResult, error)
+	})
+	if !ok {
+		writeJSONError(w, http.StatusNotImplemented, "runtime engine does not support v2 public API initialization")
+		return
+	}
+	res, err := initializer.InitPublicAPIForAccount(ctx, id, projectID)
+	if err != nil {
+		if res != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{
+				"error":  err.Error(),
+				"result": res,
+			})
+			return
+		}
+		status := http.StatusBadRequest
+		if strings.Contains(strings.ToLower(err.Error()), "not found") {
+			status = http.StatusNotFound
+		}
+		writeJSONError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleShareAccountPublicAPI(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	hostID := strings.TrimSpace(r.PathValue("id"))
+	if hostID == "" {
+		writeJSONError(w, http.StatusBadRequest, "host account id required")
+		return
+	}
+	var req struct {
+		TargetAccountIDs []string `json:"target_account_ids"`
+		Mode             string   `json:"mode"` // "dedicated" | "shared"
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return
+	}
+	sharer, ok := s.runtime.(interface {
+		SharePublicAPIQuotaProjectWithMode(ctx context.Context, hostAccountID string, targetAccountIDs []string, mode string) (*runtime.PublicAPIShareResult, error)
+	})
+	if !ok {
+		writeJSONError(w, http.StatusNotImplemented, "runtime engine does not support v2 public API project sharing")
+		return
+	}
+	res, err := sharer.SharePublicAPIQuotaProjectWithMode(ctx, hostID, req.TargetAccountIDs, req.Mode)
+	if err != nil {
+		if res != nil && res.NeedsTermsAcceptance {
+			writeJSON(w, http.StatusBadGateway, map[string]any{
+				"error":  err.Error(),
+				"result": res,
+			})
+			return
+		}
+		status := http.StatusBadGateway
+		low := strings.ToLower(err.Error())
+		if strings.Contains(low, "not found") {
+			status = http.StatusNotFound
+		} else if strings.Contains(low, "required") || strings.Contains(low, "invalid share mode") || strings.Contains(low, "no valid target") {
+			status = http.StatusBadRequest
+		}
+		writeJSONError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleBatchInitPublicAPI(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var req runtime.PublicAPIBatchInitRequest
+	if r.Body != nil {
+		raw, rErr := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+		if rErr != nil {
+			writeJSONError(w, http.StatusBadRequest, "failed to read request body: "+rErr.Error())
+			return
+		}
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			if err := json.Unmarshal(raw, &req); err != nil {
+				writeJSONError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+				return
+			}
+		}
+	}
+	batcher, ok := s.runtime.(interface {
+		BatchInitPublicAPI(ctx context.Context, req runtime.PublicAPIBatchInitRequest) (*runtime.PublicAPIBatchInitResult, error)
+	})
+	if !ok {
+		writeJSONError(w, http.StatusNotImplemented, "runtime engine does not support batch v2 public API initialization")
+		return
+	}
+	res, err := batcher.BatchInitPublicAPI(ctx, req)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleGetPublicAPIAutoStatus(w http.ResponseWriter, _ *http.Request) {
+	if provider, ok := s.runtime.(interface {
+		GetPublicAPIAutoInitStatus() runtime.PublicAPIAutoInitStatus
+	}); ok {
+		writeJSON(w, http.StatusOK, provider.GetPublicAPIAutoInitStatus())
+		return
+	}
+	writeJSON(w, http.StatusOK, runtime.PublicAPIAutoInitStatus{
+		TermsURL: "https://console.developers.google.com/terms/universal",
+	})
+}
+
+func (s *Server) triggerPublicAPIAutoInitAsync(trigger string, accountID string) {
+	if s == nil || s.runtime == nil {
+		return
+	}
+	if autoIniter, ok := s.runtime.(interface {
+		TriggerPublicAPIAutoInitAsync(trigger string, triggerAccountID string)
+	}); ok {
+		autoIniter.TriggerPublicAPIAutoInitAsync(trigger, accountID)
+	}
+}
+
 func (s *Server) handleVerifyAccount(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	id := r.PathValue("id")
@@ -2063,6 +2252,9 @@ func (s *Server) handleCompleteOAuth(w http.ResponseWriter, r *http.Request) {
 	if fresh, fErr := s.pool.GetAccount(r.Context(), acc.ID); fErr == nil && fresh != nil {
 		acc = fresh
 	}
+	// Automatically detect & activate VS Code v2 Public API in the background with ZERO user clicks
+	// (and if this account is a ToS-accepted host, automatically unlock any waiting OAuth accounts!).
+	s.triggerPublicAPIAutoInitAsync("oauth_onboard", acc.ID)
 	writeJSON(w, http.StatusOK, acc)
 }
 
@@ -2235,8 +2427,10 @@ func (s *Server) handleImportCredentials(w http.ResponseWriter, r *http.Request)
 		if fresh, fErr := s.pool.GetAccount(r.Context(), imported[0].ID); fErr == nil && fresh != nil {
 			imported[0] = fresh
 		}
+		s.triggerPublicAPIAutoInitAsync("credential_import", imported[0].ID)
 	} else if len(imported) > 0 {
 		s.triggerAsyncSessionSync()
+		s.triggerPublicAPIAutoInitAsync("credential_import", "")
 	}
 	writeJSON(w, http.StatusOK, imported)
 }

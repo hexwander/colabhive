@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -3233,6 +3234,18 @@ func (m *fallbackAwareMockRouter) GetPolicy(context.Context) (*models.RouterPoli
 
 func (m *fallbackAwareMockRouter) SelectAccountAndTier(ctx context.Context, req models.SessionAllocRequest) (*models.Account, models.AcceleratorType, error) {
 	accs, _ := m.st.ListAccounts(ctx)
+	sort.Slice(accs, func(i, j int) bool {
+		if accs[i] == nil || accs[j] == nil {
+			return accs[i] != nil
+		}
+		if accs[i].Priority != accs[j].Priority {
+			return accs[i].Priority > accs[j].Priority
+		}
+		if accs[i].PaidCUBalance != accs[j].PaidCUBalance {
+			return accs[i].PaidCUBalance > accs[j].PaidCUBalance
+		}
+		return accs[i].ID < accs[j].ID
+	})
 	tiers := []models.AcceleratorType{req.Accelerator}
 	if req.AutoFallback {
 		chain := m.pol.FallbackChain

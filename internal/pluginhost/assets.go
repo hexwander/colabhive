@@ -155,32 +155,26 @@ func newAssetID() string {
 	return "ast_" + hex.EncodeToString(b[:])
 }
 
-func detectKindAndExt(filename, mimeType string) (AssetKind, string, string) {
-	ext := strings.ToLower(strings.TrimSpace(filepath.Ext(filename)))
-	mt := strings.ToLower(strings.TrimSpace(strings.Split(mimeType, ";")[0]))
-	if ext == "" && mt != "" {
-		if exts, err := mime.ExtensionsByType(mt); err == nil && len(exts) > 0 {
-			ext = strings.ToLower(exts[0])
-		}
-	}
+func canonicalSafeMediaMIME(ext, rawMime string) (AssetKind, string, string) {
 	switch ext {
-	case ".mp4", ".webm", ".mov", ".mkv":
-		if mt == "" {
-			if ext == ".webm" {
-				mt = "video/webm"
-			} else {
-				mt = "video/mp4"
-			}
-		}
-		return AssetKindVideo, ext, mt
-	case ".wav", ".mp3", ".ogg", ".flac", ".m4a":
-		if mt == "" {
-			mt = mime.TypeByExtension(ext)
-			if mt == "" {
-				mt = "audio/wav"
-			}
-		}
-		return AssetKindAudio, ext, mt
+	case ".mp4":
+		return AssetKindVideo, ".mp4", "video/mp4"
+	case ".webm":
+		return AssetKindVideo, ".webm", "video/webm"
+	case ".mov":
+		return AssetKindVideo, ".mov", "video/quicktime"
+	case ".mkv":
+		return AssetKindVideo, ".mkv", "video/x-matroska"
+	case ".wav":
+		return AssetKindAudio, ".wav", "audio/wav"
+	case ".mp3":
+		return AssetKindAudio, ".mp3", "audio/mpeg"
+	case ".ogg":
+		return AssetKindAudio, ".ogg", "audio/ogg"
+	case ".flac":
+		return AssetKindAudio, ".flac", "audio/flac"
+	case ".m4a":
+		return AssetKindAudio, ".m4a", "audio/mp4"
 	case ".jpg", ".jpeg":
 		return AssetKindImage, ".jpg", "image/jpeg"
 	case ".webp":
@@ -190,14 +184,62 @@ func detectKindAndExt(filename, mimeType string) (AssetKind, string, string) {
 	case ".png":
 		return AssetKindImage, ".png", "image/png"
 	default:
-		if strings.HasPrefix(mt, "video/") {
-			return AssetKindVideo, ".mp4", mt
+		switch rawMime {
+		case "video/webm":
+			return AssetKindVideo, ".webm", "video/webm"
+		case "video/quicktime":
+			return AssetKindVideo, ".mov", "video/quicktime"
+		case "video/mp4":
+			return AssetKindVideo, ".mp4", "video/mp4"
+		case "audio/mpeg", "audio/mp3":
+			return AssetKindAudio, ".mp3", "audio/mpeg"
+		case "audio/ogg":
+			return AssetKindAudio, ".ogg", "audio/ogg"
+		case "audio/flac":
+			return AssetKindAudio, ".flac", "audio/flac"
+		case "audio/mp4", "audio/x-m4a":
+			return AssetKindAudio, ".m4a", "audio/mp4"
+		case "audio/wav", "audio/x-wav":
+			return AssetKindAudio, ".wav", "audio/wav"
+		case "image/jpeg":
+			return AssetKindImage, ".jpg", "image/jpeg"
+		case "image/webp":
+			return AssetKindImage, ".webp", "image/webp"
+		case "image/gif":
+			return AssetKindImage, ".gif", "image/gif"
+		default:
+			if strings.HasPrefix(rawMime, "video/") {
+				return AssetKindVideo, ".mp4", "video/mp4"
+			}
+			if strings.HasPrefix(rawMime, "audio/") {
+				return AssetKindAudio, ".wav", "audio/wav"
+			}
+			return AssetKindImage, ".png", "image/png"
 		}
-		if strings.HasPrefix(mt, "audio/") {
-			return AssetKindAudio, ".wav", mt
-		}
-		return AssetKindImage, ".png", "image/png"
 	}
+}
+
+func isSafeInlineAssetMIME(mt string) bool {
+	switch strings.ToLower(strings.TrimSpace(strings.Split(mt, ";")[0])) {
+	case "image/png", "image/jpeg", "image/webp", "image/gif",
+		"video/mp4", "video/webm", "video/quicktime", "video/x-matroska",
+		"audio/wav", "audio/x-wav", "audio/mpeg", "audio/ogg", "audio/flac", "audio/mp4":
+		return true
+	default:
+		return false
+	}
+}
+
+func detectKindAndExt(filename, mimeType string) (AssetKind, string, string) {
+	ext := strings.ToLower(strings.TrimSpace(filepath.Ext(filename)))
+	mt := strings.ToLower(strings.TrimSpace(strings.Split(mimeType, ";")[0]))
+	// Never derive an executable extension (.html, .svg, .js) from an untrusted caller MIME type.
+	if ext == "" && isSafeInlineAssetMIME(mt) {
+		if exts, err := mime.ExtensionsByType(mt); err == nil && len(exts) > 0 {
+			ext = strings.ToLower(exts[0])
+		}
+	}
+	return canonicalSafeMediaMIME(ext, mt)
 }
 
 // Save streams data into the local Asset Vault atomically and persists its metadata.
@@ -342,9 +384,15 @@ func (v *AssetVault) ServeFile(w http.ResponseWriter, r *http.Request, id string
 	}
 	defer f.Close()
 
-	w.Header().Set("Content-Type", asset.MimeType)
+	contentType := asset.MimeType
+	if !isSafeInlineAssetMIME(contentType) {
+		contentType = "application/octet-stream"
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(asset.Filename)))
+	}
+	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	http.ServeContent(w, r, asset.Filename, asset.CreatedAt, f)
 }
 

@@ -423,25 +423,27 @@ func (s *mockSSHServer) defaultExec(cmd string, stdin []byte) ([]byte, []byte, i
 		}
 	}
 
-	// WipeWorkspace / DeletePath: `...rm -rf -- 'path'` (with optional `--one-file-system` prefix)
-	if idx := strings.LastIndex(rest, "rm -rf -- "); idx != -1 {
-		target := path.Clean(unquotePOSIXSingle(strings.TrimSpace(rest[idx+len("rm -rf -- "):])))
-		s.mu.Lock()
-		delete(s.files, target)
-		delete(s.dirs, target)
-		prefix := target + "/"
-		for k := range s.files {
-			if strings.HasPrefix(k, prefix) {
-				delete(s.files, k)
+	// WipeWorkspace / DeletePath: `...rm -rf --one-file-system -- 'path'` or `...rm -rf -- 'path'`
+	for _, rmPrefix := range []string{"rm -rf --one-file-system -- ", "rm -rf -- "} {
+		if idx := strings.LastIndex(rest, rmPrefix); idx != -1 {
+			target := path.Clean(unquotePOSIXSingle(strings.TrimSpace(rest[idx+len(rmPrefix):])))
+			s.mu.Lock()
+			delete(s.files, target)
+			delete(s.dirs, target)
+			prefix := target + "/"
+			for k := range s.files {
+				if strings.HasPrefix(k, prefix) {
+					delete(s.files, k)
+				}
 			}
-		}
-		for k := range s.dirs {
-			if strings.HasPrefix(k, prefix) {
-				delete(s.dirs, k)
+			for k := range s.dirs {
+				if strings.HasPrefix(k, prefix) {
+					delete(s.dirs, k)
+				}
 			}
+			s.mu.Unlock()
+			return nil, nil, 0
 		}
-		s.mu.Unlock()
-		return nil, nil, 0
 	}
 
 	// ExecDetached

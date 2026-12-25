@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -1432,21 +1434,28 @@ func (c *Client) ExecDetached(ctx context.Context, cmd string, env map[string]st
 	return pid, nil
 }
 
-// UploadBytes streams data atomically to remotePath over SSH stdin (writing to a sibling temp file
-// and moving into place with `mv -f` so mid-transfer disconnects never truncate existing checkpoints).
+// UploadBytes streams data atomically to remotePath over SSH stdin (writing to a unique sibling
+// temp file, verifying the exact remote byte count, and moving into place with `mv -f` so
+// mid-transfer disconnects or concurrent uploads never truncate existing checkpoints).
 func (c *Client) UploadBytes(ctx context.Context, remotePath string, data []byte) error {
 	if err := validateBasicRemotePath(remotePath); err != nil {
 		return err
 	}
+	var suffix [8]byte
+	_, _ = rand.Read(suffix[:])
 	dir := path.Dir(remotePath)
-	tmpPath := remotePath + ".ch_tmp"
+	tmpPath := fmt.Sprintf("%s.ch_tmp_%s", remotePath, hex.EncodeToString(suffix[:]))
 	qTmp := ShellQuote(tmpPath)
 	qDst := ShellQuote(remotePath)
+	writeVerifyMove := fmt.Sprintf(
+		"cat > %s && [ \"$(wc -c < %s | tr -d '[:space:]')\" = \"%d\" ] && mv -f -- %s %s || { ec=$?; rm -f -- %s; exit $ec; }",
+		qTmp, qTmp, len(data), qTmp, qDst, qTmp,
+	)
 	var cmd string
 	if dir != "" && dir != "." && dir != "/" {
-		cmd = fmt.Sprintf("mkdir -p -- %s && cat > %s && mv -f -- %s %s", ShellQuote(dir), qTmp, qTmp, qDst)
+		cmd = fmt.Sprintf("mkdir -p -- %s && (%s)", ShellQuote(dir), writeVerifyMove)
 	} else {
-		cmd = fmt.Sprintf("cat > %s && mv -f -- %s %s", qTmp, qTmp, qDst)
+		cmd = writeVerifyMove
 	}
 	_, err := c.runRawCommand(ctx, cmd, bytes.NewReader(data))
 	return err
@@ -1711,11 +1720,11 @@ func (c *Client) WipeWorkspace(ctx context.Context, workDir string) error {
 	}
 	cleanDir := path.Clean(workDir)
 	quoted := ShellQuote(cleanDir)
-	// Refuse symlink targets and avoid crossing filesystem boundaries (`--one-file-system`)
-	// so bind mounts or FUSE mounts inside a workspace cannot wipe external storage.
+	// Refuse symlink targets and strictly enforce `--one-file-system` (never fall back to
+	// unconstrained `rm -rf`) so bind mounts or FUSE mounts inside a workspace cannot wipe external storage.
 	cmd := fmt.Sprintf(
-		"if [ -L %s ]; then echo 'refusing to wipe symlink' >&2; exit 1; fi; rm -rf --one-file-system -- %s 2>/dev/null || rm -rf -- %s",
-		quoted, quoted, quoted,
+		"if [ -L %s ]; then echo 'refusing to wipe symlink' >&2; exit 1; fi; rm -rf --one-file-system -- %s",
+		quoted, quoted,
 	)
 	_, err := c.runRawCommand(ctx, cmd, nil)
 	return err

@@ -186,14 +186,42 @@ func ResolveRuntimePaths(cfg Config, exePath string, cwd string, daemonInfo *ser
 		_ = os.MkdirAll(filepath.Dir(out.DBPath), 0o755)
 	}
 
-	// 2. Resolve WebDir (`index.html`)
+	// 2. Resolve WebDir (`index.html`).
+	// Only search explicit `--web-dir`, executable-adjacent / `.app` bundle paths, and cwd repo
+	// checkout — never stale `daemon.json` `~/.colabhive` parent roots, so newer single-file
+	// binaries with embedded SPA assets never accidentally load an outdated `web/dist` from disk.
 	if explicitWeb := strings.TrimSpace(cfg.WebDir); explicitWeb != "" {
 		out.WebDir = explicitWeb
 		if abs, err := filepath.Abs(explicitWeb); err == nil {
 			out.WebDir = abs
 		}
 	} else {
-		for _, r := range roots {
+		var webRoots []string
+		addWebRoot := func(dir string) {
+			if strings.TrimSpace(dir) == "" {
+				return
+			}
+			cleaned := filepath.Clean(dir)
+			if abs, err := filepath.Abs(cleaned); err == nil {
+				cleaned = abs
+			}
+			for _, existing := range webRoots {
+				if strings.EqualFold(existing, cleaned) {
+					return
+				}
+			}
+			webRoots = append(webRoots, cleaned)
+		}
+		if exePath != "" {
+			exeDir := filepath.Dir(exePath)
+			addWebRoot(exeDir)
+			addWebRoot(filepath.Join(exeDir, ".."))
+			addWebRoot(filepath.Join(exeDir, "..", ".."))
+		}
+		if cwd != "" {
+			addWebRoot(cwd)
+		}
+		for _, r := range webRoots {
 			for _, sub := range []string{
 				filepath.Join(r, "web", "dist"),
 				filepath.Join(r, "Resources", "web", "dist"),
@@ -509,7 +537,7 @@ func EnsureControlPlane(ctx context.Context, cfg Config, bridge server.DesktopBr
 		cfg.Mode = "local"
 	}
 	if strings.TrimSpace(cfg.Version) == "" {
-		cfg.Version = "1.4.0"
+		cfg.Version = "1.5.0"
 	}
 	if cfg.KeepaliveSec <= 0 {
 		cfg.KeepaliveSec = 8

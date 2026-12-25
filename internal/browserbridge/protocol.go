@@ -284,6 +284,23 @@ type GrabResult struct {
 	Cancelled bool `json:"cancelled,omitempty"`
 }
 
+// UnmarshalJSON tolerates fractional VRAM numbers (e.g., 79.6 or 95.6 GiB) from Colab telemetry.
+func (r *GrabResult) UnmarshalJSON(data []byte) error {
+	type alias GrabResult
+	var wire struct {
+		alias
+		VRAMGB float64 `json:"vram_gb,omitempty"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*r = GrabResult(wire.alias)
+	if wire.VRAMGB > 0 {
+		r.VRAMGB = int(wire.VRAMGB + 0.5)
+	}
+	return nil
+}
+
 // CancelGrab asks the connector to stop a running job without deleting unrelated sessions.
 type CancelGrab struct {
 	Type  string `json:"type"`

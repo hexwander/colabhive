@@ -366,8 +366,8 @@ export function BrowserBridgePanel({
   const headerSubtitle = primaryConn
     ? `${displayEmail(primaryConn.account_email)}${connections.length > 1 ? ` +${connections.length - 1}` : ''} · ${connectorLabel(primaryConn.connector, zh)}`
     : zh
-      ? '真实浏览器抢卡通道 · 本机一键连接 · 无需配对码'
-      : 'Real-browser grab channel · local one-click · no pairing code';
+      ? '可选增强通道 · 仅在需要本机浏览器补充抢卡时连接（日常推荐优先使用上方 VS Code v2 新协议）'
+      : 'Optional companion channel · connect local browser when needed (VS Code v2 protocol above is recommended by default)';
 
   return (
     <section

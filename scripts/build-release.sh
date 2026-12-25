@@ -22,7 +22,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
-VERSION="${COLABHIVE_VERSION:-1.4.0}"
+VERSION="${COLABHIVE_VERSION:-1.5.0}"
 OUT_DIR="bin"
 SKIP_WEB=0
 SKIP_DESKTOP=0
@@ -75,7 +75,7 @@ DESKTOP_LDFLAGS="-s -w -H=windowsgui -X main.version=${VERSION} -X main.commit=$
 CLEAN_PLIST_VER="${VERSION#v}"
 case "${CLEAN_PLIST_VER}" in
   [0-9]*) ;;
-  *) CLEAN_PLIST_VER="1.0.0" ;;
+  *) CLEAN_PLIST_VER="1.5.0" ;;
 esac
 
 assemble_macos_app_bundle() {

@@ -19,7 +19,7 @@ import (
 )
 
 var (
-	version   = "1.4.0"
+	version   = "1.5.0"
 	commit    = "dev"
 	buildDate = "unknown"
 )
@@ -36,49 +36,57 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	code := runDesktopMain(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	code, runErr := runDesktopMainWithErr(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	if runErr != nil && runErr != context.Canceled {
+		reportDesktopStartupError(runErr)
+	}
 	os.Exit(code)
 }
 
 func runDesktopMain(ctx context.Context, args []string, out io.Writer, errOut io.Writer) int {
+	code, _ := runDesktopMainWithErr(ctx, args, out, errOut)
+	return code
+}
+
+func runDesktopMainWithErr(ctx context.Context, args []string, out io.Writer, errOut io.Writer) (int, error) {
 	cfg, toolFlags, err := parseDesktopFlagsWithTools(args, errOut)
 	if err != nil {
 		if err == flag.ErrHelp {
-			return 0
+			return 0, nil
 		}
-		return 2
+		return 2, nil
 	}
 	if toolFlags.showVersion {
 		_, _ = fmt.Fprintf(out, "colabhive-desktop v%s (%s @ %s)\n", cfg.Version, cfg.Commit, cfg.BuildDate)
-		return 0
+		return 0, nil
 	}
 	if strings.TrimSpace(toolFlags.writeICNS) != "" {
 		if err := writeICNSFile(toolFlags.writeICNS); err != nil {
 			_, _ = fmt.Fprintf(errOut, "[colabhive-desktop] write-icns failed: %v\n", err)
-			return 1
+			return 1, nil
 		}
-		return 0
+		return 0, nil
 	}
 	if strings.TrimSpace(toolFlags.writePNG) != "" {
 		if err := writePNGFile(toolFlags.writePNG, toolFlags.iconSize); err != nil {
 			_, _ = fmt.Fprintf(errOut, "[colabhive-desktop] write-png failed: %v\n", err)
-			return 1
+			return 1, nil
 		}
-		return 0
+		return 0, nil
 	}
 	if strings.TrimSpace(toolFlags.writeWinSyso) != "" {
 		if err := desktop.WriteColabHiveWindowsSysoFiles(toolFlags.writeWinSyso); err != nil {
 			_, _ = fmt.Fprintf(errOut, "[colabhive-desktop] write-win-syso failed: %v\n", err)
-			return 1
+			return 1, nil
 		}
-		return 0
+		return 0, nil
 	}
 
 	if err := desktop.Run(ctx, cfg); err != nil && err != context.Canceled {
 		_, _ = fmt.Fprintf(errOut, "[colabhive-desktop] %v\n", err)
-		return 1
+		return 1, err
 	}
-	return 0
+	return 0, nil
 }
 
 func writeICNSFile(destPath string) error {

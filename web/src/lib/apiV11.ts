@@ -2129,6 +2129,7 @@ export const v11Api = {
     let reasoningLen = 0;
     let outputTokens = 0;
     let stopReason: string | undefined;
+    let sawTerminalEvent = false;
     let buf = '';
     let curEvent = '';
 
@@ -2160,8 +2161,16 @@ export const v11Api = {
             continue;
           }
           const evtType = (typeof parsed.type === 'string' ? parsed.type : curEvent) || '';
-          if (evtType === 'error') {
-            throw new APIError(extractApiErrorMessage(parsed, 'Protocol stream error'), 502, parsed);
+          if (evtType === 'error' || evtType === 'response.failed') {
+            const errSource =
+              evtType === 'response.failed' && parsed.response && typeof parsed.response === 'object'
+                ? (parsed.response as Record<string, unknown>)
+                : parsed;
+            throw new APIError(
+              extractApiErrorMessage(errSource, 'Protocol stream failed'),
+              502,
+              parsed,
+            );
           }
           if (protocol === 'responses') {
             if (evtType === 'response.reasoning_summary_text.delta' && typeof parsed.delta === 'string') {
@@ -2171,6 +2180,7 @@ export const v11Api = {
               fullContent += parsed.delta;
               emitDelta(parsed.delta);
             } else if (evtType === 'response.completed' || evtType === 'response.incomplete') {
+              sawTerminalEvent = true;
               const respObj = parsed.response as {
                 status?: string;
                 incomplete_details?: { reason?: string };
@@ -2198,6 +2208,8 @@ export const v11Api = {
               }
               const u = parsed.usage as { output_tokens?: number } | undefined;
               if (u?.output_tokens) outputTokens = u.output_tokens;
+            } else if (evtType === 'message_stop') {
+              sawTerminalEvent = true;
             }
           }
         }
@@ -2207,6 +2219,15 @@ export const v11Api = {
         void reader.cancel().catch(() => {});
       }
       reader.releaseLock();
+    }
+
+    if (!signal?.aborted && !sawTerminalEvent) {
+      if (!fullContent && reasoningLen === 0) {
+        throw new APIError('Protocol stream closed before receiving any output', 502);
+      }
+      if (!stopReason) {
+        stopReason = 'stream_interrupted';
+      }
     }
 
     const durationMs = Math.max(50, Math.round(performance.now() - startedAt));
@@ -2226,7 +2247,8 @@ export const v11Api = {
       truncated:
         stopReason === 'max_tokens' ||
         stopReason === 'max_output_tokens' ||
-        stopReason === 'length',
+        stopReason === 'length' ||
+        stopReason === 'stream_interrupted',
     };
   },
 

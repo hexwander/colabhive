@@ -19,6 +19,7 @@ import type {
   NotebookCell,
 } from '../../types';
 import { api, formatBytes } from '../../lib/api';
+import { isDemoSiteMode } from '../../lib/demoSiteAdapter';
 import { useI18n } from '../../i18n';
 import {
   ActionButton,
@@ -65,7 +66,11 @@ function stripAnsiCodes(raw: string): string {
   return raw.replace(/\x1b\[[0-9;]*m/g, '');
 }
 
-function resolveRichOutputImageSrc(out: KernelRichOutput, idx: number): string | null {
+function resolveRichOutputImageSrc(
+  out: KernelRichOutput,
+  idx: number,
+  allowDemoFallback: boolean,
+): string | null {
   if (out.inlineBase64) {
     if (out.inlineBase64.startsWith('data:')) return out.inlineBase64;
     const mime = out.mimeTypes?.find((m) => m.startsWith('image/')) || 'image/png';
@@ -74,7 +79,7 @@ function resolveRichOutputImageSrc(out: KernelRichOutput, idx: number): string |
   if (out.artifactUrl) {
     return out.artifactUrl;
   }
-  if (out.mimeTypes?.some((m) => m.startsWith('image/'))) {
+  if (allowDemoFallback && out.mimeTypes?.some((m) => m.startsWith('image/'))) {
     const variants: Array<'loss' | 'throughput' | 'vram'> = ['loss', 'throughput', 'vram'];
     return buildScientificPlotDataUri(
       variants[idx % variants.length],
@@ -394,7 +399,7 @@ export function CodeWaterfallPanel({
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 ui-stagger">
               {allRichOutputs.map((out, idx) => {
-                const imgSrc = resolveRichOutputImageSrc(out, idx);
+                const imgSrc = resolveRichOutputImageSrc(out, idx, Boolean(isOfflineDemo && isDemoSiteMode()));
                 const title =
                   out.title || out.filePath?.split('/').pop() || `figure_${out.index + 1}.png`;
                 return (
@@ -800,7 +805,11 @@ export function CodeWaterfallPanel({
                     {res.richOutputs && res.richOutputs.length > 0 && (
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-0.5">
                         {res.richOutputs.map((ro, rIdx) => {
-                          const src = resolveRichOutputImageSrc(ro, revIdx + rIdx);
+                          const src = resolveRichOutputImageSrc(
+                            ro,
+                            revIdx + rIdx,
+                            Boolean(isOfflineDemo && isDemoSiteMode()),
+                          );
                           if (!src) return null;
                           return (
                             <button

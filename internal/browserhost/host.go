@@ -40,7 +40,7 @@ func (cfg *Config) applyDefaults() {
 		cfg.InitialURL = defaultInitialColabURL
 	}
 	if strings.TrimSpace(cfg.Version) == "" {
-		cfg.Version = "1.4.0"
+		cfg.Version = "1.5.0"
 	}
 	if cfg.LoginTimeout <= 0 {
 		cfg.LoginTimeout = 15 * time.Minute

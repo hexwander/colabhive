@@ -1387,6 +1387,50 @@ export function AppShell({
       ? winControls.trafficLightInset || 76
       : 0;
 
+  // All hooks MUST run unconditionally before any early returns (`isPublicPortal` / `AdminAccessGateScreen`)
+  // to avoid React "Rendered fewer hooks than expected" crashes when auth gate or lock screen activates.
+  const [studioPinned, setStudioPinned] = useState<boolean>(() => isStudioPinnedToSidebar());
+
+  useEffect(() => {
+    const onPinChanged = () => setStudioPinned(isStudioPinnedToSidebar());
+    window.addEventListener(STUDIO_PIN_CHANGED_EVENT, onPinChanged);
+    window.addEventListener('storage', onPinChanged);
+    return () => {
+      window.removeEventListener(STUDIO_PIN_CHANGED_EVENT, onPinChanged);
+      window.removeEventListener('storage', onPinChanged);
+    };
+  }, []);
+
+  const hasRunningMediaSession = useMemo(
+    () =>
+      sessions.some((s) => {
+        if (!s || s.status === 'STOPPED' || s.status === 'LOST' || s.status === 'ERROR') return false;
+        const name = (s.name || '').trim().toLowerCase();
+        const holder = (s.lease_holder || '').trim().toLowerCase();
+        return (
+          name.startsWith('app-wangp-') ||
+          name.startsWith('app-media-') ||
+          holder === 'appstore:wangp' ||
+          holder.startsWith('appstore:wangp:') ||
+          holder.startsWith('appstore:media') ||
+          holder === 'appstore:comfyui' ||
+          holder.startsWith('appstore:comfyui:')
+        );
+      }),
+    [sessions],
+  );
+
+  // Count real live sessions in Workbench (excluding stopped/lost/error) so the sidebar
+  // "实验工作台 N 卡" badge always matches the actual sessions visible inside Workbench,
+  // instead of being inflated by disabled accounts' external unadopted browser runtimes.
+  const workbenchActiveGpuCount = useMemo(
+    () =>
+      sessions.filter(
+        (s) => s && s.status !== 'STOPPED' && s.status !== 'LOST' && s.status !== 'ERROR',
+      ).length,
+    [sessions],
+  );
+
   if (route.isPublicPortal) {
     return (
       <div className="min-h-dvh flex flex-col">
@@ -1594,37 +1638,6 @@ export function AppShell({
     openQuickStartGuide({ navigate: route.navigate });
   };
 
-  const [studioPinned, setStudioPinned] = useState<boolean>(() => isStudioPinnedToSidebar());
-
-  useEffect(() => {
-    const onPinChanged = () => setStudioPinned(isStudioPinnedToSidebar());
-    window.addEventListener(STUDIO_PIN_CHANGED_EVENT, onPinChanged);
-    window.addEventListener('storage', onPinChanged);
-    return () => {
-      window.removeEventListener(STUDIO_PIN_CHANGED_EVENT, onPinChanged);
-      window.removeEventListener('storage', onPinChanged);
-    };
-  }, []);
-
-  const hasRunningMediaSession = useMemo(
-    () =>
-      sessions.some((s) => {
-        if (!s || s.status === 'STOPPED' || s.status === 'LOST' || s.status === 'ERROR') return false;
-        const name = (s.name || '').trim().toLowerCase();
-        const holder = (s.lease_holder || '').trim().toLowerCase();
-        return (
-          name.startsWith('app-wangp-') ||
-          name.startsWith('app-media-') ||
-          holder === 'appstore:wangp' ||
-          holder.startsWith('appstore:wangp:') ||
-          holder.startsWith('appstore:media') ||
-          holder === 'appstore:comfyui' ||
-          holder.startsWith('appstore:comfyui:')
-        );
-      }),
-    [sessions],
-  );
-
   const showStudioInSidebar = hasRunningMediaSession || studioPinned || route.section === 'studio';
 
   // Calm 4-item primary workspace navigation (Studio dynamically surfaces when active, pinned, or open!)
@@ -1702,17 +1715,6 @@ export function AppShell({
       ),
     },
   ];
-
-  // Count real live sessions in Workbench (excluding stopped/lost/error) so the sidebar
-  // "实验工作台 N 卡" badge always matches the actual sessions visible inside Workbench,
-  // instead of being inflated by disabled accounts' external unadopted browser runtimes.
-  const workbenchActiveGpuCount = useMemo(
-    () =>
-      sessions.filter(
-        (s) => s && s.status !== 'STOPPED' && s.status !== 'LOST' && s.status !== 'ERROR',
-      ).length,
-    [sessions],
-  );
 
   // Collapsible Developer & Advanced Tools group (collapsed by default unless active)
   const devToolItems: FlatNavItem[] = [
@@ -2167,9 +2169,9 @@ export function AppShell({
                         style={{ backgroundColor: 'var(--emerald)' }}
                       />
                     )}
-                    {!devToolsOpen && summary.active_vms > 0 && (
+                    {!devToolsOpen && workbenchActiveGpuCount > 0 && (
                       <span className="ch-num px-1.5 py-0.2 rounded-full text-[10px] font-semibold bg-[var(--neutral-soft)] text-fg-secondary">
-                        {summary.active_vms} {zh ? '卡' : 'GPU'}
+                        {workbenchActiveGpuCount} {zh ? '卡' : 'GPU'}
                       </span>
                     )}
                   </span>

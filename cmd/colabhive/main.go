@@ -44,7 +44,7 @@ import (
 const maxStdioBridgeBytes = 64 << 20 // 64 MiB max JSON-RPC line / HTTP bridge response
 
 var (
-	version   = "1.4.0"
+	version   = "1.5.0"
 	commit    = "dev"
 	buildDate = "unknown"
 )
@@ -350,9 +350,10 @@ func runServe(ctx context.Context, args []string, errOut io.Writer) int {
 	}
 	defer cleanup()
 
-	// Persist `~/.colabhive/daemon.json` in local mode so `colabhive mcp` (`stdio`), CLI, and Desktop Tray
-	// always discover the exact live loopback port and production SQLite path.
-	if opts.Mode != "cloud" {
+	// Persist `~/.colabhive/daemon.json` in non-demo local mode so `colabhive mcp` (`stdio`),
+	// CLI, and Desktop Tray always discover the exact live loopback port and production SQLite path
+	// without `--demo` hijacking an active production daemon discovery file.
+	if opts.Mode != "cloud" && !opts.Demo {
 		loopbackHost := opts.Host
 		if loopbackHost == "" || loopbackHost == "0.0.0.0" || loopbackHost == "::" {
 			loopbackHost = "127.0.0.1"

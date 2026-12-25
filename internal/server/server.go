@@ -548,8 +548,9 @@ type Server struct {
 	startedAt       time.Time
 	chunks          uploadChunkBuffer
 	mux             *http.ServeMux
-	portalLimiter   *slidingWindowLimiter
-	authFailLimiter *slidingWindowLimiter
+	portalLimiter       *slidingWindowLimiter
+	authFailLimiter     *slidingWindowLimiter
+	bridgeWSFailLimiter *slidingWindowLimiter
 
 	artifactSignKey []byte
 
@@ -631,7 +632,7 @@ func New(
 	cfg Config,
 ) *Server {
 	if cfg.Version == "" {
-		cfg.Version = "1.4.0"
+		cfg.Version = "1.5.0"
 	}
 	if cfg.KeepaliveIntervalSec <= 0 {
 		cfg.KeepaliveIntervalSec = 8
@@ -756,8 +757,9 @@ func New(
 		startedAt:       time.Now().UTC(),
 		chunks:          uploadChunkBuffer{entries: make(map[string]*uploadChunkEntry)},
 		mux:             http.NewServeMux(),
-		portalLimiter:   newSlidingWindowLimiter(time.Minute, cfg.PortalRateLimitPerMin),
-		authFailLimiter: newSlidingWindowLimiter(time.Minute, cfg.AuthFailLimitPerMin),
+		portalLimiter:       newSlidingWindowLimiter(time.Minute, cfg.PortalRateLimitPerMin),
+		authFailLimiter:     newSlidingWindowLimiter(time.Minute, cfg.AuthFailLimitPerMin),
+		bridgeWSFailLimiter: newSlidingWindowLimiter(time.Minute, cfg.AuthFailLimitPerMin),
 		artifactSignKey: artifactKey,
 		wsTickets:       make(map[string]wsTicketEntry),
 		expOwnerByID:    make(map[string]string),
@@ -829,6 +831,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/v1/accounts/{id}", s.handleDeleteAccount)
 	s.mux.HandleFunc("POST /api/v1/accounts/{id}/refresh", s.handleRefreshAccountQuota)
 	s.mux.HandleFunc("POST /api/v1/accounts/{id}/verify", s.handleVerifyAccount)
+	s.mux.HandleFunc("GET /api/v1/accounts/{id}/public-api-check", s.handleCheckAccountPublicAPI)
+	s.mux.HandleFunc("POST /api/v1/accounts/{id}/init-public-api", s.handleInitAccountPublicAPI)
+	s.mux.HandleFunc("POST /api/v1/accounts/{id}/share-public-api", s.handleShareAccountPublicAPI)
+	s.mux.HandleFunc("POST /api/v1/accounts/public-api/batch-init", s.handleBatchInitPublicAPI)
+	s.mux.HandleFunc("GET /api/v1/accounts/public-api/status", s.handleGetPublicAPIAutoStatus)
 
 	// 3. Owner OAuth2 PKCE Wizard
 	s.mux.HandleFunc("POST /api/v1/accounts/oauth/start", s.handleStartOAuth)
@@ -1744,31 +1751,46 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 		}
 
 		// Single-use short-lived Browser Bridge pairing code (`/api/v1/browser-bridge/ws?token=bbp_...`).
+		// Uses a dedicated rate limiter (`bridgeWSFailLimiter`) isolated from `authFailLimiter` so
+		// cross-origin webpage probes to the WS path can never lock out local UI/MCP/LLM loopback APIs.
 		if r.URL.Path == browserBridgeWSPath {
 			bridge := s.getBrowserBridge()
 			if bridge == nil {
 				writeJSONError(w, http.StatusServiceUnavailable, "browser bridge is not enabled")
 				return
 			}
+			if s.bridgeWSFailLimiter != nil && s.bridgeWSFailLimiter.isExceeded(ip) {
+				w.Header().Set("Retry-After", "60")
+				writeJSONError(w, http.StatusTooManyRequests, "too many failed browser bridge handshake attempts; temporarily locked out")
+				return
+			}
 			if !s.browserBridgeOriginAllowed(r) {
-				s.authFailLimiter.record(ip)
+				if s.bridgeWSFailLimiter != nil {
+					s.bridgeWSFailLimiter.record(ip)
+				}
 				writeJSONError(w, http.StatusForbidden, "forbidden: origin not allowed for browser bridge")
 				return
 			}
 			rawToken := strings.TrimSpace(r.URL.Query().Get("token"))
 			if rawToken == "" {
-				s.authFailLimiter.record(ip)
+				if s.bridgeWSFailLimiter != nil {
+					s.bridgeWSFailLimiter.record(ip)
+				}
 				writeJSONError(w, http.StatusUnauthorized, "unauthorized: missing browser bridge pairing token")
 				return
 			}
 			grant, ok, originMismatch := bridge.ConsumePairingTokenForOrigin(rawToken, strings.TrimSpace(r.Header.Get("Origin")))
 			if originMismatch {
-				s.authFailLimiter.record(ip)
+				if s.bridgeWSFailLimiter != nil {
+					s.bridgeWSFailLimiter.record(ip)
+				}
 				writeJSONError(w, http.StatusForbidden, "forbidden: browser bridge pairing token is bound to a different extension origin")
 				return
 			}
 			if !ok {
-				s.authFailLimiter.record(ip)
+				if s.bridgeWSFailLimiter != nil {
+					s.bridgeWSFailLimiter.record(ip)
+				}
 				writeJSONError(w, http.StatusUnauthorized, "unauthorized: invalid, expired, or already-used browser bridge pairing token")
 				return
 			}

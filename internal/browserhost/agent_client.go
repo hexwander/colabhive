@@ -46,13 +46,67 @@ type agentEvent struct {
 type agentStatus struct {
 	URL                 string `json:"url"`
 	Ready               bool   `json:"ready"`
-	LoggedIn            *bool  `json:"logged_in"`
+	LoggedIn            *bool  `json:"loggedIn"`
 	Email               string `json:"email"`
-	ConnectState        string `json:"connect_state"`
-	CurrentModel        string `json:"current_model"`
-	CurrentManagedID    string `json:"current_managed_id"`
-	ActiveHighTierCount int    `json:"active_high_tier_count"`
+	ConnectState        string `json:"connectState"`
+	CurrentModel        string `json:"currentModel"`
+	CurrentManagedID    string `json:"currentManagedId"`
+	ActiveHighTierCount int    `json:"activeHighTierCount"`
 	Version             string `json:"version"`
+}
+
+// UnmarshalJSON accepts both agent.js's camelCase fields (`loggedIn`, `connectState`, ...)
+// and legacy snake_case keys (`logged_in`, `connect_state`, ...).
+func (s *agentStatus) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		URL                      string `json:"url"`
+		Ready                    bool   `json:"ready"`
+		LoggedIn                 *bool  `json:"loggedIn"`
+		LoggedInSnake            *bool  `json:"logged_in"`
+		Email                    string `json:"email"`
+		ConnectState             string `json:"connectState"`
+		ConnectStateSnake        string `json:"connect_state"`
+		CurrentModel             string `json:"currentModel"`
+		CurrentModelSnake        string `json:"current_model"`
+		CurrentManagedID         string `json:"currentManagedId"`
+		CurrentManagedIDSnake    string `json:"current_managed_id"`
+		ActiveHighTierCount      *int   `json:"activeHighTierCount"`
+		ActiveHighTierCountSnake *int   `json:"active_high_tier_count"`
+		Version                  string `json:"version"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	s.URL = raw.URL
+	s.Ready = raw.Ready
+	if raw.LoggedIn != nil {
+		s.LoggedIn = raw.LoggedIn
+	} else {
+		s.LoggedIn = raw.LoggedInSnake
+	}
+	s.Email = raw.Email
+	if raw.ConnectState != "" {
+		s.ConnectState = raw.ConnectState
+	} else {
+		s.ConnectState = raw.ConnectStateSnake
+	}
+	if raw.CurrentModel != "" {
+		s.CurrentModel = raw.CurrentModel
+	} else {
+		s.CurrentModel = raw.CurrentModelSnake
+	}
+	if raw.CurrentManagedID != "" {
+		s.CurrentManagedID = raw.CurrentManagedID
+	} else {
+		s.CurrentManagedID = raw.CurrentManagedIDSnake
+	}
+	if raw.ActiveHighTierCount != nil {
+		s.ActiveHighTierCount = *raw.ActiveHighTierCount
+	} else if raw.ActiveHighTierCountSnake != nil {
+		s.ActiveHighTierCount = *raw.ActiveHighTierCountSnake
+	}
+	s.Version = raw.Version
+	return nil
 }
 
 type agentGrabResult struct {
@@ -66,6 +120,23 @@ type agentGrabResult struct {
 	ErrorCode     string                          `json:"error_code"`
 	ErrorMessage  string                          `json:"error_message"`
 	RetryAfterSec int                             `json:"retry_after_sec"`
+}
+
+// UnmarshalJSON accepts fractional VRAM values (e.g. 79.6 / 95.6 GiB) from Colab telemetry.
+func (r *agentGrabResult) UnmarshalJSON(data []byte) error {
+	type alias agentGrabResult
+	var wire struct {
+		alias
+		VRAMGB float64 `json:"vram_gb"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*r = agentGrabResult(wire.alias)
+	if wire.VRAMGB > 0 {
+		r.VRAMGB = int(wire.VRAMGB + 0.5)
+	}
+	return nil
 }
 
 type agentClient interface {

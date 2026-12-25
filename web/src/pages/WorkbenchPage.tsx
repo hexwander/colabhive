@@ -1469,10 +1469,11 @@ export function WorkbenchPage({
           // AGY-04: Bump grabSeqRef on cancel mutation so any older in-flight 3s poll cannot resurrect the ticket
           grabSeqRef.current += 1;
           prevActiveGrabIdsRef.current.delete(ticketId);
+          const returnedTicket = res?.ticket;
           setGrabTickets((prev) =>
             prev.map((item) =>
               item.id === ticketId
-                ? (res?.ticket ?? {
+                ? (returnedTicket ?? {
                     ...item,
                     status: 'CANCELLED',
                     status_message: 'Cancelled by caller (0 CU burned)',
@@ -1482,6 +1483,16 @@ export function WorkbenchPage({
                 : item,
             ),
           );
+          if (returnedTicket?.status === 'READY') {
+            handleReadyGrabTickets([returnedTicket]);
+            setToastBanner({
+              tone: 'amber',
+              text: isZh
+                ? '取消前已成功分配到 GPU 并上线运行；如不再需要，请在左侧列表手动释放显卡'
+                : 'GPU was already allocated right before cancel and is now running — release it manually if no longer needed',
+            });
+            return;
+          }
         }
         setToastBanner({
           tone: 'emerald',
@@ -1703,6 +1714,8 @@ export function WorkbenchPage({
           name: tk.name,
           max_wait_min: tk.max_wait_min,
           hold_warm_min: tk.hold_warm_min,
+          high_mem: tk.high_mem,
+          min_vram_gb: tk.min_vram_gb,
           strict_gpu: tk.strict_gpu,
           auto_fallback: tk.auto_fallback,
           provider: tk.provider,
@@ -1710,6 +1723,8 @@ export function WorkbenchPage({
           max_price_usd_hr: tk.max_price_usd_hr,
           strategy: tk.strategy,
           account_selector: tk.account_selector,
+          preferred_account: tk.preferred_account,
+          strict_account: tk.strict_account,
           priority: tk.priority,
           caller_group: tk.caller_group || 'workbench-ui',
           lease_holder: tk.shared_pool ? undefined : tk.lease_holder,

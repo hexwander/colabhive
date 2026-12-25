@@ -30,6 +30,10 @@ var (
 	// ErrCheckpointEmpty is returned in live mode when a remote checkpoint directory contains zero files.
 	ErrCheckpointEmpty = errors.New("checkpoint sync failed: remote directory contains no files")
 
+	// ErrCheckpointLimitExceeded is returned when a remote checkpoint exceeds safety bounds
+	// (nesting depth, file count, single-file size, or total snapshot size).
+	ErrCheckpointLimitExceeded = errors.New("checkpoint snapshot safety limit exceeded")
+
 	emailRedactPattern = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 )
 
@@ -1022,7 +1026,7 @@ func (m *Manager) downloadRemoteTree(
 
 			if strings.EqualFold(ent.Type, "directory") || strings.EqualFold(ent.Type, "dir") {
 				if cur.depth+1 > maxRemoteWalkDepth {
-					return 0, 0, fmt.Errorf("checkpoint directory %q exceeds maximum nesting depth (%d); aborting incomplete snapshot", entRemote, maxRemoteWalkDepth)
+					return 0, 0, fmt.Errorf("%w: checkpoint directory %q exceeds maximum nesting depth (%d); aborting incomplete snapshot", ErrCheckpointLimitExceeded, entRemote, maxRemoteWalkDepth)
 				}
 				queue = append(queue, dirItem{
 					remote: entRemote,
@@ -1033,14 +1037,14 @@ func (m *Manager) downloadRemoteTree(
 			}
 
 			if fileCount >= maxCheckpointFileCount {
-				return 0, 0, fmt.Errorf("checkpoint snapshot exceeds maximum file count (%d); aborting incomplete snapshot", maxCheckpointFileCount)
+				return 0, 0, fmt.Errorf("%w: checkpoint snapshot exceeds maximum file count (%d); aborting incomplete snapshot", ErrCheckpointLimitExceeded, maxCheckpointFileCount)
 			}
 
 			if ent.SizeBytes > maxCheckpointFileBytes {
-				return 0, 0, fmt.Errorf("remote file %q exceeds max checkpoint file size (%d bytes)", entRemote, maxCheckpointFileBytes)
+				return 0, 0, fmt.Errorf("%w: remote file %q exceeds max checkpoint file size (%d bytes)", ErrCheckpointLimitExceeded, entRemote, maxCheckpointFileBytes)
 			}
 			if ent.SizeBytes > 0 && totalBytes+ent.SizeBytes > maxCheckpointTotalBytes {
-				return 0, 0, fmt.Errorf("checkpoint snapshot exceeds total size cap (%d bytes)", maxCheckpointTotalBytes)
+				return 0, 0, fmt.Errorf("%w: checkpoint snapshot exceeds total size cap (%d bytes)", ErrCheckpointLimitExceeded, maxCheckpointTotalBytes)
 			}
 
 			data, dlErr := m.rt.DownloadFile(ctx, sessionID, entRemote)
@@ -1048,10 +1052,10 @@ func (m *Manager) downloadRemoteTree(
 				return 0, 0, fmt.Errorf("download remote file %q: %w", entRemote, dlErr)
 			}
 			if int64(len(data)) > maxCheckpointFileBytes {
-				return 0, 0, fmt.Errorf("downloaded file %q exceeds max checkpoint file size (%d bytes)", entRemote, maxCheckpointFileBytes)
+				return 0, 0, fmt.Errorf("%w: downloaded file %q exceeds max checkpoint file size (%d bytes)", ErrCheckpointLimitExceeded, entRemote, maxCheckpointFileBytes)
 			}
 			if totalBytes+int64(len(data)) > maxCheckpointTotalBytes {
-				return 0, 0, fmt.Errorf("checkpoint snapshot exceeds total size cap (%d bytes)", maxCheckpointTotalBytes)
+				return 0, 0, fmt.Errorf("%w: checkpoint snapshot exceeds total size cap (%d bytes)", ErrCheckpointLimitExceeded, maxCheckpointTotalBytes)
 			}
 
 			if wErr := writeBytesAtomicInRoot(snapRoot, entRelOS, data); wErr != nil {

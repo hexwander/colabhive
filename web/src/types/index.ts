@@ -374,6 +374,7 @@ export interface Account {
   gpu_equivalence?: Partial<Record<AcceleratorType, GPUHourEquivalence>>;
   public_api_supported: boolean;
   tunnel_api_supported: boolean;
+  quota_project?: string;
   is_contributor: boolean;
   invite_code?: string;
   guardrails: ContributorGuardrails;
@@ -504,6 +505,82 @@ export interface AccountPatch {
   provider_meta?: import('./v12').ProviderAccountMeta;
   provider_meta_patch?: import('./v12').ProviderMetaPatch;
   guardrails?: ContributorGuardrails;
+  quota_project?: string;
+}
+
+export interface PublicAPICheckResult {
+  account_id: string;
+  email: string;
+  quota_project?: string;
+  public_api_supported: boolean;
+  http_status: number;
+  detail: string;
+  endpoint: string;
+}
+
+export interface PublicAPIInitResult {
+  account_id: string;
+  email: string;
+  mode?: 'self' | 'host_dedicated' | 'host_shared' | 'manual' | 'already_ready' | string;
+  host_account_id?: string;
+  host_email?: string;
+  quota_project: string;
+  project_created?: boolean;
+  project_reused?: boolean;
+  api_enabled?: boolean;
+  public_api_supported: boolean;
+  needs_terms_acceptance?: boolean;
+  terms_url?: string;
+  http_status: number;
+  detail: string;
+  error?: string;
+  steps?: string[];
+  endpoint?: string;
+}
+
+export interface PublicAPIShareResult {
+  host_account_id: string;
+  host_email: string;
+  mode: 'dedicated' | 'shared' | string;
+  quota_project?: string;
+  iam_updated?: boolean;
+  added_members?: string[];
+  needs_terms_acceptance?: boolean;
+  terms_url?: string;
+  results: PublicAPIInitResult[];
+}
+
+export interface PublicAPIBatchInitRequest {
+  account_ids?: string[];
+  host_account_id?: string;
+  mode?: 'self_then_dedicated' | 'self_only' | 'dedicated' | 'shared';
+  custom_project_id?: string;
+  force_reinit?: boolean;
+}
+
+export interface PublicAPIBatchInitResult {
+  mode: string;
+  host_account_id?: string;
+  host_email?: string;
+  total: number;
+  already_ready: number;
+  newly_activated: number;
+  needs_terms_count: number;
+  failed_count: number;
+  needs_host_guidance: boolean;
+  terms_url: string;
+  results: PublicAPIInitResult[];
+}
+
+export interface PublicAPIAutoInitStatus {
+  running: boolean;
+  trigger?: string;
+  started_at?: string;
+  completed_at?: string;
+  needs_host_guidance: boolean;
+  terms_url: string;
+  last_error?: string;
+  last_result?: PublicAPIBatchInitResult;
 }
 
 // ============================================================================

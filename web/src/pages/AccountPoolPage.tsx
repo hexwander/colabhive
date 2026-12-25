@@ -125,6 +125,7 @@ import {
   type SemanticTone,
 } from '../components/ui/primitives';
 import { BrowserBridgePanel } from '../components/bridge/BrowserBridgePanel';
+import { PublicAPIV2Panel } from '../components/bridge/PublicAPIV2Panel';
 
 export interface AccountPoolPageProps {
   accounts: Account[];
@@ -312,31 +313,30 @@ function backendSummary(account: Account): string {
 function backendExplanation(account: Account, zh: boolean): string {
   if (account.public_api_supported && account.tunnel_api_supported) {
     return zh
-      ? '双通道就绪：官方接口与隧道通道都可用，会自动选更稳的一条'
-      : 'Dual channel ready: the official API and the tunnel both work; the steadier one is picked automatically';
-  }
-  if (account.tunnel_api_supported) {
-    return zh
-      ? '隧道通道就绪：通过 Colab 隧道运行代码'
-      : 'Tunnel channel ready: code runs through the Colab tunnel';
+      ? '已启用推荐的 VS Code v2 官方新协议（最长 200s 异步等卡、更稳更抗 503），同时保留隧道兜底'
+      : 'Recommended official VS Code v2 protocol active (200s async allocation) with tunnel fallback';
   }
   if (account.public_api_supported) {
     return zh
-      ? '官方接口通道就绪：通过 Colab 官方接口运行代码'
-      : 'Official API channel ready: code runs through the Colab API';
+      ? '已启用推荐的 VS Code v2 官方新协议（colaboratory.googleapis.com），支持最长 200s 异步等卡'
+      : 'Recommended official VS Code v2 protocol active (colaboratory.googleapis.com)';
+  }
+  if (account.tunnel_api_supported) {
+    return zh
+      ? '当前仍在使用旧隧道协议（/tun/m/assign，约 30s 易报 503 且 Google 将逐步下线），强烈建议在上方「VS Code v2 新协议通道」一键升级'
+      : 'Still on legacy /tun/m/assign tunnel (30s 503 cutoffs, being retired by Google) — strongly recommended to upgrade to v2 above';
   }
   return zh
     ? '还没有探测到可用通道，刷新余额后会自动重试'
     : 'No channel detected yet — refreshing the balance retries automatically';
 }
 
-/** Short channel status for pills (`双通道就绪` / `隧道通道就绪`). */
+/** Short channel status for pills (`v2 新协议就绪` / `旧隧道（建议升级）`). */
 function backendShortLabel(account: Account, zh: boolean): string {
-  if (account.public_api_supported && account.tunnel_api_supported) {
-    return zh ? '双通道就绪' : 'Dual channel ready';
+  if (account.public_api_supported) {
+    return zh ? 'v2 新协议就绪' : 'v2 protocol ready';
   }
-  if (account.tunnel_api_supported) return zh ? '隧道通道就绪' : 'Tunnel ready';
-  if (account.public_api_supported) return zh ? '官方接口就绪' : 'API ready';
+  if (account.tunnel_api_supported) return zh ? '旧隧道 · 建议升级 v2' : 'Legacy · upgrade to v2';
   return zh ? '等待探测' : 'Pending';
 }
 
@@ -573,6 +573,13 @@ export function AccountPoolPage({
   const scrollToBrowserBridge = useCallback(() => {
     window.dispatchEvent(new CustomEvent('colabhive:open-browser-bridge'));
     document.getElementById('browser-bridge-panel')?.scrollIntoView({
+      behavior: 'smooth',
+      block: 'start',
+    });
+  }, []);
+  const scrollToPublicAPIV2 = useCallback((accountId?: string) => {
+    window.dispatchEvent(new CustomEvent('colabhive:open-public-api-v2', { detail: { accountId } }));
+    document.getElementById('public-api-v2-panel')?.scrollIntoView({
       behavior: 'smooth',
       block: 'start',
     });
@@ -1008,7 +1015,14 @@ export function AccountPoolPage({
         }
       />
 
-      {/* Real-Browser Grab Channel (Browser Bridge) onboarding & status */}
+      {/* Official VS Code v2 New Protocol (`colaboratory.googleapis.com`) — Recommended Primary Channel */}
+      <PublicAPIV2Panel
+        accounts={accounts}
+        onAddColab={() => setOauthWizardOpen(true)}
+        onAccountsChanged={onAccountsChanged}
+      />
+
+      {/* Real-Browser Grab Channel (Browser Bridge) optional companion channel */}
       <BrowserBridgePanel
         accounts={accounts}
         isCloudMode={isCloudMode}
@@ -1595,6 +1609,40 @@ export function AccountPoolPage({
                                   : zh
                                     ? '浏览器通道离线'
                                     : 'Browser offline'}
+                              </StatusPill>
+                            </button>
+                          )}
+                          {prov === 'colab' && (acct.enabled || acct.public_api_supported) && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                scrollToPublicAPIV2(acct.id);
+                              }}
+                              className="inline-flex items-center rounded-full bg-transparent border-0 p-0 cursor-pointer"
+                              title={
+                                acct.public_api_supported
+                                  ? zh
+                                    ? `已启用推荐的 VS Code v2 新协议（配额项目：${acct.quota_project || '已绑定'}），抢卡自动优先使用`
+                                    : `Recommended VS Code v2 protocol active (${acct.quota_project || 'bound'})`
+                                  : zh
+                                    ? '当前仍走旧隧道协议（易 30s 503 且 Google 将逐步下线），强烈建议点击升级到官方 VS Code v2 新协议'
+                                    : 'Still on legacy tunnel — click to upgrade to the recommended VS Code v2 protocol'
+                              }
+                            >
+                              <StatusPill
+                                tone={acct.public_api_supported ? 'emerald' : 'amber'}
+                                size="xs"
+                                dot={acct.public_api_supported}
+                                icon={<Cloud />}
+                              >
+                                {acct.public_api_supported
+                                  ? zh
+                                    ? 'v2 新协议'
+                                    : 'v2 protocol'
+                                  : zh
+                                    ? '建议升级 v2'
+                                    : 'Upgrade to v2'}
                               </StatusPill>
                             </button>
                           )}
@@ -2377,6 +2425,8 @@ function AccountInspectorDrawer({
   const [customCycleEdited, setCustomCycleEdited] = useState<boolean>(
     Boolean(account.custom_cycle_cu),
   );
+  const [tierDirty, setTierDirty] = useState(false);
+  const [cycleDirty, setCycleDirty] = useState(false);
   const [quotaQuickSaved, setQuotaQuickSaved] = useState(false);
   const [quotaSaving, setQuotaSaving] = useState(false);
   const quotaSectionRef = useRef<HTMLDivElement | null>(null);
@@ -2496,6 +2546,7 @@ function AccountInspectorDrawer({
   const handleTierChange = (nextTier: SubscriptionTier) => {
     const prevDefault = defaultCycleCuForTier(subscriptionTier);
     setSubscriptionTier(nextTier);
+    setTierDirty(true);
     setQuotaQuickSaved(false);
     if (!customCycleEdited || referenceCycleCu === prevDefault) {
       setReferenceCycleCu(defaultCycleCuForTier(nextTier));
@@ -2512,13 +2563,15 @@ function AccountInspectorDrawer({
     try {
       const clampedMaxVms = Math.min(16, Math.max(1, Math.round(maxVms || defaultMaxVmsForTier(subscriptionTier))));
       await api.updateAccount(account.id, {
-        subscription_tier: subscriptionTier,
-        reference_cycle_cu: effectiveCycleCu,
+        ...(tierDirty ? { subscription_tier: subscriptionTier } : {}),
+        ...(cycleDirty || tierDirty ? { reference_cycle_cu: effectiveCycleCu } : {}),
         ...(maxVmsDirty
           ? { max_concurrent_vms: customMaxVmsEdited ? clampedMaxVms : 0 }
           : {}),
       });
       setQuotaQuickSaved(true);
+      setTierDirty(false);
+      setCycleDirty(false);
       setMaxVmsDirty(false);
       onQuickUpdated?.();
     } catch (err) {
@@ -2564,12 +2617,8 @@ function AccountInspectorDrawer({
         ...(maxVmsDirty
           ? { max_concurrent_vms: customMaxVmsEdited ? clampedMaxVms : 0 }
           : {}),
-        ...(isColab
-          ? {
-              subscription_tier: subscriptionTier,
-              reference_cycle_cu: effectiveCycleCu,
-            }
-          : {}),
+        ...(isColab && tierDirty ? { subscription_tier: subscriptionTier } : {}),
+        ...(isColab && cycleDirty ? { reference_cycle_cu: effectiveCycleCu } : {}),
         ...(isSSH
           ? {
               provider_meta_patch: {
@@ -3287,6 +3336,7 @@ function AccountInspectorDrawer({
                           onClick={() => {
                             setReferenceCycleCu(preset);
                             setCustomCycleEdited(true);
+                            setCycleDirty(true);
                             setQuotaQuickSaved(false);
                           }}
                           className={cn(
@@ -3316,6 +3366,7 @@ function AccountInspectorDrawer({
                           const next = Number(e.target.value);
                           setReferenceCycleCu(Number.isNaN(next) ? 0 : next);
                           setCustomCycleEdited(true);
+                          setCycleDirty(true);
                           setQuotaQuickSaved(false);
                         }}
                         placeholder={zh ? '输入本周期总额度 (如 2500)' : 'Enter cycle quota (e.g. 2500)'}
@@ -3447,9 +3498,11 @@ function AccountInspectorDrawer({
                 <span className="ch-num font-medium text-fg">{backendSummary(account)}</span>
                 <StatusPill
                   tone={
-                    account.public_api_supported || account.tunnel_api_supported
+                    account.public_api_supported
                       ? 'emerald'
-                      : 'neutral'
+                      : account.tunnel_api_supported
+                        ? 'amber'
+                        : 'neutral'
                   }
                   size="xs"
                   dot
@@ -3459,6 +3512,41 @@ function AccountInspectorDrawer({
               </span>
               <span className="mt-0.5 block text-[11.5px] leading-relaxed text-fg-muted">
                 {backendExplanation(account, zh)}
+              </span>
+            </dd>
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-x-4 gap-y-1 pt-3 border-t border-line-faint">
+            <dt className="shrink-0 text-fg-muted">
+              {zh ? 'GCP 配额项目 (v2 API)' : 'GCP Quota Project (v2 API)'}
+            </dt>
+            <dd className="min-w-0 sm:text-right">
+              <span className="inline-flex flex-wrap items-center gap-1.5 sm:justify-end">
+                <span className="ch-num font-medium text-fg break-all">
+                  {account.quota_project || (zh ? '未绑定' : 'Not configured')}
+                </span>
+                <StatusPill
+                  tone={account.public_api_supported ? 'emerald' : 'amber'}
+                  size="xs"
+                  dot={account.public_api_supported}
+                >
+                  {account.public_api_supported
+                    ? zh
+                      ? 'v1beta 已就绪'
+                      : 'v1beta ready'
+                    : zh
+                      ? '待开通'
+                      : 'Pending'}
+                </StatusPill>
+              </span>
+              <span className="mt-0.5 block text-[11.5px] leading-relaxed text-fg-muted">
+                {account.public_api_supported
+                  ? zh
+                    ? '已打通官方 VS Code v2 异步抢卡通道（x-goog-user-project），零费用且算力消耗仍走本账号 CU。'
+                    : 'Official VS Code v2 async runtime channel active via x-goog-user-project.'
+                  : zh
+                    ? '可在上方「VS Code v2 官方抢卡通道」面板一键自建独立项目，或由已同意 GCP 条款的免费宿主号 1 对 1 免登录解锁。'
+                    : 'Enable in the VS Code v2 Public API panel above (self-owned or 1:1 dedicated host project).'}
               </span>
             </dd>
           </div>

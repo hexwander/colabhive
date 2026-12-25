@@ -212,7 +212,7 @@ test("agent receives ping command and responds through host binding", async () =
   assert.ok(response, "expected ping response");
   assert.equal(response.ok, true);
   assert.equal(response.data.pong, true);
-  assert.equal(response.data.version, "1.1.0");
+  assert.equal(response.data.version, "1.1.1");
 });
 
 test("parseAssignmentRow extracts nested RuntimeProxyInfo in row[4] and parseTunAssignmentsPayload parses named JSON", () => {

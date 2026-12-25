@@ -792,7 +792,7 @@ class ColabHiveClient:
     def _build_headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         headers: dict[str, str] = {
             "Accept": "application/json",
-            "User-Agent": "colabhive-python-sdk/1.4.0",
+            "User-Agent": "colabhive-python-sdk/1.5.0",
             "X-ColabHive-Session-Id": self._client_session_key,
         }
         if self.api_key:

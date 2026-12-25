@@ -224,6 +224,10 @@ export default function App() {
     },
   );
 
+  const handleAccountsChanged = useCallback(() => {
+    void syncTelemetry(false);
+  }, [syncTelemetry]);
+
   const handleRefreshOneAccount = useCallback(async (accountId: string) => {
     try {
       const updated = await api.refreshAccountQuota(accountId);
@@ -458,7 +462,7 @@ export default function App() {
             <AccountPoolPage
               accounts={accounts}
               deploymentMode={health.deployment_mode}
-              onAccountsChanged={() => syncTelemetry(false)}
+              onAccountsChanged={handleAccountsChanged}
             />
           )}
 

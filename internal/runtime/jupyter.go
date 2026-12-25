@@ -199,7 +199,7 @@ func (e *Engine) prepareSessionProxyClient(
 
 	needsRefresh := tok == "" || (sess.ProxyTokenExpiresAt != nil && time.Until(*sess.ProxyTokenExpiresAt) <= 5*time.Minute)
 	if needsRefresh && sess.Endpoint != "" {
-		refreshedTok, refreshedURL, expAt, rErr := e.refreshEndpointToken(ctx, controlHTTPClient, accessTok, sess.Endpoint)
+		refreshedTok, refreshedURL, expAt, rErr := e.refreshEndpointToken(ctx, acc, controlHTTPClient, accessTok, sess.Endpoint)
 		if rErr == nil && refreshedTok != "" {
 			tok = refreshedTok
 			mem.mu.Lock()
@@ -245,7 +245,7 @@ func (e *Engine) forceRefreshSessionProxyToken(
 	if dErr != nil {
 		return "", nil, dErr
 	}
-	refreshedTok, refreshedURL, expAt, rErr := e.refreshEndpointToken(ctx, controlHTTPClient, accessTok, sess.Endpoint)
+	refreshedTok, refreshedURL, expAt, rErr := e.refreshEndpointToken(ctx, acc, controlHTTPClient, accessTok, sess.Endpoint)
 	if rErr != nil {
 		return "", nil, rErr
 	}
@@ -277,16 +277,41 @@ func (e *Engine) confirmEndpointGoneBestEffort(ctx context.Context, acc *models.
 	if dErr != nil {
 		return false
 	}
-	_, _, _, rErr := e.refreshEndpointToken(probeCtx, httpClient, accessTok, sess.Endpoint)
+	_, _, _, rErr := e.refreshEndpointToken(probeCtx, acc, httpClient, accessTok, sess.Endpoint)
 	return rErr != nil && strings.Contains(strings.ToLower(rErr.Error()), "no longer present")
 }
 
 func (e *Engine) refreshEndpointToken(
 	ctx context.Context,
+	acc *models.Account,
 	client *http.Client,
 	accessToken string,
 	endpoint string,
 ) (token string, proxyURL string, expiresAt time.Time, err error) {
+	isPublicEp := strings.HasPrefix(strings.TrimSpace(endpoint), "r-")
+	if acc != nil && (isPublicEp || acc.PublicAPISupported || effectiveQuotaProject(acc) != "") {
+		pubList, pErr := e.listRuntimesViaPublicAPI(ctx, acc, client, accessToken)
+		if pErr == nil {
+			for _, item := range pubList {
+				if item.Endpoint == endpoint && item.ProxyToken != "" {
+					ttl := item.TokenTTLSecs
+					if ttl <= 0 {
+						ttl = 3600
+					}
+					return item.ProxyToken, item.ProxyURL, time.Now().UTC().Add(time.Duration(ttl) * time.Second), nil
+				}
+			}
+			if isPublicEp {
+				return "", "", time.Time{}, fmt.Errorf("endpoint %s no longer present in /v1beta/runtimes", endpoint)
+			}
+		} else if isPublicEp {
+			// Never fall through to legacy `/tun/m/assignments` for a v2 `r-...` session when
+			// `/v1beta/runtimes` transiently failed (5xx/timeout): `/tun/m/assignments` uses
+			// `gpu-...` IDs, so falling through would falsely return "no longer present" and
+			// mark a live GPU VM as LOST!
+			return "", "", time.Time{}, pErr
+		}
+	}
 	u := fmt.Sprintf("%s/tun/m/assignments?authuser=0", e.opts.TunnelBaseURL)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
@@ -351,7 +376,7 @@ func (e *Engine) reconcileAllAssignmentsBestEffort(ctx context.Context) {
 		if dErr != nil {
 			continue
 		}
-		if _, _, _, rErr := e.refreshEndpointToken(ctx, httpClient, accessTok, s.Endpoint); rErr != nil &&
+		if _, _, _, rErr := e.refreshEndpointToken(ctx, acc, httpClient, accessTok, s.Endpoint); rErr != nil &&
 			strings.Contains(rErr.Error(), "no longer present") {
 			now := time.Now().UTC()
 			_, _ = e.mutateSessionState(ctx, s, false, func(cur *models.RuntimeSession) bool {

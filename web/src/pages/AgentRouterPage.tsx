@@ -24,6 +24,7 @@ import {
   type WSEvent,
 } from '../types';
 import { api, formatBytes, useColabHiveEvents } from '../lib/api';
+import { isDemoSiteMode } from '../lib/demoSiteAdapter';
 import { getPageCache, patchPageCache, setPageCache } from '../lib/pageCache';
 import { useSharedSecondTick } from '../lib/useSharedSecondTick';
 import { useI18n } from '../i18n';
@@ -135,6 +136,7 @@ export function AgentRouterPage({
 
   const [loading, setLoading] = useState(() => !initialCache);
   const [isOfflineDemo, setIsOfflineDemo] = useState(false);
+  const [routerError, setRouterError] = useState<string | null>(null);
   const [savingPolicy, setSavingPolicy] = useState(false);
   const [policySavedFlash, setPolicySavedFlash] = useState(false);
   const [unbindingKey, setUnbindingKey] = useState<string | null>(null);
@@ -191,6 +193,7 @@ export function AgentRouterPage({
       setBindingsSyncedAtMs(syncedNow);
       setTraces(safeTraces);
       setIsOfflineDemo(false);
+      setRouterError(null);
       setLoading(false);
 
       const prevCache = getPageCache('router');
@@ -217,11 +220,21 @@ export function AgentRouterPage({
       if (grabRes && Array.isArray(grabRes.tickets)) {
         setGrabTickets(grabRes.tickets);
       }
-    } catch {
-      activateDemoState();
+    } catch (err) {
+      if (isDemoSiteMode()) {
+        activateDemoState();
+      } else {
+        setRouterError(
+          err instanceof Error && err.message
+            ? err.message
+            : isZh
+              ? '无法加载路由与策略数据，请检查本地守护进程连接后重试'
+              : 'Failed to load router policy and bindings — check daemon connection',
+        );
+      }
       setLoading(false);
     }
-  }, [activateDemoState]);
+  }, [activateDemoState, isZh]);
 
   useEffect(() => {
     void loadRouterState();
@@ -308,7 +321,9 @@ export function AgentRouterPage({
   );
 
   const persistPolicy = async (next: RouterPolicy) => {
+    const prevPolicy = policy;
     setPolicy(next);
+    setRouterError(null);
     setSavingPolicy(true);
     try {
       if (!isOfflineDemo) {
@@ -335,8 +350,15 @@ export function AgentRouterPage({
           }),
         );
       }
-    } catch {
-      // Keep optimistic UI update if transient failure
+    } catch (err) {
+      setPolicy(prevPolicy);
+      setRouterError(
+        err instanceof Error && err.message
+          ? err.message
+          : isZh
+            ? '保存路由策略失败，已恢复为上次生效配置'
+            : 'Failed to save routing policy; reverted to previous state',
+      );
     } finally {
       setSavingPolicy(false);
     }
@@ -576,6 +598,26 @@ export function AgentRouterPage({
           </>
         }
       />
+
+      {routerError && (
+        <div
+          className="rounded-xl border px-3.5 py-2.5 text-[12.5px] flex items-center justify-between gap-3"
+          style={{
+            backgroundColor: 'var(--coral-soft)',
+            borderColor: 'color-mix(in srgb, var(--coral) 28%, transparent)',
+            color: 'var(--coral-text)',
+          }}
+        >
+          <span className="min-w-0 break-words">{routerError}</span>
+          <button
+            type="button"
+            onClick={() => setRouterError(null)}
+            className="shrink-0 text-[11.5px] font-medium underline cursor-pointer bg-transparent border-0 text-inherit"
+          >
+            {isZh ? '关闭' : 'Dismiss'}
+          </button>
+        </div>
+      )}
 
       {/* Layer 1 — live routing topology */}
       <RouterTopologyGraph

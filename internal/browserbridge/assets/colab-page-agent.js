@@ -12,7 +12,7 @@
   "use strict";
 
   const AGENT_KEY = "__colabhivePageAgentV1";
-  const VERSION = "1.1.0";
+  const VERSION = "1.1.1";
   const prevAgent = window[AGENT_KEY];
   if (prevAgent && prevAgent.version === VERSION) return;
   if (prevAgent) {
@@ -220,12 +220,12 @@
     const res = state.net.lastResources;
     const freshObserved =
       res && Number(res.maxVramGiB || 0) > 0 && (!minAt || Number(res.at || 0) >= minAt)
-        ? Number(res.maxVramGiB)
+        ? Math.round(Number(res.maxVramGiB))
         : 0;
     if (freshObserved > 0) return freshObserved;
     if (!minAt) {
       const domObserved = extractVramFromDomText();
-      if (domObserved > 0) return domObserved;
+      if (domObserved > 0) return Math.round(domObserved);
     }
     const acc = String(accelerator || "").toUpperCase();
     if (acc === "A100") return shape === "high_ram" ? 80 : 40;
@@ -1512,7 +1512,7 @@
     // even though the API-level shape is High-RAM, so do not reject based on row shape code.
     const actualShape = actualAcc === "A100" ? assignment.shape : "high_ram";
     const vram = inferVram(actualAcc, actualShape, jobStartedAt);
-    if (minVram > 0 && vram > 0 && vram < minVram) {
+    if (minVram > 0 && vram > 0 && vram < minVram - 4) {
       return {
         ok: false,
         mismatch: true,
@@ -1764,6 +1764,7 @@
         if (b) {
           lastPopupAt = now;
           if (b.kind === "captcha") {
+            abortConnecting();
             return makeFailed("captcha_required", b.text || "reCAPTCHA required");
           }
           if (b.kind === "quota") {
@@ -1786,12 +1787,14 @@
               confirmWarningDialog(b.el);
               await sleep(300);
             } else {
+              abortConnecting();
               return makeFailed("page_error", "runtime switch warning appeared while a runtime is active");
             }
           } else if (b.kind === "benign_notice" || b.kind === "max_lifetime" || b.kind === "idle_disconnect") {
             dismissSafe(b.el);
             await sleep(250);
           } else if (b.kind === "unknown") {
+            abortConnecting();
             return makeFailed("page_error", `unrecognized Colab dialog: ${b.text || ""}`);
           }
         }
@@ -1822,8 +1825,8 @@
         if (fail && fail.at >= start) {
           const isCapacityFail = fail.code === 4 || /no.?backends|capacity|unavailable/i.test(fail.snippet || "");
           // When fallback tiers (e.g. G4 -> A100 80GB) are allowed and Colab is still actively
-          // connecting, give Colab's built-in fallback up to 6s to allocate an allowed tier before aborting.
-          if (isCapacityFail && allowedModels.length > 1 && st === "connecting" && now - fail.at < 6000) {
+          // connecting, give Colab's built-in fallback up to 60s to allocate an allowed tier before aborting.
+          if (isCapacityFail && allowedModels.length > 1 && st === "connecting" && now - fail.at < 60000 && !state.cancelRequested) {
             continue;
           }
           const uiNow = state.net.userInfo || {};
@@ -1845,7 +1848,9 @@
             return makeFailed("no_backends", "AssignFailure[4]: no backend capacity", 0);
           }
           if (fail.isServerErr || fail.status >= 500) {
-            return makeFailed("page_error", `CreateAssignment server error (HTTP ${fail.status})`);
+            // Treat upstream 5xx as capacity/backend failure (not page_error) so ColabHive never
+            // immediately falls back to OAuth /tun/m/assign on the same account after a 5xx.
+            return makeFailed("no_backends", `CreateAssignment server error (HTTP ${fail.status})`, 30);
           }
           if (fail.isBadRequest || fail.status === 400) {
             return makeFailed("page_error", `CreateAssignment rejected (HTTP ${fail.status}, code=${fail.code ?? "?"})`);

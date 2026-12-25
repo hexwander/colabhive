@@ -545,35 +545,6 @@ else:
     sys.stdout.write("COLABHIVE_APP_REHYDRATE:" + json.dumps(data, ensure_ascii=False) + "\n")
 `, strconvQuote(statusPath))
 
-	probeCtx, probeCancel := context.WithTimeout(m.stopCtx, 12*time.Second)
-	res, err := m.rt.ExecuteCode(probeCtx, models.KernelExecRequest{
-		SessionID:               sess.ID,
-		Code:                    probeScript,
-		Silent:                  false,
-		StoreHistory:            false,
-		IdleTimeoutSec:          15,
-		CallerName:              "appstore-rehydrate-probe",
-		SuppressOutputBroadcast: true,
-	})
-	probeCancel()
-
-	if err != nil || res == nil || !strings.Contains(res.Stdout, "COLABHIVE_APP_REHYDRATE:") {
-		return
-	}
-	idx := strings.Index(res.Stdout, "COLABHIVE_APP_REHYDRATE:")
-	line := res.Stdout[idx+len("COLABHIVE_APP_REHYDRATE:"):]
-	if nl := strings.IndexAny(line, "\r\n"); nl >= 0 {
-		line = line[:nl]
-	}
-	var st struct {
-		BootID string `json:"boot_id"`
-		State  string `json:"state"`
-		Error  string `json:"error"`
-	}
-	if json.Unmarshal([]byte(strings.TrimSpace(line)), &st) != nil || (bootID != "" && st.BootID != bootID) {
-		return
-	}
-
 	finishReady := func() {
 		m.mu.RLock()
 		mi := m.instances[instanceID]
@@ -666,6 +637,79 @@ else:
 			_ = oldBridge.Close()
 		}
 		m.publishInstanceEvent(snap)
+	}
+
+	var (
+		res *models.KernelExecResult
+		err error
+	)
+	const maxRehydrateProbeAttempts = 3
+	for attempt := 0; attempt < maxRehydrateProbeAttempts; attempt++ {
+		if attempt > 0 {
+			timer := time.NewTimer(3 * time.Second)
+			select {
+			case <-m.stopCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+		probeCtx, probeCancel := context.WithTimeout(m.stopCtx, 12*time.Second)
+		res, err = m.rt.ExecuteCode(probeCtx, models.KernelExecRequest{
+			SessionID:               sess.ID,
+			Code:                    probeScript,
+			Silent:                  false,
+			StoreHistory:            false,
+			IdleTimeoutSec:          15,
+			CallerName:              "appstore-rehydrate-probe",
+			SuppressOutputBroadcast: true,
+		})
+		probeCancel()
+		if err == nil && res != nil && strings.Contains(res.Stdout, "COLABHIVE_APP_REHYDRATE:") {
+			break
+		}
+		if m.stopCtx.Err() != nil {
+			return
+		}
+	}
+
+	if err != nil || res == nil || !strings.Contains(res.Stdout, "COLABHIVE_APP_REHYDRATE:") {
+		if wasDeploying {
+			reason := "rehydrated app bootstrap status probe failed after retries"
+			if err != nil {
+				reason = fmt.Sprintf("rehydrated app bootstrap status probe failed: %v", err)
+			}
+			handleFail(reason)
+		}
+		return
+	}
+	idx := strings.Index(res.Stdout, "COLABHIVE_APP_REHYDRATE:")
+	line := res.Stdout[idx+len("COLABHIVE_APP_REHYDRATE:"):]
+	if nl := strings.IndexAny(line, "\r\n"); nl >= 0 {
+		line = line[:nl]
+	}
+	var st struct {
+		BootID string `json:"boot_id"`
+		State  string `json:"state"`
+		Error  string `json:"error"`
+	}
+	if json.Unmarshal([]byte(strings.TrimSpace(line)), &st) != nil {
+		if wasDeploying {
+			handleFail("invalid rehydrated bootstrap status payload from remote VM")
+		}
+		return
+	}
+	if st.State == "absent" {
+		if wasDeploying {
+			handleFail("rehydrated app bootstrap state file missing on remote VM")
+		}
+		return
+	}
+	if bootID != "" && st.BootID != bootID {
+		if wasDeploying {
+			handleFail("rehydrated app bootstrap ID mismatch on remote VM")
+		}
+		return
 	}
 
 	switch st.State {

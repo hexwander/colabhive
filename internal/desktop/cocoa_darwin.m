@@ -14,9 +14,59 @@ extern void colabhiveDarwinOnStateChanged(int mainVisible, int trayVisible);
 @interface ColabHiveScriptBridge : NSObject <WKScriptMessageHandler>
 @property (nonatomic, weak) ColabHiveCocoaController *owner;
 @property (nonatomic, assign) BOOL isTray;
+// WKUIDelegate — support JS alert(), confirm(), and <input type="file"> pickers inside WKWebView
+- (void)webView:(WKWebView *)webView
+runJavaScriptAlertPanelWithMessage:(NSString *)message
+initiatedByFrame:(WKFrameInfo *)frame
+completionHandler:(void (^)(void))completionHandler {
+	(void)webView;
+	(void)frame;
+	NSAlert *alert = [[NSAlert alloc] init];
+	alert.messageText = @"ColabHive";
+	alert.informativeText = message ?: @"";
+	[alert addButtonWithTitle:@"好"];
+	[alert runModal];
+	if (completionHandler != nil) {
+		completionHandler();
+	}
+}
+
+- (void)webView:(WKWebView *)webView
+runJavaScriptConfirmPanelWithMessage:(NSString *)message
+initiatedByFrame:(WKFrameInfo *)frame
+completionHandler:(void (^)(BOOL result))completionHandler {
+	(void)webView;
+	(void)frame;
+	NSAlert *alert = [[NSAlert alloc] init];
+	alert.messageText = @"ColabHive";
+	alert.informativeText = message ?: @"";
+	[alert addButtonWithTitle:@"确认"];
+	[alert addButtonWithTitle:@"取消"];
+	NSModalResponse resp = [alert runModal];
+	if (completionHandler != nil) {
+		completionHandler(resp == NSAlertFirstButtonReturn);
+	}
+}
+
+- (void)webView:(WKWebView *)webView
+runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters
+initiatedByFrame:(WKFrameInfo *)frame
+completionHandler:(void (^)(NSArray<NSURL *> * _Nullable URLs))completionHandler {
+	(void)webView;
+	(void)frame;
+	NSOpenPanel *panel = [NSOpenPanel openPanel];
+	panel.canChooseFiles = YES;
+	panel.canChooseDirectories = parameters.allowsDirectories;
+	panel.allowsMultipleSelection = parameters.allowsMultipleSelection;
+	NSModalResponse resp = [panel runModal];
+	if (completionHandler != nil) {
+		completionHandler(resp == NSModalResponseOK ? panel.URLs : nil);
+	}
+}
+
 @end
 
-@interface ColabHiveCocoaController : NSObject <NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate, WKNavigationDelegate>
+@interface ColabHiveCocoaController : NSObject <NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate, WKNavigationDelegate, WKUIDelegate>
 @property (nonatomic, copy) NSString *baseURL;
 @property (nonatomic, copy) NSString *mainBootstrapJS;
 @property (nonatomic, copy) NSString *trayBootstrapJS;
@@ -24,6 +74,7 @@ extern void colabhiveDarwinOnStateChanged(int mainVisible, int trayVisible);
 @property (nonatomic, assign) BOOL startMinimized;
 @property (nonatomic, assign) BOOL autostartEnabled;
 @property (nonatomic, assign) BOOL isQuitting;
+@property (nonatomic, assign) BOOL pendingTerminateReply;
 @property (nonatomic, assign) BOOL mainNavigated;
 @property (nonatomic, copy) NSString *pendingMainRoute;
 @property (nonatomic, copy) NSString *tooltipText;
@@ -49,6 +100,56 @@ extern void colabhiveDarwinOnStateChanged(int mainVisible, int trayVisible);
 - (void)evalTrayJS:(NSString *)js;
 - (void)updateTelemetryTooltip:(NSString *)tip poolLabel:(NSString *)pool autostart:(BOOL)autoOn;
 - (void)performGracefulQuit;
+// WKUIDelegate — support JS alert(), confirm(), and <input type="file"> pickers inside WKWebView
+- (void)webView:(WKWebView *)webView
+runJavaScriptAlertPanelWithMessage:(NSString *)message
+initiatedByFrame:(WKFrameInfo *)frame
+completionHandler:(void (^)(void))completionHandler {
+	(void)webView;
+	(void)frame;
+	NSAlert *alert = [[NSAlert alloc] init];
+	alert.messageText = @"ColabHive";
+	alert.informativeText = message ?: @"";
+	[alert addButtonWithTitle:@"好"];
+	[alert runModal];
+	if (completionHandler != nil) {
+		completionHandler();
+	}
+}
+
+- (void)webView:(WKWebView *)webView
+runJavaScriptConfirmPanelWithMessage:(NSString *)message
+initiatedByFrame:(WKFrameInfo *)frame
+completionHandler:(void (^)(BOOL result))completionHandler {
+	(void)webView;
+	(void)frame;
+	NSAlert *alert = [[NSAlert alloc] init];
+	alert.messageText = @"ColabHive";
+	alert.informativeText = message ?: @"";
+	[alert addButtonWithTitle:@"确认"];
+	[alert addButtonWithTitle:@"取消"];
+	NSModalResponse resp = [alert runModal];
+	if (completionHandler != nil) {
+		completionHandler(resp == NSAlertFirstButtonReturn);
+	}
+}
+
+- (void)webView:(WKWebView *)webView
+runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters
+initiatedByFrame:(WKFrameInfo *)frame
+completionHandler:(void (^)(NSArray<NSURL *> * _Nullable URLs))completionHandler {
+	(void)webView;
+	(void)frame;
+	NSOpenPanel *panel = [NSOpenPanel openPanel];
+	panel.canChooseFiles = YES;
+	panel.canChooseDirectories = parameters.allowsDirectories;
+	panel.allowsMultipleSelection = parameters.allowsMultipleSelection;
+	NSModalResponse resp = [panel runModal];
+	if (completionHandler != nil) {
+		completionHandler(resp == NSModalResponseOK ? panel.URLs : nil);
+	}
+}
+
 @end
 
 @implementation ColabHiveScriptBridge
@@ -57,6 +158,56 @@ extern void colabhiveDarwinOnStateChanged(int mainVisible, int trayVisible);
 	(void)userContentController;
 	[self.owner handleScriptMessage:message fromTray:self.isTray];
 }
+// WKUIDelegate — support JS alert(), confirm(), and <input type="file"> pickers inside WKWebView
+- (void)webView:(WKWebView *)webView
+runJavaScriptAlertPanelWithMessage:(NSString *)message
+initiatedByFrame:(WKFrameInfo *)frame
+completionHandler:(void (^)(void))completionHandler {
+	(void)webView;
+	(void)frame;
+	NSAlert *alert = [[NSAlert alloc] init];
+	alert.messageText = @"ColabHive";
+	alert.informativeText = message ?: @"";
+	[alert addButtonWithTitle:@"好"];
+	[alert runModal];
+	if (completionHandler != nil) {
+		completionHandler();
+	}
+}
+
+- (void)webView:(WKWebView *)webView
+runJavaScriptConfirmPanelWithMessage:(NSString *)message
+initiatedByFrame:(WKFrameInfo *)frame
+completionHandler:(void (^)(BOOL result))completionHandler {
+	(void)webView;
+	(void)frame;
+	NSAlert *alert = [[NSAlert alloc] init];
+	alert.messageText = @"ColabHive";
+	alert.informativeText = message ?: @"";
+	[alert addButtonWithTitle:@"确认"];
+	[alert addButtonWithTitle:@"取消"];
+	NSModalResponse resp = [alert runModal];
+	if (completionHandler != nil) {
+		completionHandler(resp == NSAlertFirstButtonReturn);
+	}
+}
+
+- (void)webView:(WKWebView *)webView
+runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters
+initiatedByFrame:(WKFrameInfo *)frame
+completionHandler:(void (^)(NSArray<NSURL *> * _Nullable URLs))completionHandler {
+	(void)webView;
+	(void)frame;
+	NSOpenPanel *panel = [NSOpenPanel openPanel];
+	panel.canChooseFiles = YES;
+	panel.canChooseDirectories = parameters.allowsDirectories;
+	panel.allowsMultipleSelection = parameters.allowsMultipleSelection;
+	NSModalResponse resp = [panel runModal];
+	if (completionHandler != nil) {
+		completionHandler(resp == NSModalResponseOK ? panel.URLs : nil);
+	}
+}
+
 @end
 
 static ColabHiveCocoaController *gColabHiveController = nil;
@@ -107,8 +258,9 @@ static inline void ch_dispatch_main(dispatch_block_t block) {
 	if (self.isQuitting) {
 		return NSTerminateNow;
 	}
+	self.pendingTerminateReply = YES;
 	colabhiveDarwinOnMenuCommand(1007);
-	return NSTerminateCancel;
+	return NSTerminateLater;
 }
 
 - (void)installStandardApplicationMenus {
@@ -209,6 +361,7 @@ static inline void ch_dispatch_main(dispatch_block_t block) {
 	self.mainWebView = [[WKWebView alloc] initWithFrame:content.bounds configuration:cfg];
 	self.mainWebView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 	self.mainWebView.navigationDelegate = self;
+	self.mainWebView.UIDelegate = self;
 	@try {
 		[self.mainWebView setValue:@(NO) forKey:@"drawsBackground"];
 	} @catch (NSException *ignored) {
@@ -262,6 +415,7 @@ static inline void ch_dispatch_main(dispatch_block_t block) {
 	NSView *container = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 396, 580)];
 	self.trayWebView = [[WKWebView alloc] initWithFrame:container.bounds configuration:trayCfg];
 	self.trayWebView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+	self.trayWebView.UIDelegate = self;
 	@try {
 		[self.trayWebView setValue:@(NO) forKey:@"drawsBackground"];
 	} @catch (NSException *ignored) {
@@ -541,6 +695,11 @@ static inline void ch_dispatch_main(dispatch_block_t block) {
 	if (self.mainWindow != nil) {
 		[self.mainWindow close];
 	}
+	if (self.pendingTerminateReply) {
+		self.pendingTerminateReply = NO;
+		[NSApp replyToApplicationShouldTerminate:YES];
+		return;
+	}
 	[NSApp stop:nil];
 	NSEvent *wakeEvt = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
 	                                      location:NSMakePoint(0, 0)
@@ -609,6 +768,56 @@ static inline void ch_dispatch_main(dispatch_block_t block) {
 			self.pendingMainRoute = nil;
 			[self navigateMainSPARoute:route];
 		}
+	}
+}
+
+// WKUIDelegate — support JS alert(), confirm(), and <input type="file"> pickers inside WKWebView
+- (void)webView:(WKWebView *)webView
+runJavaScriptAlertPanelWithMessage:(NSString *)message
+initiatedByFrame:(WKFrameInfo *)frame
+completionHandler:(void (^)(void))completionHandler {
+	(void)webView;
+	(void)frame;
+	NSAlert *alert = [[NSAlert alloc] init];
+	alert.messageText = @"ColabHive";
+	alert.informativeText = message ?: @"";
+	[alert addButtonWithTitle:@"好"];
+	[alert runModal];
+	if (completionHandler != nil) {
+		completionHandler();
+	}
+}
+
+- (void)webView:(WKWebView *)webView
+runJavaScriptConfirmPanelWithMessage:(NSString *)message
+initiatedByFrame:(WKFrameInfo *)frame
+completionHandler:(void (^)(BOOL result))completionHandler {
+	(void)webView;
+	(void)frame;
+	NSAlert *alert = [[NSAlert alloc] init];
+	alert.messageText = @"ColabHive";
+	alert.informativeText = message ?: @"";
+	[alert addButtonWithTitle:@"确认"];
+	[alert addButtonWithTitle:@"取消"];
+	NSModalResponse resp = [alert runModal];
+	if (completionHandler != nil) {
+		completionHandler(resp == NSAlertFirstButtonReturn);
+	}
+}
+
+- (void)webView:(WKWebView *)webView
+runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters
+initiatedByFrame:(WKFrameInfo *)frame
+completionHandler:(void (^)(NSArray<NSURL *> * _Nullable URLs))completionHandler {
+	(void)webView;
+	(void)frame;
+	NSOpenPanel *panel = [NSOpenPanel openPanel];
+	panel.canChooseFiles = YES;
+	panel.canChooseDirectories = parameters.allowsDirectories;
+	panel.allowsMultipleSelection = parameters.allowsMultipleSelection;
+	NSModalResponse resp = [panel runModal];
+	if (completionHandler != nil) {
+		completionHandler(resp == NSModalResponseOK ? panel.URLs : nil);
 	}
 }
 

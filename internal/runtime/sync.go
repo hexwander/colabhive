@@ -43,12 +43,19 @@ type listedAssignmentsEnvelope struct {
 
 type parsedRemoteAssignment struct {
 	Endpoint     string
+	AltEndpoint  string
+	RuntimeName  string
+	Backend      models.BackendAPIType
 	Accelerator  models.AcceleratorType
 	Variant      models.RuntimeVariant
 	Shape        models.MachineShape
 	ProxyURL     string
 	ProxyToken   string
 	TokenTTLSecs int
+}
+
+func normalizeRuntimeProxyURL(raw string) string {
+	return strings.ToLower(strings.TrimRight(strings.TrimSpace(raw), "/"))
 }
 
 // SyncAccountAssignments performs a fast, targeted `/tun/m/assignments` sync for a single Colab
@@ -103,12 +110,93 @@ func (e *Engine) syncSingleColabAccount(ctx context.Context, acc *models.Account
 	}
 
 	syncFetchStartedAt := time.Now().UTC()
-	remoteList, fErr := e.fetchAccountAssignments(accCtx, httpClient, accessTok)
+	tunList, tunErr := e.fetchAccountAssignments(accCtx, httpClient, accessTok)
+
+	var pubList []parsedRemoteAssignment
+	pubQueried := false
+	pubOK := false
+	if acc.PublicAPISupported || effectiveQuotaProject(acc) != "" {
+		pubQueried = true
+		if list, pErr := e.listRuntimesViaPublicAPI(accCtx, acc, httpClient, accessTok); pErr == nil {
+			pubList = list
+			pubOK = true
+		}
+	} else if sup, known := e.getCachedPublicAPICap(acc.ID, effectiveQuotaProject(acc), syncFetchStartedAt); known && sup {
+		pubQueried = true
+		if list, pErr := e.listRuntimesViaPublicAPI(accCtx, acc, httpClient, accessTok); pErr == nil {
+			pubList = list
+			pubOK = true
+		}
+	}
 	accCancel()
-	if fErr != nil {
+
+	tunOK := tunErr == nil
+	if !tunOK && !pubOK {
 		return 0, false
 	}
-	return e.reconcileAccountAssignments(ctx, acc, dataClient, remoteList, syncFetchStartedAt)
+
+	merged := make([]parsedRemoteAssignment, 0, len(tunList)+len(pubList))
+	seenByEp := make(map[string]int, len(tunList)+len(pubList))
+	seenByProxy := make(map[string]int, len(tunList)+len(pubList))
+	for _, item := range tunList {
+		ep := strings.TrimSpace(item.Endpoint)
+		if ep == "" {
+			continue
+		}
+		idx := len(merged)
+		seenByEp[ep] = idx
+		if normProxy := normalizeRuntimeProxyURL(item.ProxyURL); normProxy != "" {
+			seenByProxy[normProxy] = idx
+		}
+		merged = append(merged, item)
+	}
+	for _, item := range pubList {
+		ep := strings.TrimSpace(item.Endpoint)
+		if ep == "" {
+			continue
+		}
+		normProxy := normalizeRuntimeProxyURL(item.ProxyURL)
+		matchIdx := -1
+		if idx, exists := seenByEp[ep]; exists {
+			matchIdx = idx
+		} else if normProxy != "" {
+			if idx, exists := seenByProxy[normProxy]; exists {
+				matchIdx = idx
+			}
+		}
+		if matchIdx >= 0 {
+			// Same physical Colab VM returned by both `/tun/m/assignments` (`gpu-g4-...`)
+			// and `/v1beta/runtimes` (`r-...`) with the identical ProxyURL: merge into ONE
+			// record carrying BOTH endpoints and the v2 `RuntimeName`.
+			prev := merged[matchIdx]
+			if prev.Endpoint != "" && prev.Endpoint != ep {
+				item.AltEndpoint = prev.Endpoint
+			}
+			if item.ProxyURL == "" {
+				item.ProxyURL = prev.ProxyURL
+			}
+			if item.ProxyToken == "" {
+				item.ProxyToken = prev.ProxyToken
+				item.TokenTTLSecs = prev.TokenTTLSecs
+			}
+			merged[matchIdx] = item
+			seenByEp[ep] = matchIdx
+			if item.AltEndpoint != "" {
+				seenByEp[item.AltEndpoint] = matchIdx
+			}
+			if normProxy != "" {
+				seenByProxy[normProxy] = matchIdx
+			}
+		} else {
+			idx := len(merged)
+			seenByEp[ep] = idx
+			if normProxy != "" {
+				seenByProxy[normProxy] = idx
+			}
+			merged = append(merged, item)
+		}
+	}
+	return e.reconcileAccountAssignmentsWithSources(ctx, acc, dataClient, merged, syncFetchStartedAt, tunOK, pubQueried && pubOK)
 }
 
 // SyncRemoteAssignments polls `GET {tunnelDomain}/tun/m/assignments?authuser=0` across all enabled
@@ -289,6 +377,7 @@ func (e *Engine) fetchAccountAssignments(
 
 		out = append(out, parsedRemoteAssignment{
 			Endpoint:     ep,
+			Backend:      models.BackendTunnelAPI,
 			Accelerator:  accel,
 			Variant:      variant,
 			Shape:        shape,
@@ -307,38 +396,87 @@ func (e *Engine) reconcileAccountAssignments(
 	assignments []parsedRemoteAssignment,
 	syncFetchStartedAt time.Time,
 ) (adoptedCount int, stateChanged bool) {
+	return e.reconcileAccountAssignmentsWithSources(ctx, acc, httpClient, assignments, syncFetchStartedAt, true, true)
+}
+
+func (e *Engine) reconcileAccountAssignmentsWithSources(
+	ctx context.Context,
+	acc *models.Account,
+	httpClient *http.Client,
+	assignments []parsedRemoteAssignment,
+	syncFetchStartedAt time.Time,
+	tunnelAuthoritative bool,
+	publicAuthoritative bool,
+) (adoptedCount int, stateChanged bool) {
 	allSessions, err := e.st.ListSessions(ctx)
 	if err != nil {
 		return 0, false
 	}
 
 	now := time.Now().UTC()
-	// Prefer ColabHive-managed sessions (!AdoptedExternal) when indexing active sessions by endpoint,
-	// and self-heal any ghost AdoptedExternal duplicate pointing at the exact same live Colab VM
-	// without unassigning the underlying cloud runtime.
+	// Prefer ColabHive-managed sessions (!AdoptedExternal) when indexing active sessions by
+	// Endpoint or identical ProxyURL (since Google `/v1beta/runtimes` returns `r-...` while
+	// `/tun/m/assignments` returns `gpu-...` for the exact same VM!), and self-heal any ghost
+	// AdoptedExternal duplicate without unassigning the underlying cloud runtime.
 	activeByEndpoint := make(map[string]*models.RuntimeSession)
-	var duplicateAdopted []*models.RuntimeSession
+	activeByProxyURL := make(map[string]*models.RuntimeSession)
+	type dupPair struct {
+		ghost *models.RuntimeSession
+		owner *models.RuntimeSession
+	}
+	var duplicateAdopted []dupPair
+	preferSession := func(cand, prev *models.RuntimeSession) bool {
+		if prev.AdoptedExternal && !cand.AdoptedExternal {
+			return true
+		}
+		if !prev.AdoptedExternal && cand.AdoptedExternal {
+			return false
+		}
+		if prev.Backend != models.BackendPublicAPI && cand.Backend == models.BackendPublicAPI {
+			return true
+		}
+		if prev.Backend == models.BackendPublicAPI && cand.Backend != models.BackendPublicAPI {
+			return false
+		}
+		return cand.CreatedAt.After(prev.CreatedAt)
+	}
 	for _, s := range allSessions {
 		if s == nil || s.Status == models.SessionStopped || s.Status == models.SessionLost || s.Endpoint == "" {
 			continue
 		}
-		prev, exists := activeByEndpoint[s.Endpoint]
-		if !exists {
+		normProxy := normalizeRuntimeProxyURL(s.ProxyURL)
+		prev := activeByEndpoint[s.Endpoint]
+		if prev == nil && normProxy != "" {
+			prev = activeByProxyURL[normProxy]
+		}
+		if prev == nil || prev.ID == s.ID {
 			activeByEndpoint[s.Endpoint] = s
+			if normProxy != "" {
+				activeByProxyURL[normProxy] = s
+			}
 			continue
 		}
-		if prev.AdoptedExternal && !s.AdoptedExternal {
-			duplicateAdopted = append(duplicateAdopted, prev)
+		if preferSession(s, prev) {
+			if prev.AdoptedExternal {
+				duplicateAdopted = append(duplicateAdopted, dupPair{ghost: prev, owner: s})
+			}
 			activeByEndpoint[s.Endpoint] = s
-		} else if !prev.AdoptedExternal && s.AdoptedExternal {
-			duplicateAdopted = append(duplicateAdopted, s)
-		} else if s.CreatedAt.After(prev.CreatedAt) {
-			activeByEndpoint[s.Endpoint] = s
+			if prev.Endpoint != "" {
+				activeByEndpoint[prev.Endpoint] = s
+			}
+			if normProxy != "" {
+				activeByProxyURL[normProxy] = s
+			}
+		} else {
+			if s.AdoptedExternal {
+				duplicateAdopted = append(duplicateAdopted, dupPair{ghost: s, owner: prev})
+			}
 		}
 	}
-	for _, ghost := range duplicateAdopted {
-		owner := activeByEndpoint[ghost.Endpoint]
-		if owner == nil || owner.ID == ghost.ID {
+	retiredIDs := make(map[string]bool, len(duplicateAdopted))
+	for _, dp := range duplicateAdopted {
+		ghost, owner := dp.ghost, dp.owner
+		if ghost == nil || owner == nil || owner.ID == ghost.ID || retiredIDs[ghost.ID] {
 			continue
 		}
 		dedupNow := now
@@ -349,13 +487,14 @@ func (e *Engine) reconcileAccountAssignments(
 			}
 			cur.Status = models.SessionStopped
 			cur.TerminationReason = models.TerminationUserStopped
-			cur.StatusMessage = fmt.Sprintf("Deduplicated against managed ColabHive session %s", owner.ID)
+			cur.StatusMessage = fmt.Sprintf("Deduplicated against session %s (same live Colab VM)", owner.ID)
 			cur.StoppedAt = &dedupNow
 			cur.UpdatedAt = dedupNow
 			retired = true
 			return true
 		})
 		if retired {
+			retiredIDs[ghost.ID] = true
 			e.deleteMemState(ghost.ID)
 			if updatedGhost != nil {
 				e.publishEvent(models.WSEventSessionUpdated, updatedGhost)
@@ -375,12 +514,26 @@ func (e *Engine) reconcileAccountAssignments(
 		}
 	}
 
-	seenEndpoints := make(map[string]bool, len(assignments))
+	seenEndpoints := make(map[string]bool, len(assignments)*2)
+	seenProxyURLs := make(map[string]bool, len(assignments))
 
 	for _, a := range assignments {
 		seenEndpoints[a.Endpoint] = true
+		if a.AltEndpoint != "" {
+			seenEndpoints[a.AltEndpoint] = true
+		}
+		normProxy := normalizeRuntimeProxyURL(a.ProxyURL)
+		if normProxy != "" {
+			seenProxyURLs[normProxy] = true
+		}
 		sess, exists := activeByEndpoint[a.Endpoint]
-		if !exists && (e.isEndpointInFlight(acc.ID, a.Endpoint) || e.hasInFlightProvision(acc.ID)) {
+		if (!exists || sess == nil) && a.AltEndpoint != "" {
+			sess, exists = activeByEndpoint[a.AltEndpoint]
+		}
+		if (!exists || sess == nil) && normProxy != "" {
+			sess, exists = activeByProxyURL[normProxy]
+		}
+		if (!exists || sess == nil) && (e.isEndpointInFlight(acc.ID, a.Endpoint) || (a.AltEndpoint != "" && e.isEndpointInFlight(acc.ID, a.AltEndpoint)) || e.hasInFlightProvision(acc.ID)) {
 			// Skip endpoints currently being allocated or bootstrapped by provisionOnAccount so
 			// SyncRemoteAssignments never creates a ghost AdoptedExternal duplicate of an in-flight VM!
 			// Also arm a 0ms follow-up sync once the in-flight probe completes so any pre-existing
@@ -488,12 +641,25 @@ func (e *Engine) reconcileAccountAssignments(
 			continue
 		}
 
+		sessBackend := a.Backend
+		if sessBackend == "" {
+			if strings.HasPrefix(a.Endpoint, "r-") {
+				sessBackend = models.BackendPublicAPI
+			} else {
+				sessBackend = models.BackendTunnelAPI
+			}
+		}
+		runtimeName := strings.TrimSpace(a.RuntimeName)
+		if runtimeName == "" && sessBackend == models.BackendPublicAPI {
+			runtimeName = "runtimes/" + a.Endpoint
+		}
 		sess = &models.RuntimeSession{
 			ID:                   models.NewPrefixedID("sess_"),
 			Name:                 baseName,
 			AccountID:            acc.ID,
 			AccountEmail:         acc.Email,
-			Backend:              models.BackendTunnelAPI,
+			Backend:              sessBackend,
+			RuntimeName:          runtimeName,
 			Endpoint:             a.Endpoint,
 			ProxyURL:             a.ProxyURL,
 			ProxyToken:           a.ProxyToken,
@@ -545,15 +711,24 @@ func (e *Engine) reconcileAccountAssignments(
 		e.publishEvent(models.WSEventSessionUpdated, sess)
 	}
 
-	// Transition any active sessions on this account whose Endpoint disappeared from `/tun/m/assignments`.
+	// Transition any active sessions on this account whose Endpoint/ProxyURL disappeared from their authoritative upstream list.
 	for _, s := range allSessions {
-		if s == nil || s.AccountID != acc.ID {
+		if s == nil || s.AccountID != acc.ID || retiredIDs[s.ID] {
 			continue
 		}
 		if s.Status == models.SessionStopped || s.Status == models.SessionLost {
 			continue
 		}
-		if e.isDemoSession(acc, s) || s.Endpoint == "" || seenEndpoints[s.Endpoint] {
+		normSessProxy := normalizeRuntimeProxyURL(s.ProxyURL)
+		if e.isDemoSession(acc, s) || s.Endpoint == "" || seenEndpoints[s.Endpoint] || (normSessProxy != "" && seenProxyURLs[normSessProxy]) {
+			continue
+		}
+		isPublicRuntime := s.Backend == models.BackendPublicAPI || strings.HasPrefix(s.Endpoint, "r-")
+		if isPublicRuntime && !publicAuthoritative {
+			// Never falsely mark a v2 Public API runtime LOST when `/v1beta/runtimes` was not queried or failed!
+			continue
+		}
+		if !isPublicRuntime && !tunnelAuthoritative {
 			continue
 		}
 		// Skip endpoints currently in-flight OR sessions committed after our `/tun/m/assignments` snapshot started!

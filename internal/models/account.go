@@ -262,6 +262,7 @@ type Account struct {
 	GPUEquivalence         map[AcceleratorType]GPUHourEquivalence  `json:"gpu_equivalence,omitempty"`
 	PublicAPISupported     bool                                    `json:"public_api_supported"`
 	TunnelAPISupported     bool                                    `json:"tunnel_api_supported"`
+	QuotaProject           string                                  `json:"quota_project,omitempty"`
 	IsContributor          bool                                    `json:"is_contributor"`
 	InviteCode             string                                  `json:"invite_code,omitempty"`
 	Guardrails             ContributorGuardrails                   `json:"guardrails"`
@@ -524,6 +525,7 @@ type AccountPatch struct {
 	Groups            []string               `json:"groups,omitempty"`
 	Tags              []string               `json:"tags,omitempty"`
 	ProxyID           *string                `json:"proxy_id,omitempty"`
+	QuotaProject      *string                `json:"quota_project,omitempty"`
 	MaxConcurrentVMs  *int                   `json:"max_concurrent_vms,omitempty"`
 	SubscriptionTier  *SubscriptionTier      `json:"subscription_tier,omitempty"`
 	ReferenceCycleCU  *float64               `json:"reference_cycle_cu,omitempty"`

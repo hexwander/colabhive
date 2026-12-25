@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -177,7 +178,8 @@ func (s *Service) RefreshAccountQuota(ctx context.Context, id string) (*models.A
 	needPublicProbe := acc.LastPolledAt == nil || (acc.PublicAPISupported && (gapiData == nil || strings.TrimSpace(gapiData.SubscriptionTier) == ""))
 	mu.Unlock()
 
-	publicSupported := acc.PublicAPISupported
+	publicProbeOK := false
+	publicProbeRejected := false
 	var publicSubTier string
 	if needPublicProbe {
 		pCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
@@ -185,15 +187,24 @@ func (s *Service) RefreshAccountQuota(ctx context.Context, id string) (*models.A
 		if pReq, pErr := http.NewRequestWithContext(pCtx, http.MethodGet, pubURL, nil); pErr == nil {
 			pReq.Header.Set("Authorization", "Bearer "+accessToken)
 			pReq.Header.Set("Accept", "application/json")
+			if qp := strings.TrimSpace(acc.QuotaProject); qp != "" {
+				pReq.Header.Set("x-goog-user-project", qp)
+			} else if envQP := strings.TrimSpace(os.Getenv("COLABHIVE_GCP_QUOTA_PROJECT")); envQP != "" {
+				pReq.Header.Set("x-goog-user-project", envQP)
+			}
 			if pResp, doErr := httpClient.Do(pReq); doErr == nil {
 				pubBody, _ := io.ReadAll(io.LimitReader(pResp.Body, 65536))
 				pResp.Body.Close()
-				publicSupported = pResp.StatusCode == http.StatusOK
 				if pResp.StatusCode == http.StatusOK {
+					publicProbeOK = true
 					var pubSub publicSubscriptionWire
 					if json.Unmarshal(StripColabXSSI(pubBody), &pubSub) == nil {
 						publicSubTier = extractWireTierString(pubSub.SubscriptionTier, pubSub.Tier, pubSub.ProTier)
 					}
+				} else if pResp.StatusCode == http.StatusUnauthorized ||
+					pResp.StatusCode == http.StatusForbidden ||
+					pResp.StatusCode == http.StatusNotFound {
+					publicProbeRejected = true
 				}
 			}
 		}
@@ -277,7 +288,11 @@ func (s *Service) RefreshAccountQuota(ctx context.Context, id string) (*models.A
 		applyEligibleStrings(acc, elig, inelig, now)
 	}
 
-	acc.PublicAPISupported = publicSupported
+	if publicProbeOK {
+		acc.PublicAPISupported = true
+	} else if publicProbeRejected && strings.TrimSpace(acc.QuotaProject) == "" {
+		acc.PublicAPISupported = false
+	}
 	acc.LastPolledAt = &now
 	acc.UpstreamAssignmentsCount = acc.ActiveAssignments
 	acc.UpstreamBurnRateCUHr = acc.LiveBurnRateCUHr
@@ -494,9 +509,9 @@ func (s *Service) GetQuotaSummary(ctx context.Context) (*models.QuotaSummary, er
 		if acc.Enabled && acc.Health.IsSchedulable() {
 			summary.AccountsHealthy++
 		}
-		activeCount := acc.ActiveAssignments
-		if tracked := activeSessionsByAcc[acc.ID]; tracked > activeCount {
-			activeCount = tracked
+		activeCount := activeSessionsByAcc[acc.ID]
+		if acc.Enabled && acc.ActiveAssignments > activeCount {
+			activeCount = acc.ActiveAssignments
 		}
 		if activeCount > 0 {
 			summary.AccountsWorking++

@@ -10,6 +10,7 @@ const CONFIG_MAP_KEY = "colabhive_bridge_configs_v2";
 const STATUS_MAP_KEY = "colabhive_bridge_statuses_v2";
 const LOCAL_PREFS_KEY = "colabhive_local_prefs_v2";
 const AUTHUSER_MAP_KEY = "colabhive_authuser_map";
+const TAB_BINDINGS_KEY = "colabhive_tab_bindings_v1";
 const OFFSCREEN_URL = "offscreen.html";
 const DEFAULT_LOCAL_SERVER = "http://127.0.0.1:7860";
 // The Colab root `/` is a notebook-list/welcome page without a connect button.
@@ -18,12 +19,63 @@ const COLAB_NOTEBOOK_URL = "https://colab.research.google.com/notebooks/empty.ip
 
 let creatingOffscreen = null;
 let bgCmdSeq = 0;
+let runtimeStateLoaded = false;
+let runtimeStateLoadPromise = null;
 const pendingAgentRequests = new Map();
 const syncedScriptTabs = new Set();
 const tabByAccount = new Map(); // accountId -> tabId
 const accountByTab = new Map(); // tabId -> accountId
 const connectingAccounts = new Set(); // accountId currently running localConnect
 let bridgeStatuses = {}; // accountId -> { accountId, accountEmail, connected, status, connectionId, error, updatedAt }
+
+function sessionStorageArea() {
+  return chrome.storage && chrome.storage.session ? chrome.storage.session : chrome.storage.local;
+}
+
+async function persistTabBindings() {
+  const obj = {};
+  for (const [accId, tabId] of tabByAccount.entries()) {
+    if (accId && typeof tabId === "number") {
+      obj[accId] = tabId;
+    }
+  }
+  await sessionStorageArea()
+    .set({ [TAB_BINDINGS_KEY]: obj })
+    .catch(() => {});
+}
+
+// Re-hydrate in-memory routing maps (`tabByAccount`, `accountByTab`, `bridgeStatuses`) whenever
+// Chrome's MV3 Service Worker wakes from ~30s idle suspension so multi-account grab results and
+// tab routing never drop or target the wrong account tab.
+async function ensureRuntimeStateLoaded() {
+  if (runtimeStateLoaded) return;
+  if (!runtimeStateLoadPromise) {
+    runtimeStateLoadPromise = (async () => {
+      try {
+        const [localStored, sessionStored] = await Promise.all([
+          chrome.storage.local.get([STATUS_MAP_KEY]).catch(() => ({})),
+          sessionStorageArea().get([TAB_BINDINGS_KEY]).catch(() => ({})),
+        ]);
+        if (localStored[STATUS_MAP_KEY] && typeof localStored[STATUS_MAP_KEY] === "object") {
+          bridgeStatuses = { ...localStored[STATUS_MAP_KEY], ...bridgeStatuses };
+        }
+        const savedTabs = sessionStored[TAB_BINDINGS_KEY];
+        if (savedTabs && typeof savedTabs === "object") {
+          for (const [accId, rawTabId] of Object.entries(savedTabs)) {
+            const tabId = Number(rawTabId);
+            if (!accId || !Number.isFinite(tabId) || tabId <= 0) continue;
+            if (!tabByAccount.has(accId) && !accountByTab.has(tabId)) {
+              tabByAccount.set(accId, tabId);
+              accountByTab.set(tabId, accId);
+            }
+          }
+        }
+      } catch {}
+      runtimeStateLoaded = true;
+    })();
+  }
+  await runtimeStateLoadPromise;
+}
 
 function normalizeServerBase(raw) {
   return String(raw || "").trim().replace(/\/+$/, "");
@@ -201,6 +253,7 @@ function bindAccountTab(accountId, tabId) {
   }
   tabByAccount.set(key, tabId);
   accountByTab.set(tabId, key);
+  void persistTabBindings();
 }
 
 function unbindAccountTab(accountId) {
@@ -211,6 +264,7 @@ function unbindAccountTab(accountId) {
     accountByTab.delete(oldTab);
   }
   tabByAccount.delete(key);
+  void persistTabBindings();
 }
 
 function isTabClaimedByOther(tabId, accountId) {
@@ -826,6 +880,7 @@ async function broadcastState() {
 async function handleMessage(msg, sender) {
   if (!msg || typeof msg !== "object") return { ok: false, error: "invalid message" };
   if (msg.target === "offscreen") return { ok: true };
+  await ensureRuntimeStateLoaded();
 
   switch (msg.type) {
     case "colab_page_ready": {
@@ -945,6 +1000,7 @@ async function handleMessage(msg, sender) {
         sendToOffscreen({ type: "bridge_disconnect", account_id: "" });
         tabByAccount.clear();
         accountByTab.clear();
+        await persistTabBindings();
         bridgeStatuses = {};
         await persistStatuses();
       }
@@ -973,17 +1029,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  syncedScriptTabs.delete(tabId);
-  const owner = accountByTab.get(tabId);
-  if (owner) {
-    accountByTab.delete(tabId);
-    if (tabByAccount.get(owner) === tabId) tabByAccount.delete(owner);
-    sendToOffscreen({ type: "active_tab_closed", account_id: owner });
-  }
+  void (async () => {
+    await ensureRuntimeStateLoaded();
+    syncedScriptTabs.delete(tabId);
+    const owner = accountByTab.get(tabId);
+    if (owner) {
+      accountByTab.delete(tabId);
+      if (tabByAccount.get(owner) === tabId) tabByAccount.delete(owner);
+      await persistTabBindings();
+      sendToOffscreen({ type: "active_tab_closed", account_id: owner });
+    }
+  })();
 });
 
 async function restoreOnStartup(allowAutoReconnect) {
   try {
+    await ensureRuntimeStateLoaded();
     const stored = await chrome.storage.local.get([STATUS_MAP_KEY, STATUS_KEY]);
     if (stored[STATUS_MAP_KEY] && typeof stored[STATUS_MAP_KEY] === "object") {
       bridgeStatuses = { ...stored[STATUS_MAP_KEY] };
@@ -1012,6 +1073,7 @@ async function restoreOnStartup(allowAutoReconnect) {
     bridgeStatuses = {};
     tabByAccount.clear();
     accountByTab.clear();
+    await persistTabBindings();
     await persistStatuses();
 
     const prefs = await loadLocalPrefs();

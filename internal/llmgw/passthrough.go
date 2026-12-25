@@ -1071,7 +1071,9 @@ func (s *Service) ProxyNativeOllamaV1(
 
 	extraHeaders := map[string]string{}
 	if reqHeaders != nil {
-		for _, hk := range []string{"anthropic-version", "anthropic-beta", "x-api-key"} {
+		// Never forward caller `x-api-key` (which carries ColabHive control-plane `ch_sk_...`
+		// credentials) to remote Ollama / third-party SSH GPU hosts!
+		for _, hk := range []string{"anthropic-version", "anthropic-beta"} {
 			if v := strings.TrimSpace(reqHeaders.Get(hk)); v != "" {
 				extraHeaders[hk] = v
 			}
@@ -1081,9 +1083,7 @@ func (s *Service) ProxyNativeOllamaV1(
 		if extraHeaders["anthropic-version"] == "" {
 			extraHeaders["anthropic-version"] = "2023-06-01"
 		}
-		if extraHeaders["x-api-key"] == "" {
-			extraHeaders["x-api-key"] = "ollama"
-		}
+		extraHeaders["x-api-key"] = "ollama"
 	}
 
 	now := s.nowUTC()

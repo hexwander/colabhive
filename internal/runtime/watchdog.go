@@ -321,10 +321,30 @@ func (e *Engine) hasRecentSilentKernelKeepalive(sessID string, now time.Time) bo
 }
 
 func (e *Engine) startBackgroundLoops() {
-	e.bgWg.Add(3)
+	e.bgWg.Add(4)
 	go e.runKeepaliveAndZombieLoop()
 	go e.runResourceAndGuardrailLoop()
 	go e.runRemoteSyncLoop()
+	go e.runStartupPublicAPIAutoInit()
+}
+
+func (e *Engine) runStartupPublicAPIAutoInit() {
+	defer e.bgWg.Done()
+	if e.opts.DemoMode {
+		return
+	}
+	// Allow initial session sync & account pool warm-up to settle before running
+	// zero-click v2 Public API auto-detection / auto-provisioning once per boot.
+	timer := time.NewTimer(8 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-e.bgCtx.Done():
+		return
+	case <-timer.C:
+	}
+	runCtx, cancel := context.WithTimeout(e.bgCtx, 5*time.Minute)
+	defer cancel()
+	_ = e.RunPublicAPIAutoInit(runCtx, "startup", "")
 }
 
 func (e *Engine) runRemoteSyncLoop() {
@@ -678,12 +698,15 @@ func (e *Engine) SweepKeepaliveAndZombiesOnce(ctx context.Context, includeTunnel
 				keepaliveOK = true
 			}
 			// Periodically send a silent zero-GPU Jupyter kernel heartbeat (every ~3m when no foreground
-			// cell is streaming — including SessionBusy background `nohup` GPU jobs and Warm Pool GPUs)
+			// cell is streaming — including SessionBusy background `nohup` GPU jobs, Warm Pool GPUs,
+			// and v2 Public API runtimes whose TFE `/tun/m/r-.../keep-alive/` may return 404)
 			// so Google Colab's ~20-minute disconnected-kernel reaper does NOT kill active GPUs!
-			if sess.WarmPoolHeld || hasActiveExclusiveLease(sess, now) || isSessionGPUActivelyComputing(sess, now) || boundSessionIDs[sess.ID] {
+			isV2PublicRuntime := sess.Backend == models.BackendPublicAPI || strings.HasPrefix(sess.Endpoint, "r-")
+			if isV2PublicRuntime || sess.WarmPoolHeld || hasActiveExclusiveLease(sess, now) || isSessionGPUActivelyComputing(sess, now) || boundSessionIDs[sess.ID] {
 				if e.maybeSendSilentKernelKeepalive(ctx, acc, sess, now) {
 					keepaliveOK = true
-				} else if !keepaliveOK && e.hasRecentSilentKernelKeepalive(sess.ID, now) {
+				} else if !keepaliveOK && (e.hasRecentSilentKernelKeepalive(sess.ID, now) ||
+					(isV2PublicRuntime && (e.sessionHasActiveExecutions(sess.ID) || isSessionGPUActivelyComputing(sess, now)))) {
 					keepaliveFresh = true
 				}
 			}

@@ -366,11 +366,24 @@ func (s *runtimeMockSSHServer) dispatchCmd(cmd string, stdin []byte) ([]byte, []
 		return []byte("/root"), nil, 0
 
 	case strings.Contains(cmd, "cat > "):
-		matches := reQuotedPath.FindAllStringSubmatch(cmd, -1)
-		if len(matches) == 0 {
-			return nil, []byte("missing upload path"), 1
+		target := ""
+		if mvIdx := strings.Index(cmd, "mv -f -- "); mvIdx != -1 {
+			mvPart := cmd[mvIdx+len("mv -f -- "):]
+			if orIdx := strings.Index(mvPart, " || "); orIdx != -1 {
+				mvPart = mvPart[:orIdx]
+			}
+			mvMatches := reQuotedPath.FindAllStringSubmatch(mvPart, -1)
+			if len(mvMatches) >= 2 {
+				target = mvMatches[1][1]
+			}
 		}
-		target := matches[len(matches)-1][1]
+		if target == "" {
+			matches := reQuotedPath.FindAllStringSubmatch(cmd, -1)
+			if len(matches) == 0 {
+				return nil, []byte("missing upload path"), 1
+			}
+			target = matches[len(matches)-1][1]
+		}
 		s.mu.Lock()
 		s.files[target] = append([]byte(nil), stdin...)
 		s.mu.Unlock()

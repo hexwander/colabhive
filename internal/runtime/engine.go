@@ -50,9 +50,11 @@ var _ models.RuntimeEngine = (*Engine)(nil)
 // Options configures the RuntimeEngine. Zero values fall back to production defaults.
 type Options struct {
 	DemoMode                bool
-	TunnelBaseURL           string
-	PublicAPIBaseURL        string
-	KeepaliveInterval       time.Duration
+	TunnelBaseURL               string
+	PublicAPIBaseURL            string
+	CloudResourceManagerBaseURL string
+	ServiceUsageBaseURL         string
+	KeepaliveInterval           time.Duration
 	TunnelPingInterval      time.Duration
 	KernelKeepaliveInterval time.Duration
 	ResourcePollInterval    time.Duration
@@ -71,6 +73,7 @@ type Options struct {
 	StartupReapGrace        time.Duration
 	HTTPClientFactory       func(proxyURL string) (*http.Client, *websocket.Dialer, error)
 	BlockPrivateLANSSH      bool
+	ForceStrictOAuthSafety  bool // forces full anti-ban OAuth backoff/budget/post-release cooldown even on loopback test URLs
 }
 
 type sessionMemState struct {
@@ -91,10 +94,12 @@ type sessionMemState struct {
 
 // Engine implements models.RuntimeEngine depending solely on models interfaces.
 type pendingUnassignEntry struct {
-	accountID string
-	endpoint  string
-	addedAt   time.Time
-	attempts  int
+	accountID   string
+	endpoint    string
+	runtimeName string
+	backend     models.BackendAPIType
+	addedAt     time.Time
+	attempts    int
 }
 
 type stockoutStreakEntry struct {
@@ -146,10 +151,19 @@ type Engine struct {
 	grabMu           sync.Mutex
 	grabPersistMu    sync.Mutex
 	grabQueue        *gpuGrabQueue
-	rateLimitHits    int
-	rateLimitUntil   time.Time
-	stockoutStreaks  map[string]stockoutStreakEntry
-	pendingAssignNBH map[string]pendingAssignNBHEntry
+	rateLimitHits       int
+	rateLimitUntil      time.Time
+	stockoutStreaks     map[string]stockoutStreakEntry
+	pendingAssignNBH    map[string]pendingAssignNBHEntry
+	publicAPICap         map[string]publicAPICapEntry
+	publicAPIAccLocksMu  sync.Mutex
+	publicAPIAccLocks    map[string]*sync.Mutex
+	publicAPIAutoMu      sync.Mutex
+	publicAPIAutoStateMu sync.Mutex
+	publicAPIAutoStatus  PublicAPIAutoInitStatus
+	oauthFast503Streaks  map[string]int
+	oauthSlow503Streaks map[string]int
+	oauthHighTierProbes map[string][]time.Time
 
 	bgMu             sync.Mutex
 	bgClosed         bool
@@ -187,6 +201,14 @@ func NewConcreteEngine(
 		opts.PublicAPIBaseURL = models.ColabPublicAPIDomain
 	}
 	opts.PublicAPIBaseURL = strings.TrimRight(opts.PublicAPIBaseURL, "/")
+	if strings.TrimSpace(opts.CloudResourceManagerBaseURL) == "" {
+		opts.CloudResourceManagerBaseURL = "https://cloudresourcemanager.googleapis.com"
+	}
+	opts.CloudResourceManagerBaseURL = strings.TrimRight(opts.CloudResourceManagerBaseURL, "/")
+	if strings.TrimSpace(opts.ServiceUsageBaseURL) == "" {
+		opts.ServiceUsageBaseURL = "https://serviceusage.googleapis.com"
+	}
+	opts.ServiceUsageBaseURL = strings.TrimRight(opts.ServiceUsageBaseURL, "/")
 	if opts.KeepaliveInterval <= 0 {
 		opts.KeepaliveInterval = 8 * time.Second
 	}
@@ -247,8 +269,9 @@ func NewConcreteEngine(
 		sshClients:       make(map[string]*sshtunnel.Client),
 		sshHostKeyFPs:    make(map[string]string),
 		sshHostPool:      sshtunnel.NewHostConnManager(),
-		sshAccLocks:      make(map[string]*sync.Mutex),
-		sessLocks:        make(map[string]*sync.Mutex),
+		sshAccLocks:       make(map[string]*sync.Mutex),
+		publicAPIAccLocks: make(map[string]*sync.Mutex),
+		sessLocks:         make(map[string]*sync.Mutex),
 		inFlightEps:      make(map[string]map[string]bool),
 		inFlightProv:     make(map[string]int),
 		deferredSyncAccs: make(map[string]bool),
@@ -890,16 +913,181 @@ type assignResponseWire struct {
 	Variant any    `json:"variant,omitempty"`
 	P       bool   `json:"p,omitempty"` // recaptcha v2 required flag from legacy GET prereq
 
+	// Anti-abuse / denial outcome fields (Google returns HTTP 503 + {"outcome":5,...} on DENYLISTED)
+	Outcome int `json:"outcome,omitempty"`
+	Sub     int `json:"sub,omitempty"`
+	SubTier int `json:"subTier,omitempty"`
+
 	// Step 2 / Already-assigned response fields
 	Accelerator      string                `json:"accelerator,omitempty"`
 	Endpoint         string                `json:"endpoint,omitempty"`
 	MachineShape     any                   `json:"machineShape,omitempty"`
 	RuntimeProxyInfo *runtimeProxyInfoWire `json:"runtimeProxyInfo,omitempty"`
+
+	// Internal channel & v2 runtime metadata populated by provisionOnAccount
+	Channel     string `json:"-"`
+	RuntimeName string `json:"-"`
+}
+
+// gpuDowngradeMismatchError signals that Google silently allocated a lower/different GPU tier
+// (or smaller VRAM variant) than the caller's strictly locked target GPU (`AutoFallback: false`
+// or `MinVRAMGB` floor). ColabHive immediately releases the unwanted VM and retries automatically.
+type gpuDowngradeMismatchError struct {
+	Requested models.AcceleratorType
+	Assigned  models.AcceleratorType
+	Detail    string
+	Channel   string
+}
+
+func (e *gpuDowngradeMismatchError) Error() string {
+	if strings.TrimSpace(e.Detail) != "" {
+		return e.Detail
+	}
+	return fmt.Sprintf("Google silently downgraded locked %s to %s (%s); auto-released to retry", e.Requested, e.Assigned, firstNonEmpty(e.Channel, "colab"))
+}
+
+func inferAcceleratorFromGPUName(name string) models.AcceleratorType {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "" {
+		return ""
+	}
+	switch {
+	case strings.Contains(low, "rtx pro 6000") || strings.Contains(low, "blackwell") || strings.Contains(low, " g4"):
+		return models.AcceleratorG4
+	case strings.Contains(low, "h100"):
+		return models.AcceleratorH100
+	case strings.Contains(low, "a100"):
+		return models.AcceleratorA100
+	case strings.Contains(low, "l4"):
+		return models.AcceleratorL4
+	case strings.Contains(low, "t4"):
+		return models.AcceleratorT4
+	default:
+		return ""
+	}
+}
+
+func gpuTierRankForDowngrade(acc models.AcceleratorType) int {
+	switch acc {
+	case models.AcceleratorG4:
+		return 60
+	case models.AcceleratorH100:
+		return 55
+	case models.AcceleratorA100:
+		return 50
+	case models.AcceleratorV6E1:
+		return 40
+	case models.AcceleratorL4:
+		return 30
+	case models.AcceleratorV5E1:
+		return 25
+	case models.AcceleratorT4:
+		return 20
+	case models.AcceleratorCPU:
+		return 10
+	default:
+		return 0
+	}
+}
+
+func isStrictGPUDowngrade(actual, requested models.AcceleratorType) bool {
+	if actual == "" || requested == "" || actual == requested {
+		return false
+	}
+	ra := gpuTierRankForDowngrade(actual)
+	rr := gpuTierRankForDowngrade(requested)
+	return ra > 0 && rr > 0 && ra < rr
+}
+
+func isAssignedAcceleratorAcceptable(actual, requested models.AcceleratorType, req models.SessionAllocRequest) bool {
+	if actual == "" || actual == requested {
+		return true
+	}
+	// Strictly locked GPU (`AutoFallback == false` / `StrictGPU == true`): NEVER accept a silent downgrade!
+	if !req.AutoFallback {
+		return false
+	}
+	// Even with fallback enabled, enforce Large-VRAM and MinVRAMGB floors so a 96GB/80GB job never silently gets L4/T4.
+	if req.RequireLargeVRAM && !isHighTierGPUAccelerator(actual) {
+		return false
+	}
+	if req.MinVRAMGB > 0 {
+		if sp, ok := models.GetHardwareSpec(actual); ok {
+			maxVRAM := sp.VRAMGB
+			if actual == models.AcceleratorA100 && req.HighMem {
+				maxVRAM = 80
+			}
+			if maxVRAM > 0 && maxVRAM < req.MinVRAMGB {
+				return false
+			}
+		}
+	}
+	if len(req.FallbackChain) > 0 {
+		for _, allowed := range req.FallbackChain {
+			if allowed == actual {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// assignOutcomeDenylistedError indicates Google's anti-abuse system rejected runtime allocation
+// with `outcome: 5` (`/tun/m/assign`) or `reason: "DENYLISTED"` (v2 Public API). The account MUST
+// be quarantined permanently in SQLite until manually cleared — retrying deepens the block.
+type assignOutcomeDenylistedError struct {
+	StatusCode int
+	Outcome    int
+	Reason     string
+	Body       string
+}
+
+func (e *assignOutcomeDenylistedError) Error() string {
+	reason := strings.TrimSpace(e.Reason)
+	if reason == "" {
+		reason = fmt.Sprintf("outcome=%d (DENYLISTED)", e.Outcome)
+	}
+	if b := sanitizeHTTPStatusBody(e.StatusCode, e.Body); b != "" {
+		return fmt.Sprintf("colab account denylisted (%s): %s", reason, b)
+	}
+	return fmt.Sprintf("colab account denylisted (%s)", reason)
+}
+
+// assignCaptchaRequiredError indicates Google Colab required interactive reCAPTCHA (`p=true`).
+type assignCaptchaRequiredError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *assignCaptchaRequiredError) Error() string {
+	if strings.TrimSpace(e.Body) != "" {
+		return e.Body
+	}
+	return "colab /tun/m/assign required interactive reCAPTCHA verification (p=true)"
+}
+
+// oauthProbeBudgetExceededError indicates an account reached its safe per-hour/per-day OAuth
+// high-tier probe budget and must wait without sending another POST to Google.
+type oauthProbeBudgetExceededError struct {
+	AccountID string
+	Tier      models.AcceleratorType
+	WaitFor   time.Duration
+	Reason    string
+}
+
+func (e *oauthProbeBudgetExceededError) Error() string {
+	if strings.TrimSpace(e.Reason) != "" {
+		return e.Reason
+	}
+	return fmt.Sprintf("oauth high-tier anti-ban probe budget reached for %s (cooling %s)", e.Tier, e.WaitFor.Round(time.Second))
 }
 
 type httpStatusError struct {
-	StatusCode int
-	Body       string
+	StatusCode    int
+	Body          string
+	Elapsed       time.Duration
+	FromPublicAPI bool
 }
 
 func sanitizeHTTPStatusBody(statusCode int, raw string) string {
@@ -1123,6 +1311,7 @@ func (e *Engine) CreateSession(ctx context.Context, req models.SessionAllocReque
 	callerNBH := strings.TrimSpace(req.NotebookHash)
 	callerNBHOwner := ""
 	slowAttempts := 0
+	slowMissesByTier := make(map[models.AcceleratorType]int)
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if ctx.Err() != nil {
@@ -1231,11 +1420,35 @@ func (e *Engine) CreateSession(ctx context.Context, req models.SessionAllocReque
 				delete(triedPairs, pairKey)
 				return
 			}
-			if req.MaxSlowAttempts > 0 && isSlowCapacityProbeFailure(provErr, provDur) {
-				slowAttempts++
-				if slowAttempts >= req.MaxSlowAttempts {
-					stopLoop = true
-					return
+			if isSlowCapacityProbeFailure(provErr, provDur) {
+				slowMissesByTier[assignedTier]++
+				if autoFallback {
+					if remTiers := remainingFallbackTiersAfter(assignedTier, candidateTiers); len(remTiers) > 0 {
+						shouldAdvanceTier := false
+						if req.MaxSlowAttempts > 0 && (req.MaxSlowAttempts-(slowAttempts+1)) > 0 && (req.MaxSlowAttempts-(slowAttempts+1)) <= len(remTiers) {
+							// Prevent multi-account fallback starvation: when only enough slow budget remains
+							// to test fallback tiers (e.g. MaxSlowAttempts=2 across 10 idle accounts), advance
+							// directly from G4 -> A100 on the next attempt instead of burning the budget on a
+							// 2nd account's G4 probe while A100 is never tried!
+							shouldAdvanceTier = true
+						} else if req.MaxSlowAttempts == 0 && slowMissesByTier[assignedTier] >= 2 && provDur >= 15*time.Second {
+							// Interactive auto_fallback across large pools: after 2 real slow capacity misses
+							// on G4 (~90s), advance to A100 instead of blocking for 10 × 45s.
+							shouldAdvanceTier = true
+						}
+						if shouldAdvanceTier {
+							req.Accelerator = remTiers[0]
+							req.FallbackChain = remTiers
+							candidateTiers = remTiers
+						}
+					}
+				}
+				if req.MaxSlowAttempts > 0 {
+					slowAttempts++
+					if slowAttempts >= req.MaxSlowAttempts {
+						stopLoop = true
+						return
+					}
 				}
 			}
 		}()
@@ -1283,9 +1496,14 @@ func (e *Engine) classifyAndRecordProvisionFailure(
 				reason, e.recordAndComputeStockoutCooldown(acc, assignedTier, now))
 			req.ExcludedAccountTiers = appendUniqueStr(req.ExcludedAccountTiers, pairKey)
 			return false
-		case browserbridge.CodeRateLimited, browserbridge.CodeCaptchaRequired:
+		case browserbridge.CodeRateLimited:
 			e.recordGrabRateLimitHit(now)
 			e.markAccountHealthSafe(ctx, acc.ID, models.HealthCooldownRateLimit, reason, 5*time.Minute)
+			req.ExcludedAccountIDs = appendUniqueStr(req.ExcludedAccountIDs, acc.ID)
+			return false
+		case browserbridge.CodeCaptchaRequired:
+			e.recordGrabRateLimitHit(now)
+			e.markAccountHealthSafe(ctx, acc.ID, models.HealthCooldownRateLimit, reason, 60*time.Minute)
 			req.ExcludedAccountIDs = appendUniqueStr(req.ExcludedAccountIDs, acc.ID)
 			return false
 		case browserbridge.CodeTooManySessions, browserbridge.CodeAccountBusy:
@@ -1316,6 +1534,43 @@ func (e *Engine) classifyAndRecordProvisionFailure(
 		}
 	}
 
+	// 0. Permanent anti-abuse denylist (`outcome: 5` on HTTP 503 or v2 `DENYLISTED`) ->
+	// IMMEDIATELY quarantine account in SQLite across ALL channels (OAuth & Browser Bridge)
+	// with zero expiry until the user manually resolves/re-enables it. NEVER retry into a ban!
+	var denyErr *assignOutcomeDenylistedError
+	if errors.As(provErr, &denyErr) {
+		e.markAccountHealthSafe(ctx, acc.ID, models.HealthQuarantinedDenylist, denyErr.Error(), 0)
+		req.ExcludedAccountIDs = appendUniqueStr(req.ExcludedAccountIDs, acc.ID)
+		return false
+	}
+
+	// 0b. Interactive reCAPTCHA challenge (`p: true`) -> pause account for 60m across all channels.
+	var capReqErr *assignCaptchaRequiredError
+	if errors.As(provErr, &capReqErr) {
+		e.recordGrabRateLimitHit(time.Now().UTC())
+		e.markAccountHealthSafe(ctx, acc.ID, models.HealthCooldownRateLimit, capReqErr.Error(), 60*time.Minute)
+		req.ExcludedAccountIDs = appendUniqueStr(req.ExcludedAccountIDs, acc.ID)
+		return false
+	}
+
+	// 0c. Local OAuth/v2 anti-ban hourly/daily probe budget guard -> cool all high-tier GPUs
+	// for the real wait window (without spinning 0ms sibling-tier attempts) and exclude acc for this turn.
+	var budgetErr *oauthProbeBudgetExceededError
+	if errors.As(provErr, &budgetErr) {
+		waitDur := budgetErr.WaitFor
+		if waitDur < 5*time.Minute {
+			waitDur = 5 * time.Minute
+		}
+		if waitDur > 60*time.Minute {
+			waitDur = 60 * time.Minute
+		}
+		for _, ht := range []models.AcceleratorType{models.AcceleratorG4, models.AcceleratorH100, models.AcceleratorA100} {
+			e.markGPUEntitlementSafe(ctx, acc.ID, ht, models.EntitlementCooldown, budgetErr.Error(), waitDur)
+		}
+		req.ExcludedAccountIDs = appendUniqueStr(req.ExcludedAccountIDs, acc.ID)
+		return false
+	}
+
 	// 1. Jupyter kernel bootstrap failure after /tun/m/assign succeeded -> 2m tier cooldown + exclude acc:tier.
 	var kbErr *kernelBootstrapError
 	if errors.As(provErr, &kbErr) {
@@ -1324,12 +1579,23 @@ func (e *Engine) classifyAndRecordProvisionFailure(
 		return false
 	}
 
-	// 1b. Out-of-stock / capacity probe timeout on POST /tun/m/assign after Step 1 GET succeeded ->
-	// cool down ONLY acc:tier using per-egress progressive stockout cooldown (12s initial, stepping up
-	// to 25s/45s/75s on sustained consecutive 503/timeout streaks per egress+tier, or 30s/45s on 429).
+	// 1b. Google silently downgraded a strictly locked GPU (or VRAM floor violated): VM was already
+	// released in finishProvisionedSession's defer rollback; apply a brief tier cooldown and let
+	// CreateSession / GrabQueue automatically keep re-grabbing the locked GPU without failing!
+	var mismatchErr *gpuDowngradeMismatchError
+	if errors.As(provErr, &mismatchErr) {
+		coolDur := e.recordAndComputeStockoutCooldown(acc, assignedTier, time.Now().UTC())
+		e.markGPUEntitlementSafe(ctx, acc.ID, assignedTier, models.EntitlementCooldown, mismatchErr.Error(), coolDur)
+		req.ExcludedAccountTiers = appendUniqueStr(req.ExcludedAccountTiers, pairKey)
+		return false
+	}
+
+	// 1c. Out-of-stock / capacity probe timeout on POST /tun/m/assign or v2 waitOperation ->
+	// use safe OAuth anti-ban backoff (3m -> 6m -> 12m -> 20m) on production high-tier GPUs.
 	var capTimeoutErr *assignCapacityTimeoutError
 	if errors.As(provErr, &capTimeoutErr) {
-		e.markGPUEntitlementSafe(ctx, acc.ID, assignedTier, models.EntitlementCooldown, provErr.Error(), e.recordAndComputeStockoutCooldown(acc, assignedTier, time.Now().UTC()))
+		coolDur := e.computeOAuth503Cooldown(acc, assignedTier, nil, time.Now().UTC())
+		e.markGPUEntitlementSafe(ctx, acc.ID, assignedTier, models.EntitlementCooldown, provErr.Error(), coolDur)
 		req.ExcludedAccountTiers = appendUniqueStr(req.ExcludedAccountTiers, pairKey)
 		return false
 	}
@@ -1343,14 +1609,23 @@ func (e *Engine) classifyAndRecordProvisionFailure(
 			req.ExcludedAccountIDs = appendUniqueStr(req.ExcludedAccountIDs, acc.ID)
 			return false
 
+		case stErr.StatusCode == http.StatusPaymentRequired:
+			e.markAccountHealthSafe(ctx, acc.ID, models.HealthQuotaLowFreeOnly, fmt.Sprintf("HTTP 402 quota exhausted: %s", sanitizeHTTPStatusBody(stErr.StatusCode, stErr.Body)), 30*time.Minute)
+			req.ExcludedAccountIDs = appendUniqueStr(req.ExcludedAccountIDs, acc.ID)
+			return false
+
 		case stErr.StatusCode == http.StatusTooManyRequests:
 			e.recordGrabRateLimitHit(time.Now().UTC())
-			e.markAccountHealthSafe(ctx, acc.ID, models.HealthCooldownRateLimit, fmt.Sprintf("HTTP 429 rate limited: %s", sanitizeHTTPStatusBody(stErr.StatusCode, stErr.Body)), 5*time.Minute)
+			e.markAccountHealthSafe(ctx, acc.ID, models.HealthCooldownRateLimit, fmt.Sprintf("HTTP 429 rate limited: %s", sanitizeHTTPStatusBody(stErr.StatusCode, stErr.Body)), 15*time.Minute)
 			req.ExcludedAccountIDs = appendUniqueStr(req.ExcludedAccountIDs, acc.ID)
 			return false
 
 		case stErr.StatusCode == http.StatusPreconditionFailed:
-			e.markAccountHealthSafe(ctx, acc.ID, models.HealthMaxConcurrency, "HTTP 412 TooManyAssignments", 10*time.Minute)
+			cool412 := 10 * time.Minute
+			if e.strictOAuthSafetyEnabled() && isHighTierGPUAccelerator(assignedTier) {
+				cool412 = 20 * time.Minute
+			}
+			e.markAccountHealthSafe(ctx, acc.ID, models.HealthMaxConcurrency, "HTTP 412 TooManyAssignments", cool412)
 			req.ExcludedAccountIDs = appendUniqueStr(req.ExcludedAccountIDs, acc.ID)
 			return false
 
@@ -1360,10 +1635,12 @@ func (e *Engine) classifyAndRecordProvisionFailure(
 			return false
 
 		case stErr.StatusCode == http.StatusServiceUnavailable:
-			// HTTP 503 means zone stockout or GFE soft-throttling: start fast (12s) to catch brief
-			// openings, then progressively widen per (egress, tier) streak (25s -> 45s -> 75s) so
-			// shared IPs don't hammer Google and stay soft-throttled.
-			e.markGPUEntitlementSafe(ctx, acc.ID, assignedTier, models.EntitlementCooldown, fmt.Sprintf("HTTP %d transient capacity/backend error", stErr.StatusCode), e.recordAndComputeStockoutCooldown(acc, assignedTier, time.Now().UTC()))
+			coolDur := e.computeOAuth503Cooldown(acc, assignedTier, stErr, time.Now().UTC())
+			reason := fmt.Sprintf("HTTP %d transient capacity/backend error", stErr.StatusCode)
+			if e.strictOAuthSafetyEnabled() && isHighTierGPUAccelerator(assignedTier) && stErr.Elapsed > 0 && stErr.Elapsed < 5*time.Second && !stErr.FromPublicAPI {
+				reason = fmt.Sprintf("HTTP 503 fast reject (%dms) — anti-ban safety cooldown %s", stErr.Elapsed.Milliseconds(), coolDur.Round(time.Second))
+			}
+			e.markGPUEntitlementSafe(ctx, acc.ID, assignedTier, models.EntitlementCooldown, reason, coolDur)
 			req.ExcludedAccountTiers = appendUniqueStr(req.ExcludedAccountTiers, pairKey)
 			return false
 
@@ -1574,7 +1851,221 @@ func (e *Engine) resetStockoutStreak(acc *models.Account, tier models.Accelerato
 	if e.stockoutStreaks != nil {
 		delete(e.stockoutStreaks, key)
 	}
+	if acc != nil && acc.ID != "" {
+		accTierKey := acc.ID + "|" + string(tier)
+		if e.oauthFast503Streaks != nil {
+			delete(e.oauthFast503Streaks, accTierKey)
+		}
+		if e.oauthSlow503Streaks != nil {
+			delete(e.oauthSlow503Streaks, accTierKey)
+		}
+	}
 	e.grabMu.Unlock()
+}
+
+const (
+	oauthHighTierMaxPerHour     = 12  // balanced anti-ban cap for legacy /tun/m/assign
+	oauthHighTierMaxPerDay      = 60  // balanced anti-ban cap for legacy /tun/m/assign
+	publicAPIHighTierMaxPerHour = 30  // polite cap for official v2 Public API (each LRO ~45s)
+	publicAPIHighTierMaxPerDay  = 240 // polite cap for official v2 Public API
+	oauthFast503Threshold       = 5 * time.Second
+	highTierPostReleaseCool     = 15 * time.Minute
+)
+
+func isPublicAPIAccount(acc *models.Account) bool {
+	return acc != nil && acc.PublicAPISupported
+}
+
+func (e *Engine) isVerifiedPublicAPIAccount(acc *models.Account, now time.Time) bool {
+	if acc == nil {
+		return false
+	}
+	if acc.PublicAPISupported {
+		return true
+	}
+	if e != nil {
+		if sup, known := e.getCachedPublicAPICap(acc.ID, effectiveQuotaProject(acc), now); known && sup {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) strictOAuthSafetyEnabled() bool {
+	if e == nil {
+		return false
+	}
+	if e.opts.ForceStrictOAuthSafety {
+		return true
+	}
+	if e.opts.DemoMode || e.opts.DisableBackgroundLoops {
+		return false
+	}
+	raw := strings.TrimSpace(e.opts.TunnelBaseURL)
+	if raw == "" {
+		return true
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return true
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	return host != "127.0.0.1" && host != "localhost" && host != "::1"
+}
+
+// computeOAuth503Cooldown protects production Google Colab accounts against Google's
+// anti-abuse denylist (`outcome: 5`) triggered by short-interval (12-30s) `/tun/m/assign` retries:
+//   - Fast 503 (<5s on `/tun/m/assign`): 30m cooldown on hit #1, 6h on hit #2+.
+//   - Slow 503 (~30s HTML timeout / v2 FAILED_PRECONDITION / capacity timeout) on high-tier GPUs:
+//     escalates 3m -> 6m -> 12m -> 20m (with positive-only jitter), while still allowing pure OAuth
+//     accounts to stay active in background queues and catch off-peak openings safely.
+func (e *Engine) computeOAuth503Cooldown(acc *models.Account, tier models.AcceleratorType, stErr *httpStatusError, now time.Time) time.Duration {
+	if !e.strictOAuthSafetyEnabled() || !isHighTierGPUAccelerator(tier) || acc == nil || acc.ID == "" {
+		return e.recordAndComputeStockoutCooldown(acc, tier, now)
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	accTierKey := acc.ID + "|" + string(tier)
+	isFast := stErr != nil && stErr.StatusCode == http.StatusServiceUnavailable &&
+		stErr.Elapsed > 0 && stErr.Elapsed < oauthFast503Threshold && !stErr.FromPublicAPI
+
+	e.grabMu.Lock()
+	if isFast {
+		if e.oauthFast503Streaks == nil {
+			e.oauthFast503Streaks = make(map[string]int)
+		}
+		e.oauthFast503Streaks[accTierKey]++
+		hits := e.oauthFast503Streaks[accTierKey]
+		e.grabMu.Unlock()
+		if hits >= 2 {
+			return 6 * time.Hour
+		}
+		return 30 * time.Minute
+	}
+
+	if e.oauthSlow503Streaks == nil {
+		e.oauthSlow503Streaks = make(map[string]int)
+	}
+	e.oauthSlow503Streaks[accTierKey]++
+	slowHits := e.oauthSlow503Streaks[accTierKey]
+	if e.oauthFast503Streaks != nil {
+		delete(e.oauthFast503Streaks, accTierKey)
+	}
+	e.grabMu.Unlock()
+
+	var base time.Duration
+	isV2Public := (stErr != nil && stErr.FromPublicAPI) || (stErr == nil && e.isVerifiedPublicAPIAccount(acc, now))
+	if isV2Public {
+		// Official VS Code v2 Public API (`colaboratory.googleapis.com` + per-account GCP quota
+		// project): each `waitOperation` already takes ~45s server-side, so polite 45s -> 90s ->
+		// 2m -> 3m backoff avoids starving idle Ultra accounts while staying well within quotas.
+		switch {
+		case slowHits >= 4:
+			base = 3 * time.Minute
+		case slowHits == 3:
+			base = 2 * time.Minute
+		case slowHits == 2:
+			base = 90 * time.Second
+		default:
+			base = 45 * time.Second
+		}
+	} else {
+		switch {
+		case slowHits >= 4:
+			base = 12 * time.Minute
+		case slowHits == 3:
+			base = 8 * time.Minute
+		case slowHits == 2:
+			base = 4 * time.Minute
+		default:
+			base = 2 * time.Minute
+		}
+	}
+	// Positive-only deterministic jitter (+0..20%) so multi-account probes never synchronize.
+	jitterFrac := float64((now.UnixNano()>>4)%21) / 100.0
+	return base + time.Duration(float64(base)*jitterFrac)
+}
+
+// checkAndRecordOAuthHighTierBudget enforces a rolling per-account hourly and daily cap on
+// legacy `/tun/m/assign` high-tier probes (6/h, 24/d). Official VS Code v2 Public API accounts
+// use checkAndRecordOAuthHighTierBudgetForAccount with a calibrated v2 cap (30/h, 240/d).
+func (e *Engine) checkAndRecordOAuthHighTierBudget(accountID string, tier models.AcceleratorType, now time.Time) error {
+	return e.checkAndRecordOAuthHighTierBudgetForAccount(&models.Account{ID: accountID}, tier, now)
+}
+
+func (e *Engine) checkAndRecordOAuthHighTierBudgetForAccount(acc *models.Account, tier models.AcceleratorType, now time.Time) error {
+	if !e.strictOAuthSafetyEnabled() || !isHighTierGPUAccelerator(tier) || acc == nil || strings.TrimSpace(acc.ID) == "" {
+		return nil
+	}
+	accountID := acc.ID
+	maxPerHour := oauthHighTierMaxPerHour
+	maxPerDay := oauthHighTierMaxPerDay
+	label := "OAuth"
+	if e.isVerifiedPublicAPIAccount(acc, now) {
+		maxPerHour = publicAPIHighTierMaxPerHour
+		maxPerDay = publicAPIHighTierMaxPerDay
+		label = "v2 Public API"
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	dayCutoff := now.Add(-24 * time.Hour)
+	hourCutoff := now.Add(-1 * time.Hour)
+
+	e.grabMu.Lock()
+	defer e.grabMu.Unlock()
+	if e.oauthHighTierProbes == nil {
+		e.oauthHighTierProbes = make(map[string][]time.Time)
+	}
+	prev := e.oauthHighTierProbes[accountID]
+	kept := prev[:0]
+	hourCount := 0
+	var oldestInHour time.Time
+	var oldestInDay time.Time
+	for _, ts := range prev {
+		if ts.After(dayCutoff) && !ts.After(now) {
+			kept = append(kept, ts)
+			if oldestInDay.IsZero() || ts.Before(oldestInDay) {
+				oldestInDay = ts
+			}
+			if ts.After(hourCutoff) {
+				hourCount++
+				if oldestInHour.IsZero() || ts.Before(oldestInHour) {
+					oldestInHour = ts
+				}
+			}
+		}
+	}
+	if len(kept) >= maxPerDay {
+		wait := oldestInDay.Add(24 * time.Hour).Sub(now)
+		if wait < 15*time.Minute {
+			wait = 15 * time.Minute
+		}
+		e.oauthHighTierProbes[accountID] = kept
+		return &oauthProbeBudgetExceededError{
+			AccountID: accountID,
+			Tier:      tier,
+			WaitFor:   wait,
+			Reason:    fmt.Sprintf("%s high-tier daily safety cap (%d/24h) reached; pausing %s", label, maxPerDay, wait.Round(time.Minute)),
+		}
+	}
+	if hourCount >= maxPerHour {
+		wait := oldestInHour.Add(1 * time.Hour).Sub(now)
+		if wait < 5*time.Minute {
+			wait = 5 * time.Minute
+		}
+		e.oauthHighTierProbes[accountID] = kept
+		return &oauthProbeBudgetExceededError{
+			AccountID: accountID,
+			Tier:      tier,
+			WaitFor:   wait,
+			Reason:    fmt.Sprintf("%s high-tier hourly safety cap (%d/h) reached; pausing %s", label, maxPerHour, wait.Round(time.Second)),
+		}
+	}
+	kept = append(kept, now)
+	e.oauthHighTierProbes[accountID] = kept
+	return nil
 }
 
 const (
@@ -1640,8 +2131,16 @@ func (e *Engine) clearAssignNBH(accountID string, tier models.AcceleratorType, h
 }
 
 func (e *Engine) recordPendingUnassign(accountID, endpoint string) {
+	e.recordPendingUnassignWithMeta(accountID, endpoint, "", "")
+}
+
+func (e *Engine) recordPendingUnassignWithMeta(accountID, endpoint, runtimeName string, backend models.BackendAPIType) {
 	accID := strings.TrimSpace(accountID)
 	ep := strings.TrimSpace(endpoint)
+	rtName := strings.TrimSpace(runtimeName)
+	if ep == "" && rtName != "" {
+		ep = strings.TrimPrefix(rtName, "runtimes/")
+	}
 	if accID == "" || ep == "" {
 		return
 	}
@@ -1651,18 +2150,29 @@ func (e *Engine) recordPendingUnassign(accountID, endpoint string) {
 	if e.pendingUnassign == nil {
 		e.pendingUnassign = make(map[string]pendingUnassignEntry)
 	}
-	if _, exists := e.pendingUnassign[key]; !exists {
+	if existing, exists := e.pendingUnassign[key]; !exists {
 		e.pendingUnassign[key] = pendingUnassignEntry{
-			accountID: accID,
-			endpoint:  ep,
-			addedAt:   time.Now().UTC(),
+			accountID:   accID,
+			endpoint:    ep,
+			runtimeName: rtName,
+			backend:     backend,
+			addedAt:     time.Now().UTC(),
 		}
+	} else {
+		if existing.runtimeName == "" && rtName != "" {
+			existing.runtimeName = rtName
+		}
+		if existing.backend == "" && backend != "" {
+			existing.backend = backend
+		}
+		e.pendingUnassign[key] = existing
 	}
 	e.inFlightMu.Unlock()
 }
 
-// sweepPendingUnassignEndpoints retries remote `/tun/m/unassign` for any endpoints whose initial
-// rollback or timed-out grab boundary cleanup failed transiently, preventing immortal orphan VMs.
+// sweepPendingUnassignEndpoints retries remote teardown (v2 DELETE /v1beta/runtimes/{id} or
+// legacy /tun/m/unassign) for any endpoints whose initial rollback or timed-out grab boundary
+// cleanup failed transiently, preventing immortal orphan VMs.
 func (e *Engine) sweepPendingUnassignEndpoints(ctx context.Context) {
 	e.inFlightMu.Lock()
 	if len(e.pendingUnassign) == 0 {
@@ -1685,7 +2195,8 @@ func (e *Engine) sweepPendingUnassignEndpoints(ctx context.Context) {
 			if sessions, lErr := e.st.ListSessions(ctx); lErr == nil {
 				owned := false
 				for _, s := range sessions {
-					if s != nil && s.AccountID == it.accountID && s.Endpoint == it.endpoint &&
+					if s != nil && s.AccountID == it.accountID &&
+						(s.Endpoint == it.endpoint || (it.runtimeName != "" && s.RuntimeName == it.runtimeName)) &&
 						!s.AdoptedExternal && s.Status != models.SessionStopped && s.Status != models.SessionLost {
 						owned = true
 						break
@@ -1708,7 +2219,7 @@ func (e *Engine) sweepPendingUnassignEndpoints(ctx context.Context) {
 		tok, proxyURL, tErr := e.acquireCredentialsForTeardown(uCtx, acc)
 		if tErr == nil && tok != "" {
 			if hc, _, cErr := e.buildClientAndDialer(proxyURL); cErr == nil && hc != nil {
-				if uErr := e.unassignEndpoint(uCtx, hc, tok, it.endpoint); uErr == nil {
+				if uErr := e.unassignProvisionedEndpointWithMeta(uCtx, acc, it.endpoint, it.runtimeName, it.backend, hc, tok); uErr == nil {
 					cancel()
 					e.inFlightMu.Lock()
 					delete(e.pendingUnassign, key)
@@ -1734,7 +2245,125 @@ func (e *Engine) sweepPendingUnassignEndpoints(ctx context.Context) {
 	}
 }
 
-func (e *Engine) reconcileTimedOutGrabAsync(accountID string, tier models.AcceleratorType, assignURL, accessToken string, hc *http.Client) {
+func (e *Engine) snapshotAccountKnownRuntimes(ctx context.Context, accountID string) (knownEndpoints map[string]bool, knownProxyURLs map[string]bool, ok bool) {
+	knownEndpoints = make(map[string]bool)
+	knownProxyURLs = make(map[string]bool)
+	accID := strings.TrimSpace(accountID)
+	if e == nil || accID == "" {
+		return knownEndpoints, knownProxyURLs, false
+	}
+	if e.st != nil {
+		sessions, err := e.st.ListSessions(ctx)
+		if err != nil {
+			// Returning an empty set on DB error would make findOrphanMatchingAssignment treat
+			// every active GPU session on this account as an orphan and hijack it!
+			return nil, nil, false
+		}
+		for _, s := range sessions {
+			if s == nil || s.AccountID != accID || s.Status == models.SessionStopped || s.Status == models.SessionLost {
+				continue
+			}
+			if ep := strings.TrimSpace(s.Endpoint); ep != "" {
+				knownEndpoints[ep] = true
+			}
+			if rt := strings.TrimSpace(s.RuntimeName); rt != "" {
+				knownEndpoints[rt] = true
+				knownEndpoints[strings.TrimPrefix(rt, "runtimes/")] = true
+			}
+			if pu := normalizeRuntimeProxyURL(s.ProxyURL); pu != "" {
+				knownProxyURLs[pu] = true
+			}
+		}
+	}
+	e.inFlightMu.Lock()
+	for ep := range e.inFlightEps[accID] {
+		if trimmed := strings.TrimSpace(ep); trimmed != "" {
+			knownEndpoints[trimmed] = true
+			knownEndpoints[strings.TrimPrefix(trimmed, "runtimes/")] = true
+		}
+	}
+	e.inFlightMu.Unlock()
+	return knownEndpoints, knownProxyURLs, true
+}
+
+func (e *Engine) snapshotAccountKnownEndpoints(ctx context.Context, accountID string) map[string]bool {
+	eps, _, ok := e.snapshotAccountKnownRuntimes(ctx, accountID)
+	if !ok {
+		return make(map[string]bool)
+	}
+	return eps
+}
+
+// findOrphanMatchingAssignment mirrors google-colab-cli PR #386's orphan-VM guard: after an
+// ambiguous POST timeout or 502/503/504, inspect active remote assignments (via v2 /v1beta/runtimes
+// or /tun/m/assignments) and immediately reclaim any brand-new matching runtime instead of leaking
+// an orphan VM or issuing a duplicate POST.
+func (e *Engine) findOrphanMatchingAssignment(
+	ctx context.Context,
+	acc *models.Account,
+	tier models.AcceleratorType,
+	highMem bool,
+	minVRAMGB int,
+	knownEndpoints map[string]bool,
+	knownProxyURLs map[string]bool,
+	knownOK bool,
+	hc *http.Client,
+	accessToken string,
+) *assignResponseWire {
+	if e == nil || acc == nil || !knownOK || hc == nil || strings.TrimSpace(accessToken) == "" {
+		return nil
+	}
+	var list []parsedRemoteAssignment
+	var err error
+	if sup, known := e.getCachedPublicAPICap(acc.ID, effectiveQuotaProject(acc), time.Now().UTC()); known && sup {
+		list, err = e.listRuntimesViaPublicAPI(ctx, acc, hc, accessToken)
+	}
+	if err != nil || len(list) == 0 {
+		if tunList, tErr := e.fetchAccountAssignments(ctx, hc, accessToken); tErr == nil {
+			list = tunList
+		}
+	}
+	for _, item := range list {
+		ep := strings.TrimSpace(item.Endpoint)
+		rtShort := strings.TrimPrefix(strings.TrimSpace(item.RuntimeName), "runtimes/")
+		normProxy := normalizeRuntimeProxyURL(item.ProxyURL)
+		if ep == "" || item.ProxyURL == "" || item.ProxyToken == "" {
+			continue
+		}
+		if knownEndpoints[ep] || (rtShort != "" && knownEndpoints[rtShort]) || (normProxy != "" && knownProxyURLs[normProxy]) {
+			continue
+		}
+		if item.Accelerator != tier {
+			continue
+		}
+		if tier == models.AcceleratorA100 && minVRAMGB > 40 && item.Shape != models.ShapeHighRAM {
+			continue
+		}
+		expSec := item.TokenTTLSecs
+		if expSec <= 0 {
+			expSec = 3600
+		}
+		wireShape := 0
+		if item.Shape == models.ShapeHighRAM {
+			wireShape = 1
+		}
+		return &assignResponseWire{
+			Accelerator:  string(item.Accelerator),
+			Endpoint:     ep,
+			RuntimeName:  strings.TrimSpace(item.RuntimeName),
+			MachineShape: wireShape,
+			RuntimeProxyInfo: &runtimeProxyInfoWire{
+				Token:                 item.ProxyToken,
+				TokenExpiresInSeconds: expSec,
+				URL:                   item.ProxyURL,
+			},
+			Channel: "oauth-orphan-reclaim",
+		}
+	}
+	return nil
+}
+
+func (e *Engine) reconcileTimedOutGrabAsync(accountID string, tier models.AcceleratorType, assignURL, accessToken string, hc *http.Client, knownEndpoints map[string]bool, knownProxyURLs map[string]bool, knownOK bool) {
 	e.bgMu.Lock()
 	if e.bgClosed || e.bgCtx == nil || e.bgCtx.Err() != nil {
 		e.bgMu.Unlock()
@@ -1746,13 +2375,36 @@ func (e *Engine) reconcileTimedOutGrabAsync(accountID string, tier models.Accele
 
 	go func() {
 		defer e.bgWg.Done()
-		recCtx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
-		defer cancel()
-		recon, rErr := e.doColabAssignStep(recCtx, hc, http.MethodGet, assignURL, accessToken, "")
-		if rErr == nil && recon != nil && strings.TrimSpace(recon.Endpoint) != "" {
-			ep := strings.TrimSpace(recon.Endpoint)
+		checkDelays := []time.Duration{0}
+		if e.strictOAuthSafetyEnabled() && isScarceWarmPoolGPU(tier) && !e.opts.DisableBackgroundLoops {
+			// Multi-point delayed orphan reconciliation (T+0s, T+15s, T+45s) so VMs allocated right
+			// after GFE's ~30s cutoff are adopted into the queue/warm pool instead of leaked.
+			checkDelays = []time.Duration{0, 15 * time.Second, 30 * time.Second}
+		}
+		acc := e.lookupAccountBestEffort(baseCtx, accountID)
+		for _, delay := range checkDelays {
+			if delay > 0 {
+				select {
+				case <-baseCtx.Done():
+					return
+				case <-time.After(delay):
+				}
+			}
+			recCtx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
+			var ep string
+			if recon, rErr := e.doColabAssignStep(recCtx, hc, http.MethodGet, assignURL, accessToken, ""); rErr == nil && recon != nil {
+				ep = strings.TrimSpace(recon.Endpoint)
+			}
+			if ep == "" && acc != nil {
+				if orphan := e.findOrphanMatchingAssignment(recCtx, acc, tier, false, 0, knownEndpoints, knownProxyURLs, knownOK, hc, accessToken); orphan != nil {
+					ep = strings.TrimSpace(orphan.Endpoint)
+				}
+			}
+			cancel()
+			if ep == "" {
+				continue
+			}
 			if isScarceWarmPoolGPU(tier) && !e.opts.DisableBackgroundLoops {
-				acc := e.lookupAccountBestEffort(baseCtx, accountID)
 				if e.hasCompatibleActiveGrabTicketForSessionWithOptions(&models.RuntimeSession{
 					AccountID:   accountID,
 					Accelerator: tier,
@@ -1765,13 +2417,23 @@ func (e *Engine) reconcileTimedOutGrabAsync(accountID string, tier models.Accele
 				}
 			}
 			unCtx, unCancel := context.WithTimeout(baseCtx, 12*time.Second)
-			uErr := e.unassignEndpoint(unCtx, hc, accessToken, ep)
+			uErr := e.unassignProvisionedEndpoint(unCtx, acc, ep, hc, accessToken)
 			unCancel()
 			if uErr != nil {
 				e.recordPendingUnassign(accountID, ep)
 			}
+			return
 		}
 	}()
+}
+
+func remainingFallbackTiersAfter(cur models.AcceleratorType, chain []models.AcceleratorType) []models.AcceleratorType {
+	for i, t := range chain {
+		if t == cur && i+1 < len(chain) {
+			return append([]models.AcceleratorType(nil), chain[i+1:]...)
+		}
+	}
+	return nil
 }
 
 func isSlowCapacityProbeFailure(err error, dur time.Duration) bool {
@@ -2121,13 +2783,8 @@ func (e *Engine) provisionOnAccount(
 	if e.shouldUseBrowserAllocator(acc, tier, req) {
 		browserWire, bErr := e.provisionViaBrowserAllocator(ctx, acc, tier, req, nbh)
 		if bErr == nil && browserWire != nil {
+			browserWire.Channel = "browser-bridge"
 			finalWire = browserWire
-			if actualAcc := models.AcceleratorType(strings.ToUpper(strings.TrimSpace(browserWire.Accelerator))); actualAcc != "" {
-				if actualSpec, okSpec := models.GetHardwareSpec(actualAcc); okSpec {
-					tier = actualAcc
-					spec = actualSpec
-				}
-			}
 			if browserWire.MachineShape == 1 {
 				shape = models.ShapeHighRAM
 			} else if tier == models.AcceleratorA100 {
@@ -2163,6 +2820,12 @@ func (e *Engine) provisionOnAccount(
 		}
 	}
 	if finalWire == nil {
+		// Enforce safe high-tier hourly/daily probe budget BEFORE touching Google endpoints
+		// (strict 6/h, 24/d for legacy /tun/m/assign; calibrated 30/h, 240/d for official v2 Public API).
+		if bErr := e.checkAndRecordOAuthHighTierBudgetForAccount(acc, tier, time.Now().UTC()); bErr != nil {
+			return nil, bErr
+		}
+
 		accessToken, proxyURL, err = e.acquireCredentials(ctx, acc)
 		if err != nil {
 			return nil, err
@@ -2172,165 +2835,227 @@ func (e *Engine) provisionOnAccount(
 			return nil, err
 		}
 
-		hasProxy := strings.TrimSpace(proxyURL) != ""
-		step1Timeout, basePostTimeout := effectiveGrabStepTimeouts(req.FromGrabQueue, hasProxy, e.opts.AssignTimeout, e.opts.GrabAssignTimeout)
+		knownEndpoints, knownProxyURLs, knownOK := e.snapshotAccountKnownRuntimes(ctx, acc.ID)
 
-		effectiveHighMem := req.HighMem
-		for shapeAttempt := 0; shapeAttempt < 2; shapeAttempt++ {
-			assignURL := e.buildAssignURL(nbh, tier, spec, effectiveHighMem)
-			sentHighMem := models.ResolveAssignShapeParam(tier, effectiveHighMem) == "hm"
-			canDropHighMemOn400 := sentHighMem && shapeAttempt == 0 && !(tier == models.AcceleratorA100 && req.MinVRAMGB > 40)
-
-			// Step 1: Pre-Flight XSRF GET /tun/m/assign (metadata call; fast 8s cap for direct grab probes,
-			// 15s for proxied grab probes whose multi-hop SOCKS5/HTTP RTT can be 1.5-3.0s, 20s otherwise).
-			step1Ctx, cancelStep1 := context.WithTimeout(ctx, step1Timeout)
-			step1Wire, err := e.doColabAssignStep(step1Ctx, httpClient, http.MethodGet, assignURL, accessToken, "")
-			cancelStep1()
-			if err != nil {
+		// Official VS Code v2 Public API fast-path (`https://colaboratory.googleapis.com/v1beta/runtimes`
+		// + `waitOperation` up to 200s): avoids `/tun/m/assign`'s ~30s GFE synchronous timeout whenever
+		// this account's OAuth client is allowlisted for `colaboratory.googleapis.com`.
+		if e.probePublicAPISupport(ctx, acc, httpClient, accessToken) {
+			v2Wait := time.Duration(publicAPIMaxWaitSec) * time.Second
+			if fastFallbackProbe && e.opts.FallbackAssignTimeout > 0 && e.opts.FallbackAssignTimeout < v2Wait {
+				v2Wait = e.opts.FallbackAssignTimeout
+				// Real Google Colab v2 G4/A100 allocations routinely take 35-55s inside waitOperation;
+				// never cut production v2 waits below 65s just because auto_fallback is enabled.
+				if !strings.Contains(e.opts.PublicAPIBaseURL, "127.0.0.1") && !strings.Contains(e.opts.PublicAPIBaseURL, "localhost") && v2Wait < 65*time.Second {
+					v2Wait = 65 * time.Second
+				}
+			}
+			v2Wire, v2Err := e.createRuntimeViaPublicAPI(ctx, acc, tier, spec, req.HighMem, httpClient, accessToken, v2Wait)
+			if v2Err == nil && v2Wire != nil {
+				v2Wire.Channel = "v2-public-api"
+				finalWire = v2Wire
+			} else if v2Err != nil && !errors.Is(v2Err, errPublicAPIUnsupported) {
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
-				var st1Err *httpStatusError
-				if canDropHighMemOn400 && errors.As(err, &st1Err) && st1Err.StatusCode == http.StatusBadRequest {
-					effectiveHighMem = false
-					shape = models.EffectiveMachineShape(tier, false)
-					continue
+				// Only attempt orphan reclaim on ambiguous outcomes (timeout, network error, or 5xx);
+				// NEVER hijack an existing active VM on deterministic 4xx rejections (400/401/402/403/412/429)
+				// or DENYLISTED responses.
+				var denyErr *assignOutcomeDenylistedError
+				var stErr *httpStatusError
+				isDeterministic4xx := errors.As(v2Err, &denyErr) ||
+					(errors.As(v2Err, &stErr) && stErr.StatusCode >= 400 && stErr.StatusCode < 500)
+				if knownOK && !isDeterministic4xx {
+					recCtx, cancelRec := context.WithTimeout(ctx, 8*time.Second)
+					orphan := e.findOrphanMatchingAssignment(recCtx, acc, tier, req.HighMem, req.MinVRAMGB, knownEndpoints, knownProxyURLs, knownOK, httpClient, accessToken)
+					cancelRec()
+					if orphan != nil {
+						finalWire = orphan
+					} else {
+						return nil, v2Err
+					}
+				} else {
+					return nil, v2Err
 				}
-				return nil, err
 			}
-			if acc.ProxyID != "" {
-				e.reportProxySuccess(acc.ProxyID)
-			}
-			if acc.Health == models.HealthProxyError {
-				nextHealth := models.HealthHealthy
-				if acc.ActiveAssignments > 0 {
-					nextHealth = models.HealthActiveWorking
-				}
-				e.markAccountHealthSafe(ctx, acc.ID, nextHealth, "", 0)
-			}
+		}
 
-			if step1Wire.Endpoint != "" && step1Wire.RuntimeProxyInfo != nil {
-				// Already assigned (reconciliation hit).
-				finalWire = step1Wire
-				break
-			}
+		if finalWire == nil {
+			hasProxy := strings.TrimSpace(proxyURL) != ""
+			step1Timeout, basePostTimeout := effectiveGrabStepTimeouts(req.FromGrabQueue, hasProxy, e.opts.AssignTimeout, e.opts.GrabAssignTimeout)
 
-			// Guard against Colab's silent A100 fallback when an unrecognized accelerator enum is sent.
-			if step1Wire.Acc != "" && spec.WireAccelerator != "" &&
-				!strings.EqualFold(step1Wire.Acc, spec.WireAccelerator) &&
-				!(tier == models.AcceleratorCPU && strings.EqualFold(step1Wire.Acc, "NONE")) {
-				return nil, &httpStatusError{
-					StatusCode: http.StatusBadRequest,
-					Body:       fmt.Sprintf("backend normalized requested %s to %s", spec.WireAccelerator, step1Wire.Acc),
-				}
-			}
-			if step1Wire.P {
-				return nil, &httpStatusError{
-					StatusCode: http.StatusTooManyRequests,
-					Body:       "colab /tun/m/assign GET required interactive reCAPTCHA verification (p=true)",
-				}
-			}
-			if step1Wire.Token == "" {
-				return nil, errors.New("colab /tun/m/assign GET omitted XSRF token")
-			}
+			effectiveHighMem := req.HighMem
+			for shapeAttempt := 0; shapeAttempt < 2; shapeAttempt++ {
+				assignURL := e.buildAssignURL(nbh, tier, spec, effectiveHighMem)
+				sentHighMem := models.ResolveAssignShapeParam(tier, effectiveHighMem) == "hm"
+				canDropHighMemOn400 := sentHighMem && shapeAttempt == 0 && !(tier == models.AcceleratorA100 && req.MinVRAMGB > 40)
 
-			// Step 2: Commit Allocation POST /tun/m/assign with X-Goog-Colab-Token.
-			// - Background Grab Queue probes use GrabAssignTimeout (default 45s direct / 50s proxied) EVEN with strict_gpu=true:
-			//   real Colab G4/A100 allocations normally respond in 6-12s but can take 25-40s during peak congestion
-			//   before Google either commits a node or cleanly returns HTTP 503, while dead connections still fail safely.
-			// - Auto-fallback calls with lower tiers behind `tier` use FallbackAssignTimeout (default 20s).
-			postTimeout := basePostTimeout
-			if fastFallbackProbe {
-				fbTimeout := e.opts.FallbackAssignTimeout
-				if fbTimeout <= 0 {
-					fbTimeout = 20 * time.Second
+				// Step 1: Pre-Flight XSRF GET /tun/m/assign (metadata call; fast 8s cap for direct grab probes,
+				// 15s for proxied grab probes whose multi-hop SOCKS5/HTTP RTT can be 1.5-3.0s, 20s otherwise).
+				step1Ctx, cancelStep1 := context.WithTimeout(ctx, step1Timeout)
+				step1Wire, err := e.doColabAssignStep(step1Ctx, httpClient, http.MethodGet, assignURL, accessToken, "")
+				cancelStep1()
+				if err != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					var st1Err *httpStatusError
+					if canDropHighMemOn400 && errors.As(err, &st1Err) && st1Err.StatusCode == http.StatusBadRequest {
+						effectiveHighMem = false
+						shape = models.EffectiveMachineShape(tier, false)
+						continue
+					}
+					return nil, err
 				}
-				if fbTimeout < postTimeout {
-					postTimeout = fbTimeout
+				if acc.ProxyID != "" {
+					e.reportProxySuccess(acc.ProxyID)
 				}
-			}
+				if acc.Health == models.HealthProxyError {
+					nextHealth := models.HealthHealthy
+					if acc.ActiveAssignments > 0 {
+						nextHealth = models.HealthActiveWorking
+					}
+					e.markAccountHealthSafe(ctx, acc.ID, nextHealth, "", 0)
+				}
 
-			postStart := time.Now()
-			postCtx, cancelPost := context.WithTimeout(ctx, postTimeout)
-			step2Wire, postErr := e.doColabAssignStep(postCtx, httpClient, http.MethodPost, assignURL, accessToken, step1Wire.Token)
-			postElapsed := time.Since(postStart)
-			postTimedOut := errors.Is(postCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
-			cancelPost()
+				if step1Wire.Outcome == 5 {
+					return nil, &assignOutcomeDenylistedError{
+						StatusCode: http.StatusOK,
+						Outcome:    5,
+						Reason:     "DENYLISTED",
+						Body:       "colab /tun/m/assign GET returned outcome=5 (DENYLISTED)",
+					}
+				}
+				if step1Wire.Endpoint != "" && step1Wire.RuntimeProxyInfo != nil {
+					// Already assigned (reconciliation hit).
+					finalWire = step1Wire
+					break
+				}
 
-			if postErr != nil {
-				if ctx.Err() != nil {
-					// Parent context was cancelled/timed out AFTER POST /tun/m/assign was dispatched!
-					// Reconcile once on the same `nbh` using a short detached context; if Google actually
-					// committed an endpoint right at the cancel boundary, immediately unassign it so no
-					// orphan billing VM leaks (R07).
-					go func(accID, aURL, aTok string, hc *http.Client) {
-						recCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-						defer cancel()
-						recon, rErr := e.doColabAssignStep(recCtx, hc, http.MethodGet, aURL, aTok, "")
-						if rErr == nil && recon != nil && strings.TrimSpace(recon.Endpoint) != "" {
-							ep := strings.TrimSpace(recon.Endpoint)
-							unCtx, unCancel := context.WithTimeout(context.Background(), 12*time.Second)
-							uErr := e.unassignEndpoint(unCtx, hc, aTok, ep)
-							unCancel()
-							if uErr != nil {
-								e.recordPendingUnassign(accID, ep)
+				// Guard against Colab's silent A100 fallback when an unrecognized accelerator enum is sent.
+				if step1Wire.Acc != "" && spec.WireAccelerator != "" &&
+					!strings.EqualFold(step1Wire.Acc, spec.WireAccelerator) &&
+					!(tier == models.AcceleratorCPU && strings.EqualFold(step1Wire.Acc, "NONE")) {
+					return nil, &httpStatusError{
+						StatusCode: http.StatusBadRequest,
+						Body:       fmt.Sprintf("backend normalized requested %s to %s", spec.WireAccelerator, step1Wire.Acc),
+					}
+				}
+				if step1Wire.P {
+					return nil, &assignCaptchaRequiredError{
+						StatusCode: http.StatusTooManyRequests,
+						Body:       "colab /tun/m/assign GET required interactive reCAPTCHA verification (p=true)",
+					}
+				}
+				if step1Wire.Token == "" {
+					return nil, errors.New("colab /tun/m/assign GET omitted XSRF token")
+				}
+
+				// Step 2: Commit Allocation POST /tun/m/assign with X-Goog-Colab-Token.
+				postTimeout := basePostTimeout
+				if fastFallbackProbe {
+					fbTimeout := e.opts.FallbackAssignTimeout
+					if fbTimeout <= 0 {
+						fbTimeout = 20 * time.Second
+					}
+					if fbTimeout < postTimeout {
+						postTimeout = fbTimeout
+					}
+				}
+
+				postStart := time.Now()
+				postCtx, cancelPost := context.WithTimeout(ctx, postTimeout)
+				step2Wire, postErr := e.doColabAssignStep(postCtx, httpClient, http.MethodPost, assignURL, accessToken, step1Wire.Token)
+				postElapsed := time.Since(postStart)
+				postTimedOut := errors.Is(postCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+				cancelPost()
+
+				if postErr != nil {
+					var denyErr *assignOutcomeDenylistedError
+					if errors.As(postErr, &denyErr) {
+						return nil, postErr
+					}
+					var capErr *assignCaptchaRequiredError
+					if errors.As(postErr, &capErr) {
+						return nil, postErr
+					}
+					if ctx.Err() != nil {
+						// Parent context was cancelled/timed out AFTER POST /tun/m/assign was dispatched!
+						// Reconcile once on the same `nbh` using a short detached context; if Google actually
+						// committed an endpoint right at the cancel boundary, immediately unassign it so no
+						// orphan billing VM leaks (R07).
+						go func(accID, aURL, aTok string, hc *http.Client) {
+							recCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+							defer cancel()
+							recon, rErr := e.doColabAssignStep(recCtx, hc, http.MethodGet, aURL, aTok, "")
+							if rErr == nil && recon != nil && strings.TrimSpace(recon.Endpoint) != "" {
+								ep := strings.TrimSpace(recon.Endpoint)
+								unCtx, unCancel := context.WithTimeout(context.Background(), 12*time.Second)
+								uErr := e.unassignEndpoint(unCtx, hc, aTok, ep)
+								unCancel()
+								if uErr != nil {
+									e.recordPendingUnassign(accID, ep)
+								}
+							}
+						}(acc.ID, assignURL, accessToken, httpClient)
+						return nil, ctx.Err()
+					}
+					var st2Err *httpStatusError
+					if canDropHighMemOn400 && errors.As(postErr, &st2Err) && st2Err.StatusCode == http.StatusBadRequest {
+						effectiveHighMem = false
+						shape = models.EffectiveMachineShape(tier, false)
+						continue
+					}
+					// On network/timeout errors or 502/503/504 gateway ambiguity, reconcile ONCE with a
+					// fast GET on `nbh` plus orphan-VM check on `GET /tun/m/assignments` (PR #386).
+					var stErr *httpStatusError
+					hasStatus := errors.As(postErr, &stErr)
+					isSlow503 := hasStatus && stErr.StatusCode == http.StatusServiceUnavailable && postElapsed >= slow503ReconcileThreshold
+					isGateway5xx := hasStatus && (stErr.StatusCode == http.StatusBadGateway || stErr.StatusCode == http.StatusGatewayTimeout || isSlow503)
+					if req.FromGrabQueue && postTimedOut {
+						e.reconcileTimedOutGrabAsync(acc.ID, tier, assignURL, accessToken, httpClient, knownEndpoints, knownProxyURLs, knownOK)
+					} else if !hasStatus || isGateway5xx {
+						reconTimeout := 6 * time.Second
+						if req.FromGrabQueue {
+							reconTimeout = 4 * time.Second
+						} else if !fastFallbackProbe {
+							reconTimeout = 10 * time.Second
+						}
+						reconCtx, cancelRecon := context.WithTimeout(ctx, reconTimeout)
+						recon, rErr := e.doColabAssignStep(reconCtx, httpClient, http.MethodGet, assignURL, accessToken, "")
+						if rErr == nil && recon != nil && recon.Endpoint != "" {
+							if recon.RuntimeProxyInfo != nil {
+								step2Wire = recon
+								postErr = nil
+							} else {
+								// Endpoint committed without runtimeProxyInfo: clean up so no orphan VM leaks!
+								e.recordPendingUnassign(acc.ID, strings.TrimSpace(recon.Endpoint))
 							}
 						}
-					}(acc.ID, assignURL, accessToken, httpClient)
-					return nil, ctx.Err()
-				}
-				var st2Err *httpStatusError
-				if canDropHighMemOn400 && errors.As(postErr, &st2Err) && st2Err.StatusCode == http.StatusBadRequest {
-					effectiveHighMem = false
-					shape = models.EffectiveMachineShape(tier, false)
-					continue
-				}
-				// On network/timeout errors or 502/503/504 gateway ambiguity (Google GFE routinely cuts
-				// slow GPU allocations at ~30s with HTTP 503 even if the backend commits right at the
-				// boundary), reconcile ONCE with a fast GET using the exact same `nbh`.
-				// For background grab-queue timeouts, run boundary reconciliation ASYNCHRONOUSLY so the
-				// sliding-window grabber moves immediately to the next account (0ms stall, zero orphan leak).
-				var stErr *httpStatusError
-				hasStatus := errors.As(postErr, &stErr)
-				isSlow503 := hasStatus && stErr.StatusCode == http.StatusServiceUnavailable && postElapsed >= slow503ReconcileThreshold
-				isGateway5xx := hasStatus && (stErr.StatusCode == http.StatusBadGateway || stErr.StatusCode == http.StatusGatewayTimeout || isSlow503)
-				if req.FromGrabQueue && postTimedOut {
-					e.reconcileTimedOutGrabAsync(acc.ID, tier, assignURL, accessToken, httpClient)
-				} else if !hasStatus || isGateway5xx {
-					reconTimeout := 6 * time.Second
-					if req.FromGrabQueue {
-						reconTimeout = 4 * time.Second
-					} else if !fastFallbackProbe {
-						reconTimeout = 10 * time.Second
-					}
-					reconCtx, cancelRecon := context.WithTimeout(ctx, reconTimeout)
-					recon, rErr := e.doColabAssignStep(reconCtx, httpClient, http.MethodGet, assignURL, accessToken, "")
-					cancelRecon()
-					if rErr == nil && recon != nil && recon.Endpoint != "" {
-						if recon.RuntimeProxyInfo != nil {
-							step2Wire = recon
-							postErr = nil
-						} else {
-							// Endpoint committed without runtimeProxyInfo: clean up so no orphan VM leaks!
-							e.recordPendingUnassign(acc.ID, strings.TrimSpace(recon.Endpoint))
+						if postErr != nil {
+							// Orphan-VM guard: check GET /tun/m/assignments in case backend allocated under
+							// a fresh endpoint right at the ~30s GFE 503 boundary!
+							if orphan := e.findOrphanMatchingAssignment(reconCtx, acc, tier, effectiveHighMem, req.MinVRAMGB, knownEndpoints, knownProxyURLs, knownOK, httpClient, accessToken); orphan != nil {
+								step2Wire = orphan
+								postErr = nil
+							}
 						}
+						cancelRecon()
 					}
-				}
-				if postErr != nil {
-					// Keep the same stable nbh across retries / tier fallback (browser & official CLI
-					// behavior) so a backend VM committed right at a 503/timeout boundary can be reclaimed.
-					if postTimedOut {
-						return nil, &assignCapacityTimeoutError{
-							Tier:    tier,
-							Timeout: postTimeout,
-							Err:     postErr,
+					if postErr != nil {
+						if postTimedOut {
+							return nil, &assignCapacityTimeoutError{
+								Tier:    tier,
+								Timeout: postTimeout,
+								Err:     postErr,
+							}
 						}
+						return nil, postErr
 					}
-					return nil, postErr
 				}
+				finalWire = step2Wire
+				break
 			}
-			finalWire = step2Wire
-			break
 		}
 
 		if finalWire == nil || finalWire.Endpoint == "" || finalWire.RuntimeProxyInfo == nil {
@@ -2365,10 +3090,13 @@ func (e *Engine) finishProvisionedSession(
 	wsDialer *websocket.Dialer,
 ) (*models.RuntimeSession, error) {
 	now := stepStart
-	e.resetStockoutStreak(acc, tier)
 	e.markEndpointInFlight(acc.ID, finalWire.Endpoint)
 	committed := false
 	var createdSessID string
+	rollbackBackend := models.BackendTunnelAPI
+	if strings.TrimSpace(finalWire.RuntimeName) != "" || isPublicRuntimeEndpoint(finalWire.Endpoint) || strings.EqualFold(strings.TrimSpace(finalWire.Channel), "v2-public-api") {
+		rollbackBackend = models.BackendPublicAPI
+	}
 	defer func() {
 		if committed {
 			e.clearEndpointInFlight(acc.ID, finalWire.Endpoint)
@@ -2380,14 +3108,36 @@ func (e *Engine) finishProvisionedSession(
 		}
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
-		// If rollback unassign fails transiently, enqueue in `pendingUnassign` so the watchdog
-		// automatically retries unassigning it on subsequent ticks instead of leaking an orphan VM!
-		if uErr := e.unassignProvisionedEndpoint(cleanupCtx, acc, finalWire.Endpoint, httpClient, accessToken); uErr == nil {
+		// If rollback unassign fails transiently, enqueue in `pendingUnassign` with runtime metadata
+		// so the watchdog retries the exact right teardown channel (v2 DELETE vs legacy /tun/m/unassign).
+		uErr := e.unassignProvisionedEndpointWithMeta(cleanupCtx, acc, finalWire.Endpoint, finalWire.RuntimeName, rollbackBackend, httpClient, accessToken)
+		if uErr == nil {
 			e.clearEndpointInFlight(acc.ID, finalWire.Endpoint)
 		} else {
-			e.recordPendingUnassign(acc.ID, finalWire.Endpoint)
+			e.recordPendingUnassignWithMeta(acc.ID, finalWire.Endpoint, finalWire.RuntimeName, rollbackBackend)
 		}
 	}()
+
+	// Strict GPU lock & silent-downgrade guard (wire level — applies across Browser Bridge,
+	// v2 Public API, and legacy tunnel!): if Google silently downgraded a locked GPU (e.g., asked
+	// for locked G4 and got A100/L4/T4), immediately abort so the defer rollback releases the
+	// unwanted VM and GrabQueue automatically continues re-grabbing the locked target GPU!
+	if rawWireAcc := strings.TrimSpace(finalWire.Accelerator); rawWireAcc != "" && !strings.EqualFold(rawWireAcc, "NONE") {
+		if normAcc, nErr := models.NormalizeAccelerator(rawWireAcc); nErr == nil && normAcc != "" && normAcc != tier {
+			if !isAssignedAcceleratorAcceptable(normAcc, requestedTier, req) {
+				return nil, &gpuDowngradeMismatchError{
+					Requested: requestedTier,
+					Assigned:  normAcc,
+					Channel:   finalWire.Channel,
+					Detail:    fmt.Sprintf("Google 降级分配了 %s（当前锁定 %s），已自动释放并继续重抢 %s", normAcc, requestedTier, requestedTier),
+				}
+			}
+			if actualSpec, okSpec := models.GetHardwareSpec(normAcc); okSpec {
+				tier = normAcc
+				spec = actualSpec
+			}
+		}
+	}
 
 	warmup := e.opts.PostAssignWarmup
 	if warmup <= 0 && strings.Contains(strings.ToLower(e.opts.TunnelBaseURL), "colab.research.google.com") {
@@ -2447,12 +3197,23 @@ func (e *Engine) finishProvisionedSession(
 	}
 
 	doneAt := time.Now().UTC()
+	channel := strings.TrimSpace(finalWire.Channel)
+	if channel == "" {
+		channel = "oauth-tunnel"
+	}
+	sessBackend := models.BackendTunnelAPI
+	runtimeName := ""
+	if channel == "v2-public-api" || strings.HasPrefix(finalWire.Endpoint, "r-") {
+		sessBackend = models.BackendPublicAPI
+		runtimeName = "runtimes/" + finalWire.Endpoint
+	}
 	sess := &models.RuntimeSession{
 		ID:                   models.NewPrefixedID("sess_"),
 		Name:                 sessName,
 		AccountID:            acc.ID,
 		AccountEmail:         acc.Email,
-		Backend:              models.BackendTunnelAPI,
+		Backend:              sessBackend,
+		RuntimeName:          runtimeName,
 		Endpoint:             finalWire.Endpoint,
 		NotebookHash:         nbh,
 		ProxyURL:             proxyBaseURL,
@@ -2464,6 +3225,7 @@ func (e *Engine) finishProvisionedSession(
 		FallbackApplied:      tier != requestedTier,
 		Shape:                shape,
 		Status:               models.SessionIdle,
+		StatusMessage:        fmt.Sprintf("Assigned %s via %s", tier, channel),
 		KernelID:             kernelID,
 		JupyterSessionID:     jupSessID,
 		BurnRateCUHr:         burnRate,
@@ -2482,7 +3244,7 @@ func (e *Engine) finishProvisionedSession(
 				DurationMs:  doneAt.Sub(stepStart).Milliseconds(),
 				StartedAt:   stepStart,
 				CompletedAt: &doneAt,
-				Detail:      finalWire.Endpoint,
+				Detail:      fmt.Sprintf("%s (via %s)", finalWire.Endpoint, channel),
 			},
 		},
 		Cells:     []models.NotebookCell{},
@@ -2498,7 +3260,50 @@ func (e *Engine) finishProvisionedSession(
 	// Sample initial out-of-band /api/colab/resources telemetry best-effort.
 	if res, rErr := e.fetchVMResources(ctx, dataHTTPClient, proxyBaseURL, proxyTok); rErr == nil && res != nil {
 		sess.Resources = res
+		// Hardware-verified silent-downgrade & VRAM floor guard (catches cases where wire metadata
+		// omitted the real GPU model or returned A100-40GB when MinVRAMGB=80 was required).
+		if len(res.GPUs) > 0 {
+			g0 := res.GPUs[0]
+			if hwAcc := inferAcceleratorFromGPUName(g0.Name); hwAcc != "" && hwAcc != tier {
+				if isStrictGPUDowngrade(hwAcc, requestedTier) && !isAssignedAcceleratorAcceptable(hwAcc, requestedTier, req) {
+					if kernelID != "" && proxyBaseURL != "" && proxyTok != "" {
+						_ = e.deleteJupyterKernel(context.WithoutCancel(ctx), dataHTTPClient, proxyBaseURL, proxyTok, kernelID)
+					}
+					return nil, &gpuDowngradeMismatchError{
+						Requested: requestedTier,
+						Assigned:  hwAcc,
+						Channel:   channel,
+						Detail:    fmt.Sprintf("真机检测为 %s（%s，当前锁定 %s），已自动释放并继续重抢 %s", hwAcc, g0.Name, requestedTier, requestedTier),
+					}
+				}
+				if isStrictGPUDowngrade(hwAcc, tier) {
+					if actualSpec, okSpec := models.GetHardwareSpec(hwAcc); okSpec {
+						sess.Accelerator = hwAcc
+						sess.FallbackApplied = hwAcc != requestedTier
+						sess.BurnRateCUHr = actualSpec.DefaultBurnRateCUHr
+					}
+				}
+			}
+			if req.MinVRAMGB > 0 && g0.MemoryTotalBytes > 0 {
+				vramGiB := int(g0.MemoryTotalBytes / (1024 * 1024 * 1024))
+				if vramGiB > 0 && vramGiB < req.MinVRAMGB-4 {
+					if kernelID != "" && proxyBaseURL != "" && proxyTok != "" {
+						_ = e.deleteJupyterKernel(context.WithoutCancel(ctx), dataHTTPClient, proxyBaseURL, proxyTok, kernelID)
+					}
+					return nil, &gpuDowngradeMismatchError{
+						Requested: requestedTier,
+						Assigned:  sess.Accelerator,
+						Channel:   channel,
+						Detail:    fmt.Sprintf("真机显存仅 %dGB（低于最低要求 %dGB），已自动释放并继续重抢", vramGiB, req.MinVRAMGB),
+					}
+				}
+			}
+		}
 	}
+
+	// Only reset stockout streak AFTER wire + hardware downgrade/VRAM checks succeed, so repeated
+	// silent downgrades still escalate backoff instead of resetting the streak on every rejected VM.
+	e.resetStockoutStreak(acc, tier)
 
 	if err := e.persistNewSessionAndBind(ctx, acc, sess, req); err != nil {
 		return nil, err
@@ -2688,18 +3493,68 @@ func (e *Engine) provisionViaBrowserAllocator(
 	}, nil
 }
 
+func isPublicRuntimeEndpoint(endpoint string) bool {
+	ep := strings.TrimSpace(endpoint)
+	return strings.HasPrefix(ep, "r-") || strings.HasPrefix(ep, "runtimes/")
+}
+
 func (e *Engine) unassignProvisionedEndpoint(ctx context.Context, acc *models.Account, endpoint string, httpClient *http.Client, accessToken string) error {
+	return e.unassignProvisionedEndpointWithMeta(ctx, acc, endpoint, "", "", httpClient, accessToken)
+}
+
+func (e *Engine) unassignProvisionedEndpointWithMeta(
+	ctx context.Context,
+	acc *models.Account,
+	endpoint string,
+	runtimeName string,
+	backend models.BackendAPIType,
+	httpClient *http.Client,
+	accessToken string,
+) error {
 	endpoint = strings.TrimSpace(endpoint)
+	runtimeName = strings.TrimSpace(runtimeName)
+	if endpoint == "" && runtimeName != "" {
+		endpoint = strings.TrimPrefix(runtimeName, "runtimes/")
+	}
 	if endpoint == "" {
 		return errors.New("runtime: empty endpoint for unassign")
 	}
+
 	if strings.TrimSpace(accessToken) != "" && httpClient != nil {
-		err := e.unassignEndpoint(ctx, httpClient, accessToken, endpoint)
-		if err == nil {
-			return nil
-		}
-		if e.opts.BrowserAllocator == nil || acc == nil || !e.opts.BrowserAllocator.Connected(acc.ID) {
-			return err
+		isPureV2 := backend == models.BackendPublicAPI || isPublicRuntimeEndpoint(endpoint)
+		hasV2Target := isPureV2 || runtimeName != ""
+
+		if hasV2Target && acc != nil {
+			v2Target := runtimeName
+			if v2Target == "" {
+				v2Target = endpoint
+			}
+			v2Err := e.deleteRuntimeViaPublicAPI(ctx, acc, httpClient, accessToken, v2Target)
+			if v2Err == nil {
+				return nil
+			}
+			// Never fall back from a pure v2 runtime (`r-...` or BackendPublicAPI) to legacy
+			// `/tun/m/unassign`, because `/tun/m/unassign` returns HTTP 404 -> nil (false success!)
+			// while the live v2 VM continues burning Compute Units.
+			if !isPureV2 {
+				if legErr := e.unassignEndpoint(ctx, httpClient, accessToken, endpoint); legErr == nil {
+					return nil
+				}
+			}
+			if e.opts.BrowserAllocator == nil || !e.opts.BrowserAllocator.Connected(acc.ID) {
+				return v2Err
+			}
+		} else {
+			// Legacy tunnel endpoint (`gpu-...` / `m-s-...` / `tpu-...`): never send to v2
+			// `DELETE /v1beta/runtimes/{id}?allowMissing=true`, which returns 200/404 -> nil
+			// (false success!) without terminating the legacy tunnel VM.
+			err := e.unassignEndpoint(ctx, httpClient, accessToken, endpoint)
+			if err == nil {
+				return nil
+			}
+			if e.opts.BrowserAllocator == nil || acc == nil || !e.opts.BrowserAllocator.Connected(acc.ID) {
+				return err
+			}
 		}
 		// Fall through to the browser connector when both channels are available.
 	}
@@ -2714,11 +3569,12 @@ func isBrowserBridgeFallbackError(err error) bool {
 	if !errors.As(err, &be) || be == nil {
 		return false
 	}
+	// NEVER fall back to OAuth `/tun/m/assign` after interactive reCAPTCHA (`CodeCaptchaRequired`):
+	// hammering OAuth right after Google challenges the browser risks immediate account denylisting.
 	switch be.Code {
 	case browserbridge.CodeUnsupported,
 		browserbridge.CodePageError,
 		browserbridge.CodeNotLoggedIn,
-		browserbridge.CodeCaptchaRequired,
 		browserbridge.CodeDisconnected,
 		browserbridge.CodeNotConnected,
 		browserbridge.CodeConnectorBusy,
@@ -2847,6 +3703,7 @@ func (e *Engine) doColabAssignStep(
 		req.Header.Set("X-Goog-Colab-Token", xsrfToken)
 	}
 
+	reqStart := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -2854,11 +3711,33 @@ func (e *Engine) doColabAssignStep(
 	defer resp.Body.Close()
 
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	elapsed := time.Since(reqStart)
 	clean := stripXSSIPrefix(raw)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// CRITICAL anti-ban check: Google Colab returns HTTP 503 with JSON `{"outcome":5,...}`
+		// when an account is DENYLISTED for suspected abusive activity. Parse structured outcomes
+		// even on non-2xx responses so ColabHive immediately quarantines instead of retrying!
+		var errWire assignResponseWire
+		if len(bytes.TrimSpace(clean)) > 0 && json.Unmarshal(clean, &errWire) == nil {
+			if errWire.Outcome == 5 {
+				return nil, &assignOutcomeDenylistedError{
+					StatusCode: resp.StatusCode,
+					Outcome:    5,
+					Reason:     "DENYLISTED",
+					Body:       strings.TrimSpace(string(clean)),
+				}
+			}
+			if errWire.P {
+				return nil, &assignCaptchaRequiredError{
+					StatusCode: resp.StatusCode,
+					Body:       "colab /tun/m/assign required interactive reCAPTCHA verification (p=true)",
+				}
+			}
+		}
 		return nil, &httpStatusError{
 			StatusCode: resp.StatusCode,
 			Body:       strings.TrimSpace(string(clean)),
+			Elapsed:    elapsed,
 		}
 	}
 
@@ -2866,6 +3745,14 @@ func (e *Engine) doColabAssignStep(
 	if len(bytes.TrimSpace(clean)) > 0 {
 		if err := json.Unmarshal(clean, &parsed); err != nil {
 			return nil, fmt.Errorf("failed to decode /tun/m/assign JSON: %w", err)
+		}
+	}
+	if parsed.Outcome == 5 {
+		return nil, &assignOutcomeDenylistedError{
+			StatusCode: resp.StatusCode,
+			Outcome:    5,
+			Reason:     "DENYLISTED",
+			Body:       strings.TrimSpace(string(clean)),
 		}
 	}
 	return &parsed, nil
@@ -3157,7 +4044,7 @@ func (e *Engine) StopManagedSessionsForAccount(ctx context.Context, accountID st
 			return fmt.Errorf("runtime: failed to build HTTP client for endpoint drain on account %s", targetAcc)
 		}
 		for _, ep := range eps {
-			if uErr := e.unassignEndpoint(ctx, hc, tok, ep); uErr != nil {
+			if uErr := e.unassignProvisionedEndpoint(ctx, acc, ep, hc, tok); uErr != nil {
 				if firstErr == nil {
 					firstErr = uErr
 				}
@@ -3405,7 +4292,8 @@ func (e *Engine) destroyDrainingSessionWithOptions(ctx context.Context, sess *mo
 			if sess.KernelID != "" && sess.ProxyURL != "" && proxyTok != "" {
 				_ = e.deleteJupyterKernel(ctx, httpClient, sess.ProxyURL, proxyTok, sess.KernelID)
 			}
-			if uErr := e.unassignEndpoint(ctx, httpClient, accessTok, sess.Endpoint); uErr != nil {
+			uErr := e.unassignProvisionedEndpointWithMeta(ctx, acc, sess.Endpoint, sess.RuntimeName, sess.Backend, httpClient, accessTok)
+			if uErr != nil {
 				if isAuthFailureErr(uErr) && pastHardLimit {
 					terminalStatus = models.SessionLost
 					reason = models.TerminationMaxLifetimeReached
@@ -3469,6 +4357,14 @@ func (e *Engine) destroyDrainingSessionWithOptions(ctx context.Context, sess *mo
 		}
 		if sess.AccountID != "" {
 			e.syncAccountSessionRollup(ctx, sess.AccountID, now)
+			// Post-release cooldown on real Colab scarce GPUs (G4/H100/A100): Google often rejects
+			// rapid re-allocation within ~15m of tearing down a flagship GPU on the same account.
+			if !alreadyTerminal && terminalStatus == models.SessionStopped &&
+				e.strictOAuthSafetyEnabled() && isHighTierGPUAccelerator(sess.Accelerator) &&
+				effectiveSessionProvider(sess, acc) == models.ProviderColab {
+				e.markGPUEntitlementSafe(ctx, sess.AccountID, sess.Accelerator, models.EntitlementCooldown,
+					"post-release 15m cooldown (avoid rapid-recreate 503)", highTierPostReleaseCool)
+			}
 		}
 	}
 

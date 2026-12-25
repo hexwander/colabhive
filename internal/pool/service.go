@@ -378,6 +378,9 @@ func (s *Service) UpdateAccount(ctx context.Context, id string, patch models.Acc
 	if patch.Notes != nil {
 		acc.Notes = strings.TrimSpace(*patch.Notes)
 	}
+	if patch.QuotaProject != nil {
+		acc.QuotaProject = strings.TrimSpace(*patch.QuotaProject)
+	}
 	if patch.Enabled != nil {
 		acc.Enabled = *patch.Enabled
 		if !acc.Enabled && acc.Health == models.HealthHealthy {

@@ -99,6 +99,7 @@ type managedInstance struct {
 	lastCheckpointSync    time.Time
 	lastCheckpointAttempt time.Time
 	checkpointFailCount   int
+	idleStopFailCount     int
 	launchCancel          context.CancelFunc
 	requestedSessionID    string
 	reusedSession         bool
@@ -2339,17 +2340,43 @@ func (m *Manager) watchdogTick() {
 		// Never idle-stop while an active cloud model download operation is running on this instance.
 		if activeDL == 0 && idleLimit > 0 && now.Sub(lastActive) >= idleLimit {
 			stopped, stopErr := m.stopInstance(m.stopCtx, id, models.AppStopOptions{}, sessID, lastActive)
-			// Only force-stop an abandoned idle VM if there are literally zero files to back up;
-			// NEVER silently swallow real sync errors (I/O, network, depth limit).
-			if stopErr != nil && errors.Is(stopErr, checkpoint.ErrCheckpointEmpty) {
-				stopped, stopErr = m.stopInstance(m.stopCtx, id, models.AppStopOptions{Force: true}, sessID, lastActive)
+			forcedByLimit := false
+			forcedByRetries := false
+			if stopErr != nil {
+				if errors.Is(stopErr, checkpoint.ErrCheckpointEmpty) {
+					stopped, stopErr = m.stopInstance(m.stopCtx, id, models.AppStopOptions{Force: true}, sessID, lastActive)
+				} else if errors.Is(stopErr, checkpoint.ErrCheckpointLimitExceeded) {
+					// Deterministic size/depth/count cap exceeded (e.g. >64MiB video/weights in output dir):
+					// do not trap an idle GPU burning CU forever on an un-backupable directory.
+					forcedByLimit = true
+					stopped, stopErr = m.stopInstance(m.stopCtx, id, models.AppStopOptions{Force: true}, sessID, lastActive)
+				} else {
+					m.mu.Lock()
+					var fails int
+					if cur, exists := m.instances[id]; exists && cur != nil {
+						cur.idleStopFailCount++
+						fails = cur.idleStopFailCount
+					}
+					m.mu.Unlock()
+					if fails >= 5 {
+						forcedByRetries = true
+						stopped, stopErr = m.stopInstance(m.stopCtx, id, models.AppStopOptions{Force: true}, sessID, lastActive)
+					}
+				}
 			}
 			if stopErr == nil && stopped != nil && stopped.State == models.AppStateStopped {
 				m.mu.Lock()
 				if cur, exists := m.instances[id]; exists && cur != nil && cur.inst != nil && cur.inst.State == models.AppStateStopped {
+					cur.idleStopFailCount = 0
 					if cur.inst.CleanupStatus == "detached" {
 						cur.inst.StatusStep = "App idle-stopped · Reused GPU session remains online (may still be billing)"
 						cur.inst.StatusStepZh = "空闲超时已停止应用 · 原云端显卡仍在线（如在计费请按需释放）"
+					} else if forcedByLimit {
+						cur.inst.StatusStep = "Idle-stopped · Cloud GPU released (skipped oversized checkpoint backup)"
+						cur.inst.StatusStepZh = "空闲超时已停止并释放显卡（备份目录超限已跳过，避免空烧额度）"
+					} else if forcedByRetries {
+						cur.inst.StatusStep = "Idle-stopped · Cloud GPU released (backup failed repeatedly)"
+						cur.inst.StatusStepZh = "空闲超时已停止并释放显卡（多次备份失败已强制止损释放）"
 					} else {
 						cur.inst.StatusStep = "Idle-stopped · Cloud GPU released"
 						cur.inst.StatusStepZh = "空闲超时已停止并释放显卡"

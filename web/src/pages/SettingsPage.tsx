@@ -589,8 +589,16 @@ export function SettingsPage({ health, onOpenConnectWithKey }: SettingsPageProps
       setProxies((prev) => [saved, ...prev]);
       closeAddProxyModal();
     } catch (err) {
-      if (err instanceof APIError) {
-        setBanner({ kind: 'err', text: err.message });
+      if (err instanceof APIError || !isDemoSiteMode()) {
+        setBanner({
+          kind: 'err',
+          text:
+            err instanceof Error && err.message
+              ? err.message
+              : zh
+                ? '保存代理节点失败，请检查守护进程连接后重试'
+                : 'Failed to save proxy node — check daemon connection and retry',
+        });
         return;
       }
       const proto = proxyUrl.startsWith('socks5')
@@ -1754,8 +1762,14 @@ function CreateAPIKeyModal({
       });
       onCreated(created);
     } catch (err) {
-      if (err instanceof APIError) {
-        setSubmitError(err.message);
+      if (err instanceof APIError || !isDemoSiteMode()) {
+        setSubmitError(
+          err instanceof Error && err.message
+            ? err.message
+            : zh
+              ? '创建密钥失败，请检查网络连接或管理员权限后重试'
+              : 'Failed to create API key — check daemon connection and retry',
+        );
         return;
       }
       const rand = Math.random().toString(36).slice(2, 18);

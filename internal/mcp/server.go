@@ -1435,7 +1435,7 @@ func (s *Server) dispatchOne(
 			},
 			"serverInfo": map[string]any{
 				"name":    "colabhive-mcp",
-				"version": "1.4.0",
+				"version": "1.5.0",
 			},
 			"instructions": "ColabHive Multi-Account GPU Pool & Kernel Router (Google Colab + v1.2 SSH GPU Machines). All tools are available immediately without opening a browser tab. " +
 				"Flagship GPU safety: requesting G4/H100/A100 defaults to strict_gpu=true (auto_fallback=false) and a 45s polite multi-account waitlist (waitlist_timeout_sec up to 600s) so flagship requests do not silently downgrade to 16GB T4/CPU. On Colab A100, high_mem=true (default) targets the A100-80GB / 167GB RAM pool (~13.1 CU/h), while high_mem=false targets the separate A100-40GB / 83.5GB RAM pool (~9.6 CU/h, often faster during 80GB 503 shortages). Pass min_vram_gb=80 whenever your workload strictly requires >=80GB VRAM (blocks 40GB warm handoff and keeps probing 80GB-only); omit min_vram_gb (or <=40) to allow 0ms reuse of any warm A100 and automatic 40GB fallback probing after 80GB 503 stockouts. Set allow_external_fallback=true (with max_price_usd_hr) or provider='ssh' (with gpu_count/gpu_indices) to schedule onto connected SSH GPU hosts. " +

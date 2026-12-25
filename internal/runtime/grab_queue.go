@@ -3247,6 +3247,7 @@ type scoredGrabCandidate struct {
 	tierWeight  int
 	preferred   bool
 	browserConn bool
+	publicAPI   bool
 }
 
 func isConcurrencyLimitGrabErr(err error) bool {
@@ -3477,6 +3478,7 @@ func (e *Engine) planSlidingGrabSweep(ctx context.Context, q *gpuGrabQueue, req 
 			tierWeight:  tierWeight,
 			preferred:   prefMatch,
 			browserConn: browserConn,
+			publicAPI:   acc.PublicAPISupported || effectiveQuotaProject(acc) != "",
 		}
 		if idleReady {
 			idleCands = append(idleCands, cand)
@@ -3488,14 +3490,63 @@ func (e *Engine) planSlidingGrabSweep(ctx context.Context, q *gpuGrabQueue, req 
 
 	// Idle-first soft deprioritization: while ANY non-high-tier-occupied account is ready,
 	// sweep ONLY those accounts so we never waste peak-hour probes on already-occupied accounts.
-	// When no idle account is ready (e.g. off-peak multi-GPU expansion), fall back to occupiedCands
-	// so uncooled accounts can win a 2nd GPU or enter real HTTP 412 cooldown.
+	// On real Colab endpoints under strict OAuth safety, NEVER fall back to occupied high-tier
+	// accounts (Google caps flagship GPUs at 1/account at peak and repeated 412/503 probes risk
+	// anti-abuse denylisting).
 	cands := idleCands
 	if len(cands) == 0 {
+		if e.strictOAuthSafetyEnabled() && isHighTierGPUAccelerator(req.Accelerator) {
+			return nil, 0, 0
+		}
 		cands = occupiedCands
 	}
 	if len(cands) < 2 {
 		return nil, 0, 0
+	}
+
+	// Under strict OAuth safety on high-tier GPUs:
+	//   - Browser-Bridge-connected accounts run in real signed-in browsers and remain prioritized.
+	//   - Official VS Code v2 Public API accounts (`colaboratory.googleapis.com` + per-account
+	//     `x-goog-user-project`) allow a gentle 2-way staggered sweep so a 10-account pool doesn't
+	//     take 7.5 minutes per pass, while still capping concurrency strictly at <=2.
+	//   - Deprecated pure-OAuth `/tun/m/assign` accounts stay strictly serialized (1 leg per turn)
+	//     to prevent IP-correlated 503/denylist bursts.
+	if e.strictOAuthSafetyEnabled() && isHighTierGPUAccelerator(req.Accelerator) {
+		seenOAuthEgress := make(map[string]bool, len(cands))
+		filtered := make([]scoredGrabCandidate, 0, len(cands))
+		browserCount := 0
+		publicAPICount := 0
+		for _, c := range cands {
+			if c.browserConn {
+				browserCount++
+				filtered = append(filtered, c)
+				continue
+			}
+			if c.publicAPI {
+				publicAPICount++
+				filtered = append(filtered, c)
+				continue
+			}
+			if seenOAuthEgress[c.proxyKey] {
+				continue
+			}
+			seenOAuthEgress[c.proxyKey] = true
+			filtered = append(filtered, c)
+		}
+		cands = filtered
+		if browserCount == 0 {
+			if publicAPICount >= 2 {
+				if windowCap > 2 {
+					windowCap = 2
+				}
+			} else if windowCap > 1 {
+				// Serialize pure-OAuth `/tun/m/assign` high-tier sweeps (1 account per turn).
+				return nil, 0, 0
+			}
+		}
+		if len(cands) < 2 {
+			return nil, 0, 0
+		}
 	}
 
 	sort.Slice(cands, func(i, j int) bool {
@@ -3512,6 +3563,9 @@ func (e *Engine) planSlidingGrabSweep(ctx context.Context, q *gpuGrabQueue, req 
 		}
 		if cands[i].browserConn != cands[j].browserConn {
 			return cands[i].browserConn
+		}
+		if cands[i].publicAPI != cands[j].publicAPI {
+			return cands[i].publicAPI
 		}
 		if cands[i].neverCool != cands[j].neverCool {
 			return cands[i].neverCool
@@ -3541,6 +3595,7 @@ func (e *Engine) planSlidingGrabSweep(ctx context.Context, q *gpuGrabQueue, req 
 	candIDs = make([]string, 0, len(cands))
 	var prefIDs []string
 	var browserIdleIDs []string
+	var publicAPIIdleIDs []string
 	var idleIDs []string
 	var busyOr412IDs []string
 	for i := 0; i < len(cands); i++ {
@@ -3552,12 +3607,15 @@ func (e *Engine) planSlidingGrabSweep(ctx context.Context, q *gpuGrabQueue, req 
 			busyOr412IDs = append(busyOr412IDs, c.id)
 		case c.browserConn:
 			browserIdleIDs = append(browserIdleIDs, c.id)
+		case c.publicAPI:
+			publicAPIIdleIDs = append(publicAPIIdleIDs, c.id)
 		default:
 			idleIDs = append(idleIDs, c.id)
 		}
 	}
 	candIDs = append(candIDs, prefIDs...)
 	candIDs = append(candIDs, browserIdleIDs...)
+	candIDs = append(candIDs, publicAPIIdleIDs...)
 	candIDs = append(candIDs, idleIDs...)
 	candIDs = append(candIDs, busyOr412IDs...)
 	if windowCap > len(candIDs) {
@@ -3661,6 +3719,11 @@ func (e *Engine) probeGrabWithHedging(
 	stagger := grabHedgeStagger
 	if stagger < 0 {
 		stagger = 0
+	}
+	if e.strictOAuthSafetyEnabled() && isHighTierGPUAccelerator(req.Accelerator) &&
+		!strings.Contains(e.opts.PublicAPIBaseURL, "127.0.0.1") && !strings.Contains(e.opts.PublicAPIBaseURL, "localhost") &&
+		stagger < 4*time.Second {
+		stagger = 4 * time.Second
 	}
 
 	nextIdx := 0

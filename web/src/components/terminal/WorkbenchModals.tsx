@@ -551,13 +551,29 @@ export function ProvisionSessionModal({
           />
           <div className="border-t border-line-faint" />
           <ToggleRow
-            title={isZh ? '缺卡时自动换卡防报错' : 'Auto-switch GPU when out of stock'}
+            title={
+              autoFallback
+                ? isZh
+                  ? '缺卡时自动换卡防报错（允许降级）'
+                  : 'Auto-switch GPU when out of stock'
+                : isZh
+                  ? `已严格锁定 ${accelerator}（禁止降级 · 降级自动释放重抢）`
+                  : `Strictly locked to ${accelerator} (auto-release & retry on downgrade)`
+            }
             note={
-              <>
-                {isZh ? '目标显卡缺货时按路由策略顺延换用下一档（默认 ' : 'Falls back along your router policy (default '}
-                <span className="ch-num">A100 → G4 → H100 → L4 → T4</span>
-                {isZh ? '）' : ')'}
-              </>
+              autoFallback ? (
+                <>
+                  {isZh ? '目标显卡缺货时按路由策略顺延换用下一档（默认 ' : 'Falls back along your router policy (default '}
+                  <span className="ch-num">A100 → G4 → H100 → L4 → T4</span>
+                  {isZh ? '）；关闭即可严格锁定当前显卡。' : '); turn off to lock this GPU strictly.'}
+                </>
+              ) : (
+                <>
+                  {isZh
+                    ? `严格锁定 ${accelerator}：绝不接受降级分配；即使 Google 静默发了其他型号显卡，也会立刻释放降级卡并在队列中自动继续重抢 ${accelerator}。`
+                    : `Strictly locked to ${accelerator}: if Google silently allocates a downgraded GPU, ColabHive automatically releases it and keeps retrying for ${accelerator}.`}
+                </>
+              )
             }
             checked={autoFallback}
             onChange={setAutoFallback}

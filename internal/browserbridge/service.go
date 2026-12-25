@@ -161,7 +161,7 @@ type Service struct {
 // NewService creates a browser bridge service with safe defaults.
 func NewService(cfg Config) *Service {
 	if strings.TrimSpace(cfg.Version) == "" {
-		cfg.Version = "1.4.0"
+		cfg.Version = "1.5.0"
 	}
 	if cfg.PairingTTL <= 0 {
 		cfg.PairingTTL = DefaultPairingTTL
@@ -946,20 +946,18 @@ func (s *Service) Allocate(ctx context.Context, req GrabRequest) (*GrabResult, e
 		}
 	}
 
-	// A result racing with cancellation/timeout must still be handled safely.
-	if waitCtx.Err() != nil {
+	// A result racing with cancellation/timeout must still be handled safely:
+	// - If parent ctx was cancelled, release any racing ready result and return cancellation.
+	// - If only the job timeout expired AFTER a result already arrived on job.resultCh,
+	//   process that valid result instead of discarding a hard-won GPU!
+	if ctx.Err() != nil || (waitCtx.Err() != nil && res == nil) {
 		if res != nil {
 			s.finishJob(jobID, entry.id)
 			if strings.EqualFold(res.Status, "ready") && strings.TrimSpace(res.Endpoint) != "" {
 				s.sendReleaseAsync(entry, strings.TrimSpace(res.Endpoint))
 			}
-			if ctx.Err() != nil {
-				s.recordJobEnd(jobID, "cancelled", res.Accelerator, res.Endpoint, CodeCancelled, ctx.Err().Error())
-				return nil, ctx.Err()
-			}
-			msg := fmt.Sprintf("browser allocation timed out after %s", timeout)
-			s.recordJobEnd(jobID, "failed", res.Accelerator, res.Endpoint, CodeTimeout, msg)
-			return nil, newBridgeError(CodeTimeout, msg)
+			s.recordJobEnd(jobID, "cancelled", res.Accelerator, res.Endpoint, CodeCancelled, ctx.Err().Error())
+			return nil, ctx.Err()
 		}
 		cErr := s.cancelJob(ctx, entry, job, timeout, timedOut)
 		code := ErrorCode(cErr)
@@ -1137,7 +1135,7 @@ func (s *Service) validateReadyResult(req *GrabRequest, res *GrabResult) error {
 			return newBridgeError(CodePageError, fmt.Sprintf("browser fallback allocated %s with unexpected shape %q", actualAcc, res.Shape))
 		}
 	}
-	if req.MinVRAMGB > 0 && res.VRAMGB > 0 && res.VRAMGB < req.MinVRAMGB {
+	if req.MinVRAMGB > 0 && res.VRAMGB > 0 && res.VRAMGB < req.MinVRAMGB-4 {
 		return newBridgeError(CodePageError, fmt.Sprintf("browser allocated %dGB VRAM but min_vram_gb=%d was requested", res.VRAMGB, req.MinVRAMGB))
 	}
 	return nil
